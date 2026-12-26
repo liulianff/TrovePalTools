@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            gpui-app -> target
+            crates/trovepal-core -> target
+
+      - name: Check trovepal-app
+        working-directory: gpui-app
+        run: cargo check -p trovepal-app
+
+      - name: Test trovepal-core
+        working-directory: crates/trovepal-core
+        run: cargo test --lib
