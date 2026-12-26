@@ -872,7 +872,7 @@ fn signature_coercion(value: &It, target: &str) -> It {
         _ => return value.clone(),
     };
     let required = match target {
-        "String" => matches!(source.as_str(), "int" | "uint" | "Number" | "Boolean"),
+        "String" => behav::needs_string_conversion(value, &source),
         "Number" | "int" | "uint" => source == "String",
         _ => false,
     };

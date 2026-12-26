@@ -1342,3 +1342,12 @@ pub fn has_side_effect(it: &It) -> bool {
     }
     sub_items(it).into_iter().any(|s| has_side_effect(&s))
 }
+
+/// Logical operators can return either operand, including null. Their
+/// Boolean predicate type does not justify replacing coerce_s by String().
+pub(super) fn needs_string_conversion(value: &It, source: &str) -> bool {
+    matches!(source, "int" | "uint" | "Number" | "Boolean")
+        && !matches!(&value.borrow().k, K::BinaryOp {
+            op: super::item::BinOp::And | super::item::BinOp::Or, ..
+        })
+}

@@ -1330,7 +1330,7 @@ fn display_primitive_coerce(value: &It, ty: &It) -> bool {
     }
     match target.as_str() {
         "*" => false,
-        "String" => matches!(source.as_str(), "int" | "uint" | "Number" | "Boolean"),
+        "String" => super::behav::needs_string_conversion(value, &source),
         "Boolean" => {
             source != "Boolean" || matches!(&value.borrow().k, K::BinaryOp { op: BinOp::In, .. })
         }
@@ -2978,6 +2978,9 @@ mod try_render_tests {
             item::prec::LOGICALOR,
             None,
         );
+        assert!(!display_primitive_coerce(
+            &logical, &super::super::behav::type_string(),
+        ));
         let ty = super::super::behav::type_named("Array");
         let reference_coerce = make(
             K::Coerce { ty: ty.clone() },
