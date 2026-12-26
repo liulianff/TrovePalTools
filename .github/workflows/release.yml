@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Cargo profile (release or fast)"
+        required: false
+        default: "release"
+        type: choice
+        options:
+          - release
+          - fast
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      TROVEPAL_PRIMARY_URL: ${{ secrets.TROVEPAL_PRIMARY_URL }}
+      TROVEPAL_FALLBACK_URL: ${{ secrets.TROVEPAL_FALLBACK_URL }}
+      TROVEPAL_UPDATE_PUBKEY: ${{ secrets.TROVEPAL_UPDATE_PUBKEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            gpui-app -> target
+
+      - name: Build TrovePalTools
+        working-directory: gpui-app
+        shell: pwsh
+        run: |
+          $profile = "${{ inputs.profile || 'release' }}"
+          cargo build -p trovepal-app --profile $profile
+          New-Item -ItemType Directory -Force -Path "${{ github.workspace }}/dist" | Out-Null
+          Copy-Item "target/$profile/TrovePalTools.exe" "${{ github.workspace }}/dist/TrovePalTools.exe"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrovePalTools-windows-x64
+          path: dist/TrovePalTools.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/TrovePalTools.exe
+          generate_release_notes: true
