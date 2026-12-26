@@ -2,6 +2,8 @@
 
 TrovePal Tools 桌面端仓库（当前活跃版本基于 Rust + [GPUI Kit](https://gpui-kit.com)）。
 
+主要为方便安装Trove汉化，其他功能未仔细打磨。
+
 ## 目录结构
 
 | 目录 | 说明 | 状态 |
