@@ -186,6 +186,22 @@ impl AppShell {
                         })),
                 )
                 .child(
+                    widgets::button("open-github-repo")
+                        .small()
+                        .kind(BtnKind::Quiet)
+                        .icon("external")
+                        .label(i18n::t("about.githubRepo"))
+                        .render(p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Err(e) = this
+                                .service
+                                .open_external(trovepal_core::selfupdate::GITHUB_REPO_URL)
+                            {
+                                this.push_toast(e, crate::overlay::Tone::Danger, cx);
+                            }
+                        })),
+                )
+                .child(
                     widgets::button("open-feedback")
                         .small()
                         .kind(BtnKind::Quiet)

@@ -32,6 +32,7 @@ pub const GITHUB_API_LATEST: &str =
     "https://api.github.com/repos/liulianff/TrovePalTools/releases/latest";
 pub const GITHUB_RELEASES_URL: &str =
     "https://github.com/liulianff/TrovePalTools/releases";
+pub const GITHUB_REPO_URL: &str = "https://github.com/liulianff/TrovePalTools";
 
 /// 用户选择的更新检查渠道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
