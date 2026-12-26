@@ -30,8 +30,8 @@ const SOCIALS: [(&str, &str, &str, u32); 4] = [
 
 const HOME_URL: &str = endpoints::FALLBACK;
 
-/// 本版本(GPUI/Rust)实际依赖(对齐 mygo 许可卡:9 项 3 列)。
-const LICENSES: [(&str, &str, &str); 9] = [
+/// 本版本(GPUI/Rust)实际依赖与致谢上游。
+const LICENSES: [(&str, &str, &str); 10] = [
     ("gpui-kit", "Apache-2.0", "https://github.com/longbridge/gpui-kit"),
     ("reqwest", "MIT OR Apache-2.0", "https://crates.io/crates/reqwest"),
     ("sha2", "MIT OR Apache-2.0", "https://crates.io/crates/sha2"),
@@ -41,6 +41,7 @@ const LICENSES: [(&str, &str, &str); 9] = [
     ("zip", "MIT", "https://crates.io/crates/zip"),
     ("sevenz-rust", "MIT", "https://crates.io/crates/sevenz-rust"),
     ("image", "MIT", "https://crates.io/crates/image"),
+    ("JPEXS (FFDec)", "LGPL-3.0", "https://github.com/jindrapetrik/jpexs-decompiler"),
 ];
 
 impl AppShell {
