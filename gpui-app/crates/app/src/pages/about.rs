@@ -189,7 +189,7 @@ impl AppShell {
                     widgets::button("open-github-repo")
                         .small()
                         .kind(BtnKind::Quiet)
-                        .icon("external")
+                        .icon("github")
                         .label(i18n::t("about.githubRepo"))
                         .render(p)
                         .on_click(cx.listener(|this, _, _, cx| {
