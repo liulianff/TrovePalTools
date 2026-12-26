@@ -384,7 +384,7 @@ impl AppShell {
                 .child(actions),
         );
 
-        // 更新渠道切换：自动（优先官方，失败或未配置回落 GitHub）/ 官方 / GitHub
+        // 更新渠道切换：自动（优先 GitHub 国内加速，失败回落官方域名）/ 官方 / GitHub
         let cur_channel =
             trovepal_core::selfupdate::UpdateChannel::parse(&self.cfg.update_channel);
         let mut ch_row = h_flex()

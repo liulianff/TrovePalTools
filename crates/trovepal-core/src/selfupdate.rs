@@ -227,8 +227,44 @@ fn http_download() -> Result<reqwest::blocking::Client, String> {
         })
 }
 
+/// GitHub 下载加速镜像前缀（构建期可通过 `TROVEPAL_GITHUB_PROXY` 注入自定义前缀）。
+const GITHUB_PROXY_ENV: &str = match option_env!("TROVEPAL_GITHUB_PROXY") {
+    Some(v) => v,
+    None => "",
+};
+
+const GITHUB_MIRROR_PREFIXES: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+];
+
+/// 为 GitHub Release 下载 URL 生成候选列表：自定义前缀 → 内置国内加速前缀 → 直连 GitHub。
+fn github_download_candidates(raw_url: &str) -> Vec<String> {
+    if !raw_url.starts_with("https://github.com/") {
+        return vec![raw_url.to_string()];
+    }
+    let mut out = Vec::with_capacity(GITHUB_MIRROR_PREFIXES.len() + 2);
+    let env_prefix = GITHUB_PROXY_ENV.trim();
+    if !env_prefix.is_empty() {
+        let p = if env_prefix.ends_with('/') {
+            env_prefix.to_string()
+        } else {
+            format!("{env_prefix}/")
+        };
+        out.push(format!("{p}{raw_url}"));
+    }
+    for prefix in GITHUB_MIRROR_PREFIXES {
+        let url = format!("{prefix}{raw_url}");
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    out.push(raw_url.to_string());
+    out
+}
+
 /// 按渠道检查最新版本。
-/// - `Auto`：若已配置后端地址则优先检查官方线路，失败时回落 GitHub Releases；未配置则直接检查 GitHub Releases。
+/// - `Auto`：优先检查 GitHub Releases（下载走国内加速前缀 → 直连），失败时回落官方/自定义后端域名。
 /// - `Server`：仅检查官方/自定义后端。
 /// - `GitHub`：仅检查 GitHub Releases。
 pub fn check_channel(
@@ -239,21 +275,20 @@ pub fn check_channel(
     match channel {
         UpdateChannel::Server => check(base_url, current),
         UpdateChannel::GitHub => check_github(current),
-        UpdateChannel::Auto => {
-            if !crate::endpoints::is_configured(base_url) {
-                return check_github(current);
-            }
-            match check(base_url, current) {
-                Ok(v) => Ok(v),
-                Err(server_err) => {
-                    crate::diag::warn(
-                        "selfupdate",
-                        format!("官方更新渠道失败，回落 GitHub Releases: {server_err}"),
-                    );
-                    check_github(current).map_err(|gh_err| format!("{server_err}；GitHub: {gh_err}"))
+        UpdateChannel::Auto => match check_github(current) {
+            Ok(v) => Ok(v),
+            Err(gh_err) => {
+                if !crate::endpoints::is_configured(base_url) {
+                    return Err(gh_err);
                 }
+                crate::diag::warn(
+                    "selfupdate",
+                    format!("GitHub 更新渠道失败，回落官方域名: {gh_err}"),
+                );
+                check(base_url, current)
+                    .map_err(|server_err| format!("GitHub: {gh_err}；官方: {server_err}"))
             }
-        }
+        },
     }
 }
 
@@ -774,14 +809,21 @@ fn fetch_update_package(url: &str) -> Result<Vec<u8>, String> {
     set_install_progress(DownloadProgress::default());
     let configured = configured_of(url);
     let key = crate::endpoints::normalize(&configured);
-    let bases = crate::endpoints::candidates(&key);
-    // 大文件下载前确保测速结果是最新的
-    crate::speedtest::ensure(&key);
+    let is_github = url.starts_with("https://github.com/");
     let mut candidates: Vec<(usize, String)> = Vec::new();
-    for idx in crate::endpoints::try_order(&key, bases.len()) {
-        let b = crate::endpoints::at(&bases, idx);
-        if let Some(t) = crate::endpoints::rehost(url, &b) {
-            candidates.push((idx, t));
+    if is_github {
+        for (idx, u) in github_download_candidates(url).into_iter().enumerate() {
+            candidates.push((idx, u));
+        }
+    } else {
+        let bases = crate::endpoints::candidates(&key);
+        // 大文件下载前确保测速结果是最新的
+        crate::speedtest::ensure(&key);
+        for idx in crate::endpoints::try_order(&key, bases.len()) {
+            let b = crate::endpoints::at(&bases, idx);
+            if let Some(t) = crate::endpoints::rehost(url, &b) {
+                candidates.push((idx, t));
+            }
         }
     }
     if candidates.is_empty() {
@@ -792,12 +834,22 @@ fn fetch_update_package(url: &str) -> Result<Vec<u8>, String> {
     for (idx, candidate) in candidates {
         match fetch_update_bytes(&candidate) {
             Ok(b) => {
-                crate::endpoints::remember(&key, idx);
+                if !is_github {
+                    crate::endpoints::remember(&key, idx);
+                }
                 return Ok(b);
             }
-            Err((false, e)) => return Err(e),
+            Err((false, e)) => {
+                if is_github {
+                    last = e;
+                    continue;
+                }
+                return Err(e);
+            }
             Err((true, e)) => {
-                crate::endpoints::invalidate_speed(&key);
+                if !is_github {
+                    crate::endpoints::invalidate_speed(&key);
+                }
                 last = e;
             }
         }
@@ -1033,6 +1085,16 @@ mod tests {
             effective_mode(&p("optional", "1.0.3"), "1.0.3"),
             UpdateMode::Optional
         );
+    }
+
+    #[test]
+    fn github_download_candidates_prepends_mirrors() {
+        let raw = "https://github.com/liulianff/TrovePalTools/releases/download/v1.2.0/TrovePalTools.exe.gz";
+        let list = github_download_candidates(raw);
+        assert!(list.len() >= 3);
+        assert!(list[0].ends_with(raw));
+        assert_ne!(list[0], raw);
+        assert_eq!(list.last().map(String::as_str), Some(raw));
     }
 
     #[test]
