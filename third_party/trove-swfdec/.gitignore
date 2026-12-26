@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.swf
+*.png
+!crates/playerglobal.swf
+!tests/fixtures/*.swf

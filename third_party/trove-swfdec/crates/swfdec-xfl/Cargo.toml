@@ -1,0 +1,16 @@
+[package]
+name = "swfdec-xfl"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+swfdec-core = { path = "../swfdec-core" }
+swfdec-abc = { path = "../swfdec-abc" }
+swfdec-as3 = { path = "../swfdec-as3" }
+swfdec-avm1 = { path = "../swfdec-avm1" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+thiserror = "2"
+tempfile = "3"

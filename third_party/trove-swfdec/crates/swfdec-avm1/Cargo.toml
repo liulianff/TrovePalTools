@@ -1,0 +1,15 @@
+[package]
+name = "swfdec-avm1"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+# Test-only: the corpus tests extract action streams from the SWF files in
+# the FFDec testdata, which needs the container parser (incl. decompression).
+[dev-dependencies]
+swfdec-core = { path = "../swfdec-core" }
+

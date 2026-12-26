@@ -1,0 +1,2086 @@
+//! FFDec-style class export over fd method bodies. The existing class shell
+//! owns declarations and imports; there is no legacy method-body fallback.
+
+use super::*;
+use crate::fd::behav;
+use crate::fd::writer::{Formatting, Writer};
+use crate::fd::{graph, item::K, names, render};
+use crate::insn::{decode_insns, Insn};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+#[cfg(test)]
+use std::path::{Path, PathBuf};
+use swfdec_abc::model::MethodBody;
+#[cfg(test)]
+use swfdec_core::{tags::code, Swf, Timeline};
+
+#[cfg(test)]
+const SCROLLBAR: &str = "fl/controls/UIScrollBar.as";
+
+#[cfg(test)]
+fn embedded_player_traits() -> PlayerTraits {
+    let Ok(swf) = Swf::parse(include_bytes!("../../../playerglobal.swf")) else {
+        return PlayerTraits::new();
+    };
+    let mut abcs = Vec::new();
+    collect_abcs(&swf.timeline, &mut abcs);
+    crate::classgen::player_traits_from_abcs(&abcs)
+}
+
+/// Mirror FFDec's first-slot-write declaration for straight-line assignments.
+/// Retain the existing uninitialized declaration for conditional/compound
+/// writes or assignments that the renderer did not print as a statement.
+fn declare_activation_slots_at_first_write<'a>(
+    text: &str,
+    tree: &[crate::fd::item::It],
+    context: &render::RenderCtx,
+    types: &HashMap<&'a str, &str>,
+) -> (String, HashSet<&'a str>) {
+    fn written_slot(item: &crate::fd::item::It) -> Option<i32> {
+        match &item.borrow().k {
+            K::SetSlot { slot_name, .. } => *slot_name,
+            _ => None,
+        }
+    }
+    fn visit_writes(
+        item: &crate::fd::item::It,
+        visited: &mut HashSet<usize>,
+        written: &mut HashSet<i32>,
+    ) {
+        if !visited.insert(std::rc::Rc::as_ptr(item) as usize) {
+            return;
+        }
+        if let Some(slot) = written_slot(item) {
+            written.insert(slot);
+        }
+        for child in behav::sub_items(item) {
+            visit_writes(&child, visited, written);
+        }
+    }
+    if types.is_empty() {
+        return (text.to_owned(), HashSet::new());
+    }
+    let mut pending = HashMap::new();
+    let mut written = HashSet::new();
+    let mut visited = HashSet::new();
+    for command in tree {
+        // After a standalone call or control flow leave method-scope
+        // declarations intact. Such commands may observe activation state
+        // through callbacks or introduce first writes in nested blocks.
+        if matches!(
+            &command.borrow().k,
+            K::CallProperty { .. }
+                | K::CallSuper { .. }
+                | K::Call { .. }
+                | K::If { .. }
+                | K::Try { .. }
+                | K::Switch { .. }
+                | K::While { .. }
+                | K::DoWhile { .. }
+                | K::For { .. }
+                | K::ForIn { .. }
+                | K::ForEachIn { .. }
+                | K::With { .. }
+        ) {
+            break;
+        }
+        if let Some(slot) = written_slot(command) {
+            if !written.contains(&slot)
+                && matches!(&command.borrow().k, K::SetSlot { compound_operator: None, .. })
+                && command.borrow().value.is_some()
+            {
+                if let Some(name) = context.slot_names.get(&slot) {
+                    if !context.local_reg_names.values().any(|local| local == name) {
+                        if let Some((&name, &ty)) = types.get_key_value(name.as_str()) {
+                            pending.insert(name, ty);
+                        }
+                    }
+                }
+            }
+        }
+        visit_writes(command, &mut visited, &mut written);
+    }
+    let mut source = String::new();
+    let mut declared = HashSet::new();
+    for line in text.split_inclusive('\n') {
+        // RenderCtx's root statement indent is three spaces. Never rewrite a
+        // nested assignment or an occurrence within the rendered RHS.
+        if let Some((name, value)) = line.strip_prefix("   ").and_then(|line| line.split_once(" = ")) {
+            if let Some((name, ty)) = pending.remove_entry(name) {
+                declared.insert(name);
+                write!(source, "   var {name}:{ty} = {value}").unwrap();
+                continue;
+            }
+        }
+        source.push_str(line);
+    }
+    (source, declared)
+}
+
+fn initializer_value_has_no_locals(item: &crate::fd::item::It) -> bool {
+    let borrowed = item.borrow();
+    if matches!(
+        &borrowed.k,
+        K::LocalReg { .. }
+            | K::SetTemporary { .. }
+            | K::Temporary { .. }
+            | K::Duplicate { .. }
+            | K::DuplicateSource { .. }
+            | K::Unparsed { .. }
+    ) {
+        return false;
+    }
+    drop(borrowed);
+    crate::fd::behav::sub_items(item)
+        .iter()
+        .all(initializer_value_has_no_locals)
+}
+
+/// A field declaration initializer does not run in the constructor's
+/// receiver/scope. Preserve expressions dependent on that receiver there.
+fn requires_instance_scope(item: &crate::fd::item::It) -> bool {
+    let is_this = |child: &crate::fd::item::It| {
+        matches!(&crate::fd::item::through_register(child).borrow().k, K::This { .. })
+    };
+    let needs_scope = match &item.borrow().k {
+        K::GetProperty { object: Some(object), .. } => is_this(object),
+        K::CallProperty { receiver, .. } => is_this(receiver),
+        K::GetSlot { scope: Some(scope), .. } => is_this(scope),
+        K::This { .. } | K::GetSuper { .. } | K::CallSuper { .. } | K::NewFunction { .. } => true,
+        _ => false,
+    };
+    // In a field initializer Compc can bind `this` to the class object,
+    // even when it is only passed as a constructor argument.
+    needs_scope || behav::sub_items(item).iter().any(requires_instance_scope)
+}
+
+fn assigned_slot_name(
+    abc: &Abc,
+    traits: &[swfdec_abc::model::Trait],
+    slot_id: i32,
+) -> Option<String> {
+    traits.iter().find_map(|trait_| {
+        if trait_.kind & 0x07 != trait_kind::SLOT && trait_.kind & 0x07 != trait_kind::CONST {
+            return None;
+        }
+        match trait_.data {
+            TraitData::Slot { slot_id: found, .. } if found as i32 == slot_id => {
+                Some(simple_name(abc, trait_.name))
+            }
+            _ => None,
+        }
+    })
+}
+
+fn resolved_property_name(item: &crate::fd::item::It) -> Option<String> {
+    match &item.borrow().k {
+        K::FullMultiname {
+            name: None,
+            ns: None,
+            resolved: Some(name),
+            ..
+        } => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn class_initializer_target_name(
+    abc: &Abc,
+    traits: &[swfdec_abc::model::Trait],
+    item: &crate::fd::item::It,
+) -> Option<String> {
+    let borrowed = item.borrow();
+    match &borrowed.k {
+        K::SetSlot {
+            slot_index,
+            compound_operator: None,
+            ..
+        } => assigned_slot_name(abc, traits, *slot_index),
+        K::SetProperty {
+            object: Some(object),
+            prop,
+            compound_operator: None,
+            ..
+        }
+        | K::InitProperty {
+            object: Some(object),
+            prop,
+            compound_operator: None,
+            ..
+        } => {
+            let name = resolved_property_name(prop)?;
+            let owner_matches = match &object.borrow().k {
+                K::FindProperty { prop: found_prop } => {
+                    resolved_property_name(found_prop).as_deref() == Some(name.as_str())
+                }
+                K::GetLex { property_name, .. } => u32::try_from(*property_name)
+                    .ok()
+                    .is_some_and(|mn| simple_name(abc, mn) == name),
+                _ => false,
+            };
+            owner_matches.then_some(name)
+        }
+        _ => None,
+    }
+}
+
+fn instance_initializer_target_name(
+    abc: &Abc,
+    traits: &[swfdec_abc::model::Trait],
+    item: &crate::fd::item::It,
+) -> Option<String> {
+    let borrowed = item.borrow();
+    match &borrowed.k {
+        K::SetSlot {
+            slot_index,
+            slot_object: Some(object),
+            compound_operator: None,
+            ..
+        } if matches!(&object.borrow().k, K::This { .. }) => {
+            assigned_slot_name(abc, traits, *slot_index)
+        }
+        K::SetProperty {
+            object: Some(object),
+            prop,
+            compound_operator: None,
+            ..
+        }
+        | K::InitProperty {
+            object: Some(object),
+            prop,
+            compound_operator: None,
+            ..
+        } => {
+            let name = resolved_property_name(prop)?;
+            matches!(&object.borrow().k, K::This { .. }).then_some(name)
+        }
+        _ => None,
+    }
+}
+
+fn trivial_local_value(item: &crate::fd::item::It) -> bool {
+    let node = item.borrow();
+    match &node.k {
+        K::Null | K::Undefined | K::True | K::False | K::Bool(_) | K::Nan
+        | K::Int(_) | K::Double(_) | K::Str { .. } => true,
+        K::Coerce { .. } | K::Convert { .. } => {
+            node.value.as_ref().is_some_and(trivial_local_value)
+        }
+        _ => false,
+    }
+}
+
+/// Some constructors encode initproperty for an immutable own field
+/// after setting up literal locals, but before calling super. AS3 source
+/// must initialize the const at its declaration, not by assignment.
+fn leading_constructor_const_initializers(
+    traits: &[swfdec_abc::model::Trait],
+    commands: &[&crate::fd::item::It],
+) -> Option<Vec<(usize, u32, crate::fd::item::It)>> {
+    let harmless_local = |command: &crate::fd::item::It| {
+        let node = command.borrow();
+        let harmless = match &node.k {
+            K::Empty | K::Comment | K::DocComment => true,
+            K::Declaration { assignment, show_value, .. } => {
+                let assignment = assignment.borrow();
+                matches!(assignment.k, K::SetLocal { .. })
+                    && (!show_value || assignment.value.as_ref().is_some_and(trivial_local_value))
+            }
+            K::SetLocal { .. } => node.value.as_ref().is_some_and(trivial_local_value),
+            K::SetSlot {
+                scope: Some(scope), compound_operator: None, ..
+            } => {
+                matches!(
+                    &crate::fd::item::through_register(scope).borrow().k,
+                    K::NewActivation { .. }
+                ) && node.value.as_ref().is_some_and(trivial_local_value)
+            }
+            _ => false,
+        };
+        harmless
+    };
+    let index = commands.iter().position(|cmd| !harmless_local(cmd))?;
+    fn own_field_init(
+        traits: &[swfdec_abc::model::Trait],
+        command: &crate::fd::item::It,
+    ) -> Option<(usize, u32, crate::fd::item::It)> {
+        let instruction = command.borrow();
+        let K::InitProperty {
+            object: Some(object), prop, compound_operator: None, ..
+        } = &instruction.k else { return None };
+        if !matches!(&object.borrow().k, K::This { .. }) {
+            return None;
+        }
+        let K::FullMultiname { mn, name: None, ns: None, .. } = &prop.borrow().k
+        else { return None };
+        let name = u32::try_from(*mn).ok()?;
+        let field = traits.iter().position(|t| {
+            t.name == name && matches!(t.data, TraitData::Slot { value_index: 0, .. })
+        })?;
+        Some((field, name, instruction.value.clone()?))
+    }
+
+    fn literal_argument(item: &crate::fd::item::It) -> bool {
+        if let K::NewArray { values } = &item.borrow().k {
+            return values.iter().all(literal_argument);
+        }
+        trivial_local_value(item)
+    }
+
+    fn lower_own_field_reads(
+        value: &crate::fd::item::It,
+        traits: &[swfdec_abc::model::Trait],
+        field: usize,
+    ) -> Option<crate::fd::item::It> {
+        use crate::fd::item::{mk, prec};
+        let node = value.borrow();
+        let K::ConstructProp { object, prop, args, ty, is_static } = &node.k
+        else { return None };
+        if !initializer_value_has_no_locals(value) {
+            return None;
+        }
+        let mut stripped = false;
+        let args = args.iter().map(|arg| {
+            if literal_argument(arg) {
+                return Some(arg.clone());
+            }
+            let arg = arg.borrow();
+            let K::GetProperty { object: Some(receiver), prop, ty, call_ty, is_static: false, null_condition: false } = &arg.k
+            else { return None };
+            if !matches!(&receiver.borrow().k, K::This { .. }) {
+                return None;
+            }
+            let K::FullMultiname { mn, name: None, ns: None, resolved: Some(text), .. } = &prop.borrow().k
+            else { return None };
+            if !fd_usable_binding_name(text) || !traits[..field].iter().any(|t| {
+                t.name == *mn as u32 && matches!(t.data, TraitData::Slot { value_index, .. } if value_index != 0)
+            }) {
+                return None;
+            }
+            stripped = true;
+            // Only this exact, earlier const-pool-initialized own field is
+            // lowered. The compiler resolves its bare name to the same iinit receiver.
+            Some(mk(K::GetProperty {
+                object: None, prop: prop.clone(), ty: ty.clone(), call_ty: call_ty.clone(),
+                is_static: false, null_condition: false,
+            }, arg.src, arg.ls, prec::PRIMARY, None))
+        }).collect::<Option<Vec<_>>>()?;
+        stripped.then(|| mk(K::ConstructProp {
+            object: object.clone(), prop: prop.clone(), args, ty: ty.clone(), is_static: *is_static,
+        }, node.src, node.ls, node.precedence, None))
+    }
+
+    let (field, name, value) = own_field_init(traits, commands[index])?;
+    let mut lowered = Vec::new();
+    let (const_index, const_field, const_name, const_value) =
+        if traits[field].kind & 0x07 == trait_kind::CONST {
+            (index, field, name, value)
+        } else {
+            let value = lower_own_field_reads(&value, traits, field)?;
+            let (next_field, next_name, next_value) = own_field_init(traits, commands.get(index + 1)?)?;
+            if next_field <= field || traits[next_field].kind & 0x07 != trait_kind::CONST {
+                return None;
+            }
+            lowered.push((index, name, value));
+            (index + 1, next_field, next_name, next_value)
+        };
+    if traits[const_field].kind & 0x07 != trait_kind::CONST || !commands[const_index + 1..].iter()
+        // Subsequent activation writes stay after the field initializer
+        // and before super(), including conversions of captured arguments.
+        .find(|cmd| {
+            !harmless_local(cmd) && !matches!(&cmd.borrow().k,
+                K::SetSlot { scope: Some(scope), compound_operator: None, .. }
+                    if matches!(crate::fd::item::through_register(scope).borrow().k,
+                        K::NewActivation { .. }))
+        })
+        .is_some_and(|next| matches!(&next.borrow().k, K::ConstructSuper { .. })) {
+        return None;
+    }
+    let constructed = match &const_value.borrow().k {
+        K::ConstructProp { args, .. } => args.iter().all(literal_argument),
+        _ => false,
+    };
+    if !constructed || !initializer_value_has_no_locals(&const_value) {
+        return None;
+    }
+    lowered.push((const_index, const_name, const_value));
+    Some(lowered)
+}
+
+fn assigned_script_trait_name(
+    abc: &Abc,
+    traits: &[swfdec_abc::model::Trait],
+    slot_id: i32,
+) -> Option<String> {
+    traits.iter().find_map(|trait_| {
+        let found = match trait_.data {
+            TraitData::Slot { slot_id, .. }
+            | TraitData::Class { slot_id, .. }
+            | TraitData::Function { slot_id, .. } => slot_id,
+            _ => return None,
+        };
+        (found as i32 == slot_id).then(|| simple_name(abc, trait_.name))
+    })
+}
+
+fn local_names(abc: &Abc, body: &MethodBody, insns: &[Insn]) -> HashMap<i32, String> {
+    let mut names = HashMap::new();
+    if let Some(method) = abc.methods.get(body.method as usize) {
+        for (index, name) in fd_parameter_names(abc, body.method).into_iter().enumerate() {
+            names.insert(index as i32 + 1, name);
+        }
+        if method.flags & 1 != 0 {
+            names.insert(method.params.len() as i32 + 1, "arguments".into());
+        }
+        if method.flags & 4 != 0 {
+            names.insert(method.params.len() as i32 + 1, "rest".into());
+        }
+    }
+    // FFDec DebugIns maps its zero-based register operand to AVM2 reg+1.
+    // Don't override formal parameter names already emitted by the shell.
+    let mut debug_names = HashMap::new();
+    let mut debug_regs = HashMap::new();
+    for ins in insns.iter().filter(|ins| ins.name == "debug") {
+        let [1, name_id, index, ..] = ins.values.as_slice() else {
+            continue;
+        };
+        let reg = *index as i32 + 1;
+        let Some(raw) = abc.pool.string(*name_id as u32) else {
+            continue;
+        };
+        if !fd_usable_binding_name(raw) || (reg as u32) >= body.local_count {
+            continue;
+        }
+        let name = names::print_identifier(true, raw);
+        if names.iter().any(|(r, n)| *r != reg && *n == name) {
+            continue;
+        }
+        if debug_regs
+            .insert(name.clone(), reg)
+            .is_some_and(|r| r != reg)
+        {
+            return names; // conflicting debug names: use the normal fallbacks
+        }
+        debug_names.insert(reg, name);
+    }
+    for (reg, name) in debug_names {
+        names.entry(reg).or_insert(name);
+    }
+    names
+}
+
+fn visible_static_owners(abc: &Abc, class: usize) -> HashSet<String> {
+    let name_table = names::Names::new(abc);
+    let mut visible = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut current = Some(class);
+    while let Some(index) = current {
+        if !visited.insert(index) {
+            break;
+        }
+        let Some(instance) = abc.instances.get(index) else {
+            break;
+        };
+        visible.insert(name_table.get_name_with_ns(instance.name, false).to_raw());
+        if instance.super_index == 0 {
+            break;
+        }
+        let super_name = name_table
+            .get_name_with_ns(instance.super_index, false)
+            .to_raw();
+        if super_name.is_empty() {
+            break;
+        }
+        visible.insert(super_name.clone());
+        current = abc.instances.iter().position(|candidate| {
+            name_table.get_name_with_ns(candidate.name, false).to_raw() == super_name
+        });
+    }
+    visible
+}
+
+struct Probe<'a> {
+    abc: &'a Abc,
+    player_traits: std::sync::Arc<PlayerTraits>,
+    slot_names: std::sync::Arc<HashMap<i32, String>>,
+    mx_internal_qnames: std::sync::Arc<HashSet<i32>>,
+    namespace_aliases: crate::classgen::NamespaceAliases,
+    external_static_const_traits: std::sync::Arc<crate::classgen::StaticConstTraits>,
+    static_getlex_owners: std::sync::Arc<crate::classgen::StaticGetLexOwners>,
+    movie_metadata: Option<crate::classgen::SwfMovieMetadata>,
+    diagnostics: String,
+}
+
+impl<'a> Probe<'a> {
+    fn new(
+        abc: &'a Abc,
+        external_static_const_traits: crate::classgen::StaticConstTraits,
+        static_getlex_owners: crate::classgen::StaticGetLexOwners,
+    ) -> Self {
+        Self::new_with_movie_metadata(
+            abc,
+            external_static_const_traits,
+            static_getlex_owners,
+            None,
+            PlayerTraits::new(),
+            Default::default(),
+        )
+    }
+
+    fn new_with_movie_metadata(
+        abc: &'a Abc,
+        external_static_const_traits: crate::classgen::StaticConstTraits,
+        static_getlex_owners: crate::classgen::StaticGetLexOwners,
+        movie_metadata: Option<crate::classgen::SwfMovieMetadata>,
+        player_traits: PlayerTraits,
+        namespace_aliases: crate::classgen::NamespaceAliases,
+    ) -> Self {
+        let slot_names = (1..=abc.pool.multinames.len() as u32)
+            .filter_map(|i| {
+                let mn = abc.pool.multiname(i)?;
+                let raw = abc.pool.string(mn.name)?;
+                (!raw.is_empty()).then(|| (i as i32, names::print_identifier(true, raw)))
+            })
+            .collect();
+        let mx_internal_qnames = (1..=abc.pool.multinames.len() as u32)
+            .filter(|&i| {
+                abc.pool.multiname(i).is_some_and(|mn| {
+                    mn.kind == swfdec_abc::model::mn_kind::QNAME
+                        && abc.pool.namespace(mn.ns).is_some_and(|ns| {
+                            matches!(ns.kind, 0x08 | 0x19)
+                                && abc.pool.string(ns.name)
+                                    == Some("http://www.adobe.com/2006/flex/mx/internal")
+                        })
+                })
+            })
+            .map(|i| i as i32)
+            .collect();
+        Self {
+            abc,
+            player_traits: std::sync::Arc::new(player_traits),
+            slot_names: std::sync::Arc::new(slot_names),
+            mx_internal_qnames: std::sync::Arc::new(mx_internal_qnames),
+            namespace_aliases,
+            external_static_const_traits: std::sync::Arc::new(external_static_const_traits),
+            static_getlex_owners: std::sync::Arc::new(static_getlex_owners),
+            movie_metadata,
+            diagnostics: String::new(),
+        }
+    }
+
+    fn owner_script(&self, class: usize) -> i32 {
+        self.abc
+            .scripts
+            .iter()
+            .position(|script| {
+                script.traits.iter().any(|t| {
+                    matches!(
+                        t.data, TraitData::Class { class_info, .. } if class_info as usize == class
+                    )
+                })
+            })
+            .map_or(-1, |i| i as i32)
+    }
+
+    fn body(
+        &mut self,
+        ix: usize,
+        class: Option<usize>,
+        script: i32,
+        is_static: bool,
+        path: &str,
+    ) -> String {
+        let body = &self.abc.bodies[ix];
+        let result = (|| {
+            let insns = decode_insns(&body.code).map_err(|e| format!("decode: {e}"))?;
+            let context = graph::MethodContext {
+                class_index: class.map_or(-1, |i| i as i32),
+                script_index: script,
+                is_static,
+                local_reg_names: local_names(self.abc, body, &insns),
+                scope_stack: Vec::new(),
+                local_scope_stack: Vec::new(),
+                call_stack: vec![ix],
+                external_static_const_traits: self.external_static_const_traits.clone(),
+                player_traits: self.player_traits.clone(),
+            };
+            let mut tree =
+                graph::decompile_body_with_context(self.abc, body, ix, &insns, path, &context)
+                    .map_err(|e| format!("graph: {e}"))?;
+            if std::env::var_os("FD_TRACE_DECLARATIONS").is_some() {
+                let declarations: Vec<_> = tree
+                    .iter()
+                    .filter_map(|item| {
+                        let borrowed = item.borrow();
+                        let reg = if let K::Declaration { assignment, .. } = &borrowed.k {
+                            let assignment = assignment.borrow();
+                            if let K::SetLocal { reg, .. } = &assignment.k {
+                                Some(*reg)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        reg
+                    })
+                    .collect();
+                eprintln!("FD_ROOT_DECL {path} method={} body={} declarations={declarations:?}", body.method, ix);
+            }
+            let mut functions = HashMap::new();
+            self.collect_functions(&tree, path, &context, &mut functions);
+            let render_ctx = render::RenderCtx {
+                local_reg_names: context.local_reg_names,
+                slot_names: self.slot_names.clone(),
+                this_class: class.map(|i| {
+                    names::Names::new(self.abc).get_name_with_ns(self.abc.instances[i].name, false)
+                }),
+                getlex_static_owners: self.static_getlex_owners.clone(),
+                getlex_visible_static_owners: class
+                    .map(|index| visible_static_owners(self.abc, index))
+                    .unwrap_or_default(),
+                namespace_aliases: self.namespace_aliases.clone(),
+                mx_internal_qnames: class
+                    .map(|_| self.mx_internal_qnames.clone())
+                    .unwrap_or_default(),
+                functions,
+                ..render::RenderCtx::default()
+            };
+            let activation_initializers =
+                self.fold_activation_initializers(body, &mut tree, &render_ctx);
+            let mut out = String::new();
+            // Activation traits are method-local declarations rather than
+            // class fields. Preserve assignments where they occur in the tree.
+            let activation_declarations: Vec<_> = body
+                .traits
+                .iter()
+                .filter_map(|trait_| {
+                    let TraitData::Slot { type_index, .. } = trait_.data else {
+                        return None;
+                    };
+                    let name = render_ctx.slot_names.get(&(trait_.name as i32))?.clone();
+                    let ty = type_name(self.abc, type_index);
+                    let keyword = if trait_.kind & 0x07 == trait_kind::CONST {
+                        "const"
+                    } else {
+                        "var"
+                    };
+                    Some((name, ty, keyword))
+                })
+                .collect();
+            let mut declared = HashSet::new();
+            let initializer_names: HashSet<_> = activation_initializers
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let text = render::body_to_source(&tree, &render_ctx).map_err(|e| e.to_string())?;
+            let is_initializer = class.is_some_and(|class| {
+                self.abc.instances[class].iinit == body.method
+                    || self.abc.classes.get(class).is_some_and(|class| class.cinit == body.method)
+            });
+            let activation_type_by_name = activation_declarations
+                .iter()
+                .filter(|(name, _, keyword)| {
+                    !is_initializer && *keyword == "var" && !initializer_names.contains(name.as_str())
+                })
+                .map(|(name, ty, _)| (name.as_str(), ty.as_str()))
+                .collect();
+            let (text, declared_in_place) =
+                declare_activation_slots_at_first_write(&text, &tree, &render_ctx, &activation_type_by_name);
+            for (name, ty, _) in &activation_declarations {
+                if !initializer_names.contains(name.as_str())
+                    && !declared_in_place.contains(name.as_str())
+                    && declared.insert(name.clone())
+                {
+                    writeln!(out, "         var {name}:{ty};").unwrap();
+                }
+            }
+            for (name, _) in &activation_initializers {
+                if let Some((_, ty, keyword)) = activation_declarations
+                    .iter()
+                    .find(|(declared_name, _, _)| declared_name == name)
+                {
+                    if declared.insert(name.clone()) {
+                        let source = activation_initializers
+                            .iter()
+                            .find_map(|(candidate, source)| (candidate == name).then_some(source))
+                            .expect("initializer declaration has a source");
+                        writeln!(out, "         {keyword} {name}:{ty} = {source};").unwrap();
+                    }
+                }
+            }
+            for line in text.lines() {
+                if line.is_empty() {
+                    out.push('\n');
+                } else {
+                    writeln!(out, "      {line}").unwrap();
+                }
+            }
+            Ok::<_, String>(out)
+        })();
+        match result {
+            Ok(source) => {
+                let markers = source.matches("\u{a7}\u{a7}").count();
+                if markers > 0 {
+                    writeln!(
+                        self.diagnostics,
+                        "MARKERS {path} script={script} class={class:?} body={ix} method={} count={markers}",
+                        body.method
+                    ).unwrap();
+                }
+                source
+            }
+            Err(error) => {
+                writeln!(
+                    self.diagnostics,
+                    "ERROR {path} script={script} class={class:?} body={ix} method={}: {error}",
+                    body.method
+                )
+                .unwrap();
+                format!(
+                    "         // fd decompilation failed: body={ix} method={}\n",
+                    body.method
+                )
+            }
+        }
+    }
+
+    fn fold_activation_initializers(
+        &self,
+        body: &MethodBody,
+        tree: &mut Vec<crate::fd::item::It>,
+        context: &render::RenderCtx,
+    ) -> Vec<(String, String)> {
+        let mut activation_traits = HashMap::new();
+        let mut activation_types = HashMap::new();
+        for trait_ in &body.traits {
+            let TraitData::Slot { type_index, .. } = trait_.data else {
+                continue;
+            };
+            let Some(name) = context.slot_names.get(&(trait_.name as i32)).cloned() else {
+                continue;
+            };
+            let target_type = (type_index != 0).then(|| {
+                let chain = names::Names::new(self.abc).get_name_with_ns(type_index, false);
+                behav::type_of_chain(chain)
+            });
+            if let Some(target_type) = &target_type {
+                activation_types.insert(trait_.name as i32, target_type.clone());
+            }
+            activation_traits.insert(name, target_type);
+        }
+        if activation_traits.is_empty() {
+            return Vec::new();
+        }
+        let mut visited = HashSet::new();
+        for item in tree.iter() {
+            Self::apply_activation_slot_types(item, &activation_types, &mut visited);
+        }
+
+        let mut initializers = Vec::new();
+        let mut initialized_names = HashSet::new();
+        let mut folded_items = HashSet::new();
+        for (index, item) in tree.iter().enumerate() {
+            let (slot_name, value) = {
+                let borrowed = item.borrow();
+                match &borrowed.k {
+                    K::SetSlot {
+                        slot_name: Some(slot_name),
+                        compound_operator: None,
+                        ..
+                    } => (Some(*slot_name), borrowed.value.clone()),
+                    K::Empty | K::Comment | K::DocComment | K::ScriptEnd => (None, None),
+                    _ => break,
+                }
+            };
+            let Some(slot_name) = slot_name else {
+                continue;
+            };
+            let Some(name) = context.slot_names.get(&slot_name) else {
+                break;
+            };
+            let Some(target_type) = activation_traits.get(name) else {
+                break;
+            };
+            // ASC may write the default to a captured const before copying
+            // parameters into other slots. Only collapse the dead default
+            // when the intervening writes cannot read the activation.
+            let repeated = initialized_names.contains(name);
+            if repeated {
+                let is_const = body.traits.iter().any(|t| {
+                    t.name as i32 == slot_name && t.kind & 7 == trait_kind::CONST
+                });
+                let previous = tree[..index].iter().rposition(|cmd| matches!(
+                    cmd.borrow().k, K::SetSlot { slot_name: Some(n), .. } if n == slot_name
+                ));
+                if !is_const || !previous.is_some_and(|pos| {
+                    tree[pos].borrow().value.as_ref().is_some_and(|v| matches!(
+                        v.borrow().k, K::Null | K::Undefined | K::Int(0) | K::Nan | K::False | K::Bool(false)
+                    )) && tree[pos + 1..index].iter().all(|cmd| {
+                        cmd.borrow().value.as_ref().is_some_and(|v| {
+                            trivial_local_value(v) || matches!(v.borrow().k, K::LocalReg { .. })
+                        })
+                    })
+                }) {
+                    break;
+                }
+            }
+            let Some(value) = value else {
+                break;
+            };
+            let value = target_type.as_ref().map_or(value.clone(), |target| {
+                render::set_type_coerce_value(&value, target)
+            });
+            let Some(source) = self.render_initializer_value(&value, context) else {
+                break;
+            };
+            if source.contains('\n') || source.contains("§§") {
+                break;
+            }
+            if repeated {
+                initializers.retain(|(n, _)| n != name);
+            }
+            initialized_names.insert(name.clone());
+            initializers.push((name.clone(), source));
+            folded_items.insert(index);
+        }
+        if !folded_items.is_empty() {
+            *tree = tree
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| (!folded_items.contains(&index)).then(|| item.clone()))
+                .collect();
+        }
+        initializers
+    }
+
+    fn apply_activation_slot_types(
+        item: &crate::fd::item::It,
+        slot_types: &HashMap<i32, crate::fd::item::It>,
+        visited: &mut HashSet<usize>,
+    ) {
+        let pointer = std::rc::Rc::as_ptr(item) as usize;
+        if !visited.insert(pointer) {
+            return;
+        }
+        let children = behav::sub_items(item);
+        {
+            let mut borrowed = item.borrow_mut();
+            match &mut borrowed.k {
+                K::SetSlot {
+                    slot_name: Some(slot),
+                    ty,
+                    ..
+                } => {
+                    if let Some(target) = slot_types.get(slot) {
+                        *ty = Some(target.clone());
+                    }
+                }
+                K::GetSlot {
+                    slot_name: Some(slot),
+                    slot_ty,
+                    ..
+                } => {
+                    if let Some(target) = slot_types.get(slot) {
+                        *slot_ty = Some(target.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for child in children {
+            Self::apply_activation_slot_types(&child, slot_types, visited);
+        }
+    }
+
+    fn collect_functions(
+        &mut self,
+        items: &[crate::fd::item::It],
+        path: &str,
+        parent: &graph::MethodContext,
+        functions: &mut HashMap<i32, render::FunctionRender>,
+    ) {
+        for item in items {
+            let closure = {
+                let borrowed = item.borrow();
+                match &borrowed.k {
+                    K::NewFunction {
+                        method_index,
+                        class_index,
+                        script_index,
+                        is_static,
+                        scope_stack,
+                        local_scope_stack,
+                        ..
+                    } => Some((
+                        *method_index,
+                        *class_index,
+                        *script_index,
+                        *is_static,
+                        scope_stack.clone(),
+                        local_scope_stack.clone(),
+                    )),
+                    _ => None,
+                }
+            };
+            if let Some((
+                method_index,
+                class_index,
+                script_index,
+                is_static,
+                scope_stack,
+                local_scope_stack,
+            )) = closure
+            {
+                if !functions.contains_key(&method_index) {
+                    let body_index = self
+                        .abc
+                        .bodies
+                        .iter()
+                        .position(|body| body.method == method_index as u32);
+                    if let Some(body_index) = body_index {
+                        if !parent.call_stack.contains(&body_index) {
+                            let body = &self.abc.bodies[body_index];
+                            let nested = (|| {
+                                let insns =
+                                    decode_insns(&body.code).map_err(|e| format!("decode: {e}"))?;
+                                let local_reg_names = local_names(self.abc, body, &insns);
+                                let mut call_stack = parent.call_stack.clone();
+                                call_stack.push(body_index);
+                                let context = graph::MethodContext {
+                                    class_index,
+                                    script_index,
+                                    is_static,
+                                    local_reg_names: local_reg_names.clone(),
+                                    // Captured scopes precede this function's own
+                                    // getscopeobject indices (AVM2 getouterscope).
+                                    scope_stack: scope_stack.into_iter().chain(local_scope_stack).collect(),
+                                    local_scope_stack: Vec::new(),
+                                    call_stack,
+                                    external_static_const_traits: self
+                                        .external_static_const_traits
+                                        .clone(),
+                                    player_traits: parent.player_traits.clone(),
+                                };
+                                let tree = graph::decompile_body_with_context(
+                                    self.abc, body, body_index, &insns, path, &context,
+                                )
+                                .map_err(|e| format!("graph: {e}"))?;
+                                self.collect_functions(&tree, path, &context, functions);
+                                let (params, return_type) =
+                                    super::method_signature(self.abc, method_index as u32, true);
+                                Ok::<_, String>(render::FunctionRender {
+                                    params,
+                                    return_type,
+                                    activation: body.traits.iter().filter_map(|t| {
+                                        let TraitData::Slot { type_index, .. } = t.data else { return None };
+                                        let name = self.slot_names.get(&(t.name as i32))?;
+                                        Some((name.clone(), type_name(self.abc, type_index)))
+                                    }).collect(),
+                                    body: tree,
+                                    local_reg_names,
+                                    this_class: usize::try_from(class_index)
+                                        .ok()
+                                        .and_then(|index| self.abc.instances.get(index))
+                                        .map(|instance| {
+                                            names::Names::new(self.abc)
+                                                .get_name_with_ns(instance.name, false)
+                                        }),
+                                })
+                            })();
+                            match nested {
+                                Ok(function) => {
+                                    functions.insert(method_index, function);
+                                }
+                                Err(error) => {
+                                    writeln!(
+                                        self.diagnostics,
+                                        "ERROR {path} nested-function method={method_index}: {error}"
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut children = behav::sub_items(item);
+            if let Some(value) = item.borrow().value.clone() {
+                if children
+                    .iter()
+                    .all(|child| !std::rc::Rc::ptr_eq(child, &value))
+                {
+                    children.push(value);
+                }
+            }
+            for child in children {
+                self.collect_functions(std::slice::from_ref(&child), path, parent, functions);
+            }
+        }
+    }
+
+    fn render_initializer_remainder(
+        &mut self,
+        body_index: usize,
+        class: usize,
+        script: i32,
+        is_static: bool,
+        path: &str,
+        tree: &[crate::fd::item::It],
+    ) -> Option<String> {
+        let abc = self.abc;
+        let body = abc.bodies.get(body_index)?;
+        let insns = decode_insns(&body.code).ok()?;
+        let context = graph::MethodContext {
+            class_index: class as i32,
+            script_index: script,
+            is_static,
+            local_reg_names: local_names(self.abc, body, &insns),
+            scope_stack: Vec::new(),
+            local_scope_stack: Vec::new(),
+            call_stack: vec![body_index],
+            external_static_const_traits: self.external_static_const_traits.clone(),
+            player_traits: self.player_traits.clone(),
+        };
+        let mut functions = HashMap::new();
+        self.collect_functions(tree, path, &context, &mut functions);
+        let render_ctx = render::RenderCtx {
+            local_reg_names: context.local_reg_names,
+            slot_names: self.slot_names.clone(),
+            this_class: Some(
+                names::Names::new(self.abc).get_name_with_ns(self.abc.instances[class].name, false),
+            ),
+            getlex_static_owners: self.static_getlex_owners.clone(),
+            getlex_visible_static_owners: visible_static_owners(self.abc, class),
+            namespace_aliases: self.namespace_aliases.clone(),
+            mx_internal_qnames: self.mx_internal_qnames.clone(),
+            functions,
+            ..render::RenderCtx::default()
+        };
+        let text = render::body_to_source(tree, &render_ctx).ok()?;
+        let mut out = String::new();
+        if !is_static {
+            let mut declared = HashSet::new();
+            for trait_ in &body.traits {
+                if let TraitData::Slot { type_index, .. } = trait_.data {
+                    if let Some(name) = self.slot_names.get(&(trait_.name as i32)) {
+                        if declared.insert(name) {
+                            let ty = type_name(self.abc, type_index);
+                            let keyword = if trait_.kind & 0x07 == trait_kind::CONST {
+                                "const"
+                            } else {
+                                "var"
+                            };
+                            writeln!(out, "         {keyword} {name}:{ty};").ok()?;
+                        }
+                    }
+                }
+            }
+        }
+        let indent = if is_static { "   " } else { "      " };
+        for line in text.lines() {
+            if line.is_empty() {
+                out.push('\n');
+            } else {
+                writeln!(out, "{indent}{line}").ok()?;
+            }
+        }
+        Some(out)
+    }
+
+    fn render_initializer_value(
+        &self,
+        value: &crate::fd::item::It,
+        context: &render::RenderCtx,
+    ) -> Option<String> {
+        // TraitSlotConst.toString renders its AssignedValue through the same
+        // GraphTextWriter as the trait. Preserve that indentation for nested
+        // literals instead of interpolating independently rendered fields.
+        let mut formatting = Formatting::default();
+        formatting.new_line_chars = "\n";
+        let mut writer = Writer::new(formatting, 2);
+        render::append_to(&mut writer, value, context).ok()?;
+        let source = writer.as_str();
+        let first_indent = formatting.indent_string.repeat(2);
+        Some(source.strip_prefix(&first_indent).unwrap_or(source).to_owned())
+    }
+
+    fn class(
+        &mut self,
+        ix: usize,
+        path: &str,
+        all_classes: &HashSet<String>,
+        player: &PlayerTraits,
+        package_scoped: bool,
+    ) -> String {
+        let abc = self.abc;
+        let script = self.owner_script(ix);
+        let mut folded = Vec::new();
+        let mut static_init_source = String::new();
+        let mut instance_folded = HashMap::new();
+        let mut instance_init_source = None;
+        if abc.instances[ix].flags & 0x04 == 0 {
+            if let Some(init) = body_ix_for(abc, abc.instances[ix].iinit) {
+                if let Some((values, remainder)) =
+                    self.fold_instance_initializers(ix, script, init, path)
+                {
+                    if !values.is_empty() {
+                        instance_folded = values;
+                        instance_init_source = Some(remainder);
+                    }
+                }
+            }
+        }
+        if let Some(init) = abc.classes.get(ix).and_then(|c| body_ix_for(abc, c.cinit)) {
+            match self.fold_static_initializers(ix, script, init, path) {
+                Some((values, remainder)) => {
+                    folded = values;
+                    static_init_source = remainder;
+                }
+                None => self.unplaced_init(init, Some(ix), script, path, "class"),
+            }
+        }
+        let movie_metadata = self.movie_metadata.clone();
+        render_class_with(
+            abc,
+            ix,
+            player,
+            all_classes,
+            false,
+            package_scoped,
+            &folded,
+            &instance_folded,
+            &static_init_source,
+            instance_init_source.as_deref(),
+            movie_metadata.as_ref(),
+            &mut |body, _, is_static, _| {
+                body.map_or_else(
+                    || "         // no method body (interface/native/stripped)\n".into(),
+                    |bid| self.body(bid, Some(ix), script, is_static, path),
+                )
+            },
+        )
+        .expect("ABC class index should exist")
+    }
+
+    /// FFDec's assignedValues path moves static field initialization values
+    /// to their traits. Values that read initializer-local registers stay in
+    /// the static initializer body, as do side-effecting commands which
+    /// FFDec leaves after its assignedValues pass.
+    fn fold_static_initializers(
+        &mut self,
+        class: usize,
+        script: i32,
+        body_index: usize,
+        path: &str,
+    ) -> Option<(Vec<(String, String)>, String)> {
+        let abc = self.abc;
+        let body = &abc.bodies[body_index];
+        let Ok(insns) = decode_insns(&body.code) else {
+            return None;
+        };
+        let context = graph::MethodContext {
+            class_index: class as i32,
+            script_index: script,
+            is_static: true,
+            local_reg_names: local_names(abc, body, &insns),
+            scope_stack: Vec::new(),
+            local_scope_stack: Vec::new(),
+            call_stack: vec![body_index],
+            external_static_const_traits: self.external_static_const_traits.clone(),
+            player_traits: self.player_traits.clone(),
+        };
+        let Ok(tree) =
+            graph::decompile_body_with_context(abc, body, body_index, &insns, path, &context)
+        else {
+            return None;
+        };
+        let commands: Vec<_> = tree
+            .iter()
+            .filter(|item| !matches!(item.borrow().k, K::ScriptEnd))
+            .collect();
+        // Empty initializers are fully represented by the class declaration.
+        let mut folded = Vec::new();
+        let mut remainder = Vec::new();
+        let mut seen = HashSet::new();
+        let value_ctx = render::RenderCtx {
+            local_reg_names: context.local_reg_names.clone(),
+            slot_names: self.slot_names.clone(),
+            this_class: Some(
+                names::Names::new(abc).get_name_with_ns(abc.instances[class].name, false),
+            ),
+            namespace_aliases: self.namespace_aliases.clone(),
+            ..render::RenderCtx::default()
+        };
+        for command in commands {
+            let borrowed = command.borrow();
+            let Some(name) =
+                class_initializer_target_name(abc, &abc.classes[class].traits, command)
+            else {
+                remainder.push((*command).clone());
+                continue;
+            };
+            if !abc.classes[class].traits.iter().any(|trait_| {
+                matches!(trait_.data, TraitData::Slot { .. })
+                    && simple_name(abc, trait_.name) == name
+            }) || seen.contains(&name)
+            {
+                remainder.push((*command).clone());
+                continue;
+            }
+            let Some(value) = borrowed.value.as_ref() else {
+                remainder.push((*command).clone());
+                continue;
+            };
+            if !initializer_value_has_no_locals(value) {
+                remainder.push((*command).clone());
+                continue;
+            }
+            let Some(source) = self.render_initializer_value(value, &value_ctx) else {
+                remainder.push((*command).clone());
+                continue;
+            };
+            if source.contains("§§") {
+                remainder.push((*command).clone());
+                continue;
+            }
+            seen.insert(name.clone());
+            folded.push((name, source));
+        }
+        let source =
+            self.render_initializer_remainder(body_index, class, script, true, path, &remainder)?;
+        Some((folded, source))
+    }
+
+    /// Fold safe `this.field = new ...` assignments from iinit into instance
+    /// field declarations and render all remaining constructor statements.
+    fn fold_instance_initializers(
+        &mut self,
+        class: usize,
+        script: i32,
+        body_index: usize,
+        path: &str,
+    ) -> Option<(HashMap<String, String>, String)> {
+        let abc = self.abc;
+        let body = abc.bodies.get(body_index)?;
+        let insns = decode_insns(&body.code).ok()?;
+        let context = graph::MethodContext {
+            class_index: class as i32,
+            script_index: script,
+            is_static: false,
+            local_reg_names: local_names(abc, body, &insns),
+            scope_stack: Vec::new(),
+            local_scope_stack: Vec::new(),
+            call_stack: vec![body_index],
+            external_static_const_traits: self.external_static_const_traits.clone(),
+            player_traits: self.player_traits.clone(),
+        };
+        let tree =
+            graph::decompile_body_with_context(abc, body, body_index, &insns, path, &context)
+                .ok()?;
+        let traits = &abc.instances[class].traits;
+        let commands: Vec<_> = tree
+            .iter()
+            .filter(|item| !matches!(item.borrow().k, K::ScriptEnd))
+            .collect();
+        let mut folded = HashMap::new();
+        let mut remainder = Vec::new();
+        let value_ctx = render::RenderCtx {
+            local_reg_names: context.local_reg_names.clone(),
+            slot_names: self.slot_names.clone(),
+            this_class: Some(
+                names::Names::new(abc).get_name_with_ns(abc.instances[class].name, false),
+            ),
+            namespace_aliases: self.namespace_aliases.clone(),
+            ..render::RenderCtx::default()
+        };
+        let folded_consts = leading_constructor_const_initializers(traits, &commands)
+            .and_then(|entries| {
+                entries.into_iter().map(|(index, name, value)| {
+                    let source = self.render_initializer_value(&value, &value_ctx)?;
+                    (!source.contains('\u{a7}')).then(|| (index, simple_name(abc, name), source))
+                }).collect::<Option<Vec<_>>>()
+            }).unwrap_or_default();
+        let mut consumed = HashSet::new();
+        for (index, name, source) in folded_consts {
+            folded.insert(name, source);
+            consumed.insert(index);
+        }
+        let mut initializer_prefix = true;
+        for (index, command) in commands.into_iter().enumerate() {
+            if consumed.contains(&index) {
+                continue;
+            }
+            let borrowed = command.borrow();
+            if !initializer_prefix {
+                remainder.push((*command).clone());
+                continue;
+            }
+            // Local declarations inserted by the graph pass can precede
+            // pre-super field initializers without contributing side effects.
+            if matches!(&borrowed.k, K::Declaration { assignment, show_value, .. }
+                if !*show_value || assignment.borrow().value.as_ref().is_some_and(trivial_local_value))
+                || matches!(&borrowed.k, K::SetLocal { .. } | K::Empty | K::Comment | K::DocComment
+                    | K::StoreNewActivation { .. })
+            {
+                remainder.push((*command).clone());
+                continue;
+            }
+            let Some(name) = instance_initializer_target_name(abc, traits, command) else {
+                initializer_prefix = false;
+                remainder.push((*command).clone());
+                continue;
+            };
+            // Some encoders put the same literal in both the trait and
+            // iinit. A const cannot be assigned a second time in AS3.
+            if let Some(value) = borrowed.value.as_ref() {
+                if let Some(t) = traits.iter().find(|t| t.kind & 7 == trait_kind::CONST
+                    && simple_name(abc, t.name) == name) {
+                    if let TraitData::Slot { value_index, value_kind, .. } = t.data {
+                        if matches!(value.borrow().k, K::Int(_) | K::Double(_) | K::Str { .. }
+                            | K::Bool(_) | K::Null | K::Undefined | K::Nan) {
+                            if let Some(source) = self.render_initializer_value(value, &value_ctx) {
+                                if value_index == 0 || literal_from_kind(abc, value_kind, value_index).as_ref() == Some(&source) {
+                                    folded.insert(name, source);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !traits.iter().any(|trait_| {
+                matches!(trait_.kind & 0x07, trait_kind::SLOT | trait_kind::CONST)
+                    && simple_name(abc, trait_.name) == name
+                    && matches!(&trait_.data, TraitData::Slot { value_index: 0, .. })
+            }) || folded.contains_key(&name)
+            {
+                remainder.push((*command).clone());
+                continue;
+            }
+            let Some(value) = borrowed.value.as_ref() else {
+                remainder.push((*command).clone());
+                continue;
+            };
+            let is_creation = matches!(
+                &value.borrow().k,
+                K::NewArray { .. }
+                    | K::NewObject { .. }
+                    | K::Construct { .. }
+                    | K::ConstructProp { .. }
+            );
+            if requires_instance_scope(value) {
+                initializer_prefix = false;
+                remainder.push((*command).clone());
+                continue;
+            }
+            if !is_creation || !initializer_value_has_no_locals(value) {
+                remainder.push((*command).clone());
+                continue;
+            }
+            let Some(source) = self.render_initializer_value(value, &value_ctx) else {
+                remainder.push((*command).clone());
+                continue;
+            };
+            if source.contains("���") {
+                remainder.push((*command).clone());
+                continue;
+            }
+            folded.insert(name, source);
+        }
+        let source =
+            self.render_initializer_remainder(body_index, class, script, false, path, &remainder)?;
+        Some((folded, source))
+    }
+
+    /// Script initializer assignments use the same FFDec assignedValues
+    /// rule. The `newclass` bindings are structural: their corresponding
+    /// declarations are emitted as class files, so they are accounted for
+    /// by the class export rather than printed as source statements.
+    fn fold_script_initializers(
+        &self,
+        script_index: usize,
+        body_index: usize,
+        path: &str,
+    ) -> Option<HashMap<String, String>> {
+        let abc = self.abc;
+        let body = abc.bodies.get(body_index)?;
+        let insns = decode_insns(&body.code).ok()?;
+        let context = graph::MethodContext {
+            class_index: -1,
+            script_index: script_index as i32,
+            is_static: true,
+            local_reg_names: local_names(abc, body, &insns),
+            scope_stack: Vec::new(),
+            local_scope_stack: Vec::new(),
+            call_stack: vec![body_index],
+            external_static_const_traits: self.external_static_const_traits.clone(),
+            player_traits: self.player_traits.clone(),
+        };
+        let tree =
+            graph::decompile_body_with_context(abc, body, body_index, &insns, path, &context)
+                .ok()?;
+        let script = abc.scripts.get(script_index)?;
+        let script_classes: HashSet<String> = script
+            .traits
+            .iter()
+            .filter(|trait_| matches!(trait_.data, TraitData::Class { .. }))
+            .map(|trait_| simple_name(abc, trait_.name))
+            .collect();
+        let mut folded = HashMap::new();
+        for item in tree
+            .iter()
+            .filter(|item| !matches!(item.borrow().k, K::ScriptEnd))
+        {
+            let borrowed = item.borrow();
+            let is_new_class = borrowed.value.as_ref().is_some_and(
+                |value| matches!(&value.borrow().k, K::Unparsed { value } if value == "§§newclass"),
+            );
+            let name = match &borrowed.k {
+                K::SetProperty {
+                    object: Some(object),
+                    prop,
+                    compound_operator: None,
+                    ..
+                }
+                | K::InitProperty {
+                    object: Some(object),
+                    prop,
+                    compound_operator: None,
+                    ..
+                } => {
+                    let Some(name) = resolved_property_name(prop) else {
+                        return None;
+                    };
+                    if is_new_class
+                        && script_classes.contains(&name)
+                        && matches!(&object.borrow().k, K::This { .. } | K::Global)
+                    {
+                        name
+                    } else {
+                        let owner_matches = match &object.borrow().k {
+                            K::FindProperty { prop: found_prop } => {
+                                resolved_property_name(found_prop).as_deref() == Some(name.as_str())
+                            }
+                            K::GetLex {
+                                property_name: mn, ..
+                            } => u32::try_from(*mn)
+                                .ok()
+                                .is_some_and(|mn| simple_name(abc, mn) == name),
+                            _ => false,
+                        };
+                        if !owner_matches {
+                            return None;
+                        }
+                        name
+                    }
+                }
+                K::SetSlot {
+                    slot_index,
+                    compound_operator: None,
+                    ..
+                } => assigned_script_trait_name(abc, &script.traits, *slot_index)?,
+                _ => return None,
+            };
+            if script_classes.contains(&name) && is_new_class {
+                continue;
+            }
+            if !script.traits.iter().any(|trait_| {
+                matches!(trait_.kind & 0x07, trait_kind::SLOT | trait_kind::CONST)
+                    && simple_name(abc, trait_.name) == name
+            }) || folded.contains_key(&name)
+            {
+                return None;
+            }
+            let value = borrowed.value.as_ref()?;
+            if !initializer_value_has_no_locals(value) {
+                return None;
+            }
+            let mut writer = Writer::new(Formatting::default(), 0);
+            render::append_to(&mut writer, value, &render::RenderCtx::default()).ok()?;
+            let source = writer.to_string();
+            if source.contains("§§") {
+                return None;
+            }
+            folded.insert(name, source);
+        }
+        Some(folded)
+    }
+
+    fn unplaced_init(
+        &mut self,
+        ix: usize,
+        class: Option<usize>,
+        script: i32,
+        path: &str,
+        phase: &str,
+    ) {
+        let source = self.body(ix, class, script, true, path);
+        writeln!(
+            self.diagnostics,
+            "UNPLACED {phase} initializer {path} script={script} class={class:?} body={ix} method={}\n{source}",
+            self.abc.bodies[ix].method
+        ).unwrap();
+    }
+}
+
+/// A complete per-ABC fd class export and its non-fatal diagnostics. Callers
+/// must inspect diagnostics before accepting output; unresolved markers and
+/// initializer failures are never replaced with legacy decompilation.
+pub struct FdClassExport {
+    pub files: Vec<(String, String)>,
+    pub diagnostics: String,
+}
+
+/// Render all class and script traits in one ABC using the fd method engine.
+/// The exporter returns diagnostics alongside source so callers can report
+/// the exact class, script, body, and method that still needs support.
+pub fn render_abc_fd(abc: &Abc, player: &PlayerTraits) -> FdClassExport {
+    render_abc_fd_with_static_context(abc, player, &Default::default(), &Default::default())
+}
+
+pub fn render_abc_fd_with_static_const_traits(
+    abc: &Abc,
+    player: &PlayerTraits,
+    external_static_const_traits: &crate::classgen::StaticConstTraits,
+) -> FdClassExport {
+    render_abc_fd_with_static_context(
+        abc,
+        player,
+        external_static_const_traits,
+        &Default::default(),
+    )
+}
+
+pub fn render_abc_fd_with_static_context(
+    abc: &Abc,
+    player: &PlayerTraits,
+    external_static_const_traits: &crate::classgen::StaticConstTraits,
+    static_getlex_owners: &crate::classgen::StaticGetLexOwners,
+) -> FdClassExport {
+    render_abc_fd_with_static_context_and_movie_metadata(
+        abc,
+        player,
+        external_static_const_traits,
+        static_getlex_owners,
+        None,
+    )
+}
+
+pub fn render_abc_fd_with_static_context_and_movie_metadata(
+    abc: &Abc,
+    player: &PlayerTraits,
+    external_static_const_traits: &crate::classgen::StaticConstTraits,
+    static_getlex_owners: &crate::classgen::StaticGetLexOwners,
+    movie_metadata: Option<&crate::classgen::SwfMovieMetadata>,
+) -> FdClassExport {
+    render_abc_fd_with_static_context_and_movie_metadata_and_namespace_aliases(
+        abc,
+        player,
+        external_static_const_traits,
+        static_getlex_owners,
+        movie_metadata,
+        &Default::default(),
+    )
+}
+
+/// FFDec's ScriptPack writes one sorted import block for the traits after
+/// the package. Keep imports inside the primary package independent.
+fn append_private_class_sources(source: &mut String, helpers: &[String]) {
+    let mut imports = std::collections::BTreeSet::new();
+    let mut names = HashMap::new();
+    let mut bodies = Vec::new();
+    let mut ambiguous = false;
+    for helper in helpers {
+        let mut rest = helper.as_str();
+        while let Some((line, tail)) = rest.split_once('\n') {
+            let Some(name) = line.strip_prefix("import ").and_then(|line| line.strip_suffix(';')) else {
+                break;
+            };
+            imports.insert(name);
+            if let Some((_, bare)) = name.rsplit_once('.') {
+                // Distinct explicit short names may have been shortened
+                // in isolation. Do not add a cross-helper collision.
+                if (bare == "*" && helpers.len() > 1)
+                    || (bare != "*"
+                        && names.insert(bare, name).is_some_and(|previous| previous != name))
+                {
+                    ambiguous = true;
+                }
+            }
+            rest = tail;
+        }
+        bodies.push(rest.trim_start_matches(|c: char| c.is_whitespace()));
+    }
+    if ambiguous {
+        for (index, helper) in helpers.iter().enumerate() {
+            if index > 0 {
+                source.push('\n');
+            }
+            source.push_str(helper);
+        }
+        return;
+    }
+    let has_imports = !imports.is_empty();
+    for import in imports {
+        writeln!(source, "import {import};").unwrap();
+    }
+    if has_imports {
+        source.push('\n');
+    }
+    // ScriptPack separates successive traits, not the final trait from EOF.
+    for (index, body) in bodies.into_iter().enumerate() {
+        if index > 0 {
+            source.push('\n');
+        }
+        source.push_str(body);
+    }
+}
+
+#[test]
+fn private_helpers_share_one_import_header() {
+    let mut output = "package foo {}\n\n".to_string();
+    append_private_class_sources(
+        &mut output,
+        &[
+            "import foo.Z;\n \nclass First {}\n".into(),
+            "import foo.A;\nimport foo.Z;\n \nclass Second {}\n".into(),
+        ],
+    );
+    assert_eq!(
+        output,
+        "package foo {}\n\nimport foo.A;\nimport foo.Z;\n\nclass First {}\n\nclass Second {}\n"
+    );
+}
+
+pub fn render_abc_fd_with_static_context_and_movie_metadata_and_namespace_aliases(
+    abc: &Abc,
+    player: &PlayerTraits,
+    external_static_const_traits: &crate::classgen::StaticConstTraits,
+    static_getlex_owners: &crate::classgen::StaticGetLexOwners,
+    movie_metadata: Option<&crate::classgen::SwfMovieMetadata>,
+    namespace_aliases: &crate::classgen::NamespaceAliases,
+) -> FdClassExport {
+    render_abc_fd_filtered(abc, player, external_static_const_traits, static_getlex_owners,
+        movie_metadata, namespace_aliases, None)
+}
+
+pub(super) fn render_abc_fd_filtered(
+    abc: &Abc,
+    player: &PlayerTraits,
+    external_static_const_traits: &crate::classgen::StaticConstTraits,
+    static_getlex_owners: &crate::classgen::StaticGetLexOwners,
+    movie_metadata: Option<&crate::classgen::SwfMovieMetadata>,
+    namespace_aliases: &crate::classgen::NamespaceAliases,
+    filter: Option<&dyn Fn(&str) -> bool>,
+) -> FdClassExport {
+    let mut probe = Probe::new_with_movie_metadata(
+        abc,
+        external_static_const_traits.clone(),
+        static_getlex_owners.clone(),
+        movie_metadata.cloned(),
+        player.clone(),
+        namespace_aliases.clone(),
+    );
+    let all_classes = qualified_class_names(abc);
+    let layout = Layout::new(abc, As3Engine::Fd);
+    probe.diagnostics.push_str(&layout.diagnostics);
+    let mut files = std::collections::BTreeMap::new();
+    for (script_index, script) in abc.scripts.iter().enumerate() {
+        let classes = script_class_indices(abc, script);
+        let is_public = |ix| public_script_class(abc, ix);
+        let first = primary_script_class(abc, &classes);
+        for primary in classes.iter().copied().filter(|&ix| Some(ix) == first || is_public(ix)) {
+            let relative = layout.classes[&primary].clone();
+            if filter.is_some_and(|keep| !keep(&relative)) { continue; }
+            let mut source = probe.class(primary, &relative, &all_classes, player, true);
+            // Private helper classes belong after their script's package
+            // block, not in stand-alone export files.
+            if Some(primary) == first {
+                let helpers: Vec<_> = classes
+                    .iter()
+                    .copied()
+                    .filter(|&ix| ix != primary && !is_public(ix))
+                    .map(|helper| probe.class(helper, &relative, &all_classes, player, false))
+                    .collect();
+                append_private_class_sources(&mut source, &helpers);
+            }
+            if files.insert(relative.clone(), source).is_some() {
+                writeln!(
+                    probe.diagnostics,
+                    "ERROR duplicate class export path: {relative}"
+                )
+                .unwrap();
+            }
+        }
+
+        if filter.is_some_and(|keep| !layout.scripts.get(&script_index).is_some_and(|p| keep(p))) {
+            continue;
+        }
+        let script_folded = body_ix_for(abc, script.init)
+            .and_then(|ix| probe.fold_script_initializers(script_index, ix, "<script>"));
+        if let Some(ix) = body_ix_for(abc, script.init) {
+            if script_folded.is_none() {
+                probe.unplaced_init(ix, None, script_index as i32, "<script>", "script");
+            }
+        }
+        if let Some((relative, source)) = render_script_traits(
+            abc,
+            script,
+            player,
+            &all_classes,
+            script_folded.as_ref().unwrap_or(&HashMap::new()),
+            true,
+            &mut |ix, _, _, _| {
+                ix.map_or_else(String::new, |ix| {
+                    probe.body(ix, None, script_index as i32, true, "<script>")
+                })
+            },
+        ) {
+            let relative = layout.scripts.get(&script_index).cloned().unwrap_or(relative);
+            if files.insert(relative.clone(), source).is_some() {
+                writeln!(
+                    probe.diagnostics,
+                    "ERROR duplicate script export path: {relative}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    FdClassExport {
+        files: files.into_iter().collect(),
+        diagnostics: probe.diagnostics,
+    }
+}
+
+#[cfg(test)]
+fn collect_abcs(timeline: &Timeline, out: &mut Vec<Abc>) {
+    for tag in &timeline.tags {
+        let data = match tag.code {
+            code::DO_ABC => Some(tag.body.as_slice()),
+            code::DO_ABC2 => {
+                let data = tag.body.get(4..).expect("DoABC flags");
+                let end = data
+                    .iter()
+                    .position(|&b| b == 0)
+                    .expect("DoABC name terminator");
+                Some(&data[end + 1..])
+            }
+            _ => None,
+        };
+        if let Some(data) = data {
+            out.push(Abc::parse(data).expect("parse ABC for fd class export"));
+        }
+        if let Some(sprite) = &tag.sprite {
+            collect_abcs(sprite, out);
+        }
+    }
+}
+
+#[cfg(test)]
+fn write_file(root: &Path, relative: &str, data: &str) {
+    assert!(
+        relative.split('/').all(|segment| {
+            !segment.is_empty() && !matches!(segment, "." | "..") && !segment.contains(['\\', ':'])
+        }),
+        "unexpected export path: {relative}"
+    );
+    let file = root.join(relative);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // Exercise precisely the same file serialization as the CLI/XFL.
+    std::fs::write(file, crate::fd::writer::export_crlf(data).as_bytes()).unwrap();
+}
+
+#[test]
+fn fd_initializer_uses_the_same_writer_for_nested_objects() {
+    use crate::fd::item;
+    let make = |kind| item::mk(kind, None, None, item::prec::PRIMARY, None);
+    let object = |pairs| make(K::NewObject { pairs });
+    let abc = Abc::default();
+    let probe = Probe::new(&abc, Default::default(), Default::default());
+    let context = render::RenderCtx::default();
+    let nested = object(vec![
+        (
+            make(K::Int(1)),
+            object(vec![
+                (make(K::Int(2)), make(K::Int(3))),
+                (make(K::Int(4)), make(K::Int(5))),
+            ]),
+        ),
+        (make(K::Int(6)), object(vec![(make(K::Int(7)), make(K::Int(8)))])),
+    ]);
+    assert_eq!(
+        probe.render_initializer_value(&nested, &context).as_deref(),
+        Some("{\n         1:{\n            2:3,\n            4:5\n         },\n         6:{7:8}\n      }"),
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned local chat.swf; see docs/fd-engine-class-probe.md"]
+fn chat_class_export() {
+    let input = PathBuf::from(std::env::var_os("FD_CHAT_SWF").expect("set FD_CHAT_SWF"));
+    let reference = std::env::var_os("FD_CLASS_ORACLE").map(PathBuf::from);
+    let output = std::env::var_os("FD_CLASS_OUT").map(PathBuf::from);
+    let all = std::env::var_os("FD_CLASS_ALL").is_some();
+    let bytes = std::fs::read(input).expect("read chat.swf");
+    let swf = Swf::parse(&bytes).unwrap();
+    let mut abcs = Vec::new();
+    collect_abcs(&swf.timeline, &mut abcs);
+    let movie_metadata = crate::classgen::SwfMovieMetadata {
+        document_class: swf.document_class(),
+        width: swf.frame_rect.width_px().round() as i32,
+        height: swf.frame_rect.height_px().round() as i32,
+        background_color: swf
+            .background_color()
+            .map(|color| (color.r, color.g, color.b)),
+        frame_rate: swf.frame_rate,
+    };
+    let mut files = std::collections::BTreeMap::new();
+    let mut diagnostics = String::new();
+    let player = embedded_player_traits();
+    for (abc_index, abc) in abcs.iter().enumerate() {
+        let export = crate::classgen::render_abc_with_engine_and_abcs_and_movie_metadata(
+            abc,
+            &player,
+            crate::classgen::As3Engine::Fd,
+            &abcs,
+            Some(&movie_metadata),
+        );
+        for (relative, source) in export.files {
+            assert!(
+                files.insert(relative.clone(), source).is_none(),
+                "duplicate ABC export path: {relative}"
+            );
+        }
+        writeln!(diagnostics, "ABC {abc_index}\n{}", export.diagnostics).unwrap();
+    }
+    if let Some(root) = output {
+        std::fs::create_dir(&root).expect("FD_CLASS_OUT must be a new directory");
+        for (relative, text) in &files {
+            write_file(&root.join("as"), relative, text);
+        }
+        std::fs::write(root.join("diagnostics.txt"), &diagnostics).unwrap();
+    }
+    assert!(
+        !diagnostics.lines().any(|line| line.starts_with("ERROR ")),
+        "fd failures:\n{diagnostics}"
+    );
+    let candidate = files.get(SCROLLBAR).expect("fd must export UIScrollBar");
+    assert!(
+        candidate.contains("private static var defaultStyles:Object = {};"),
+        "empty cinit object must be folded into the static trait"
+    );
+    let layout_features = &files["mx/core/AdvancedLayoutFeatures.as"];
+    let static_order = [
+        "const COMPUTED_MATRIX3D_VALID",
+        "var reVT",
+        "var reV:",
+        "const RADIANS_PER_DEGREES",
+        "const ZERO_REPLACEMENT_IN_3D",
+        "var transformVector",
+    ];
+    let positions: Vec<_> = static_order
+        .iter()
+        .map(|name| layout_features.find(name).expect(name))
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    let context_popout = files
+        .get("ContextPopOut.as")
+        .expect("chat class export must include ContextPopOut");
+    let configure_start = context_popout
+        .find("function configurePopout()")
+        .expect("ContextPopOut.configurePopout must exist");
+    let configure_popout = context_popout[configure_start..]
+        .split("\n      }")
+        .next()
+        .unwrap();
+    let loop_end = configure_popout
+        .find("while(_loc6_ < _loc4_.length)")
+        .expect("configurePopout must retain the item loop");
+    let update_size = configure_popout
+        .find("this.updateSize(_loc5_);")
+        .expect("loop exit must retain updateSize");
+    assert!(
+        update_size > loop_end,
+        "configurePopout must emit updateSize after the item loop:\n{configure_popout}"
+    );
+    let string_util = files
+        .get("mx/utils/StringUtil.as")
+        .expect("chat class export must include StringUtil");
+    assert!(
+        string_util.contains("_loc3_--;"),
+        "decrement_i must translate to arithmetic instead of an unresolved marker"
+    );
+    let component = files
+        .get("fl/core/UIComponent.as")
+        .expect("chat class export must include UIComponent");
+    for axis in ["width", "height"] {
+        assert!(
+            component.contains(&format!("this.uiFocusRect.{axis} = this.{axis} + _loc2_ * 2;")),
+            "a write to uiFocusRect must read the original component {axis}"
+        );
+    }
+    for class in ["_kiwi/Managers/FocusManager.as", "fl/managers/FocusManager.as"] {
+        assert!(
+            files[class].contains("return _loc3_ > _loc4_ ? 1 : (_loc3_ < _loc4_ ? -1 : 0);"),
+            "{class} must retain nested conditional parentheses"
+        );
+    }
+    let component = &files["fl/core/UIComponent.as"];
+    assert!(component.contains("IME.enabled = true;"));
+    assert!(!component.contains("flash.system.IME.enabled"));
+    let base_button = &files["_kiwi/Controls/BaseButton.as"];
+    assert!(
+        base_button.contains("const GhostedFilter:ColorMatrixFilter = new ColorMatrixFilter(")
+            && !base_button.contains("this.GhostedFilter =")
+            && !base_button.contains("\u{a7}\u{a7}function"),
+        "pre-super const initializer must remain a const and be emitted at its declaration"
+    );
+    let descriptor = files
+        .get("mx/core/UIComponentDescriptor.as")
+        .expect("chat class export must include UIComponentDescriptor");
+    assert!(
+        descriptor.contains("use namespace mx_internal;"),
+        "mx_internal namespace use must precede the same-package class"
+    );
+    let ui_movie_clip = &files["mx/flash/UIMovieClip.as"];
+    for qualified in [
+        "function get transform() : flash.geom.Transform",
+        "new mx.geom.Transform(this)",
+        "param1 as mx.geom.Transform",
+    ] {
+        assert!(ui_movie_clip.contains(qualified), "ambiguous type use: {qualified}");
+    }
+    let locale_sorter = files
+        .get("mx/resources/LocaleSorter.as")
+        .expect("chat class export must include LocaleSorter");
+    assert!(
+        locale_sorter.contains("var promote:Function = function(param1:String):void")
+            && locale_sorter.contains("var locales:Array = trimAndNormalize(appLocales);")
+            && locale_sorter.contains("var preferenceLocales:Array = trimAndNormalize(systemPreferences);")
+            && locale_sorter.contains("delete hasLocale[param1];")
+            && !locale_sorter.contains("§§function"),
+        "anonymous function bodies must render with captured activation locals"
+    );
+    let manager = &files["mx/resources/ResourceManagerImpl.as"];
+    assert!(manager.contains("var readyHandler:Function = function(param1:ModuleEvent):void"));
+    assert!(manager.contains("         var errorHandler:Function;"));
+    if all {
+        let constants = files
+            .get("fl/core/InvalidationType.as")
+            .expect("constants class");
+        assert!(
+            constants.contains("public static const ALL:String = \"all\";"),
+            "literal cinit assignments must be folded into static traits"
+        );
+        let advanced = files
+            .get("mx/core/AdvancedLayoutFeatures.as")
+            .expect("static initializer class");
+        for expected in [
+            "private static var reV:Vector.<Vector3D> = new Vector.<Vector3D>();",
+            "reV.push(reVT);",
+            "reV.push(reVR);",
+            "reV.push(reVS);",
+        ] {
+            assert!(
+                advanced.contains(expected),
+                "class cinit assignment or residual command was lost: {expected}"
+            );
+        }
+        let compound = files
+            .get("mx/geom/CompoundTransform.as")
+            .expect("static initializer class with residual calls");
+        assert_eq!(compound.matches("decomposition.push(0);").count(), 5);
+    }
+    let method = |source: &str| {
+        source
+            .find("function updateScrollTargetProperties(")
+            .expect("updateScrollTargetProperties must exist")
+    };
+    let candidate = &candidate[method(candidate)..];
+    let candidate = candidate.split("\n      }").next().unwrap();
+    assert!(!candidate.contains("\u{a7}\u{a7}pop()"), "{candidate}");
+    assert!(!candidate.contains("return undefined;"), "{candidate}");
+    for expected in [
+        "var blockProg:String = null;",
+        "var hasPixelVS:Boolean = false;",
+        "var pageSize:Number = NaN;",
+        "blockProg,hasPixelVS);",
+        "catch(",
+    ] {
+        assert!(
+            candidate.contains(expected),
+            "missing fd regression fragment: {expected}\n{candidate}"
+        );
+    }
+    if let Some(root) = reference {
+        let oracle = std::fs::read_to_string(root.join(SCROLLBAR)).expect("read FFDec UIScrollBar");
+        let expected = &oracle[method(&oracle)..];
+        for needle in [
+            "var blockProg:String",
+            "var hasPixelVS:Boolean",
+            "hasPixelVS = false;",
+            "catch(",
+        ] {
+            assert!(
+                expected.contains(needle),
+                "unexpected oracle: missing {needle}"
+            );
+        }
+    }
+    eprintln!("fd class probe: {} candidates", files.len());
+}
+
+#[test]
+fn fd_activation_dup_preserves_slot_receiver() {
+    use swfdec_abc::model::{mn_kind, ns_kind, Multiname, Namespace, Trait};
+    let mut abc = Abc::default();
+    abc.pool.strings.push("captured".into());
+    abc.pool.namespaces.push(Namespace {
+        kind: ns_kind::PACKAGE,
+        name: 0,
+    });
+    abc.pool.multinames.push(Multiname {
+        kind: mn_kind::QNAME,
+        name: 1,
+        ns: 1,
+        ns_set: 0,
+        qname: 0,
+        params: vec![],
+    });
+    abc.bodies.push(MethodBody {
+        method: 0,
+        max_stack: 2,
+        local_count: 2,
+        init_scope_depth: 0,
+        max_scope_depth: 2,
+        // getlocal0; pushscope; newactivation; dup; setlocal1; pushscope;
+        // getscopeobject 1; pushbyte 7; setslot 1;
+        // getscopeobject 1; getslot 1; returnvalue
+        code: vec![
+            0xd0, 0x30, 0x57, 0x2a, 0xd5, 0x30, 0x65, 1, 0x24, 7, 0x6d, 1, 0x65, 1, 0x6c, 1, 0x48,
+        ],
+        exceptions: vec![],
+        traits: vec![Trait {
+            kind: trait_kind::SLOT,
+            name: 1,
+            data: TraitData::Slot {
+                slot_id: 1,
+                type_index: 0,
+                value_index: 0,
+                value_kind: 0,
+            },
+            metadata: vec![],
+        }],
+    });
+    let source = Probe::new(&abc, Default::default(), Default::default()).body(
+        0,
+        None,
+        -1,
+        false,
+        "synthetic",
+    );
+    assert!(source.contains("var captured:* = 7;"), "{source}");
+    assert!(source.contains("return captured;"), "{source}");
+    assert!(!source.contains("\u{a7}\u{a7}pop()"), "{source}");
+}

@@ -1,0 +1,11 @@
+[package]
+name = "trovepal-swf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tempfile = "3"
+swfdec-core = { path = "../../third_party/trove-swfdec/crates/swfdec-core" }
+swfdec-abc = { path = "../../third_party/trove-swfdec/crates/swfdec-abc" }
+swfdec-as3 = { path = "../../third_party/trove-swfdec/crates/swfdec-as3" }
+swfdec-xfl = { path = "../../third_party/trove-swfdec/crates/swfdec-xfl" }

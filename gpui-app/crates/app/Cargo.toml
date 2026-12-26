@@ -17,16 +17,15 @@ path = "src/main.rs"
 winresource = "0.1"
 
 [features]
-default = []
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("swf"))'] }
+default = ["swf"]
+swf = ["dep:trovepal-swf"]
 
 [dependencies]
 regex = "1"
 # 与 GPUI Kit 默认后端共用本地补丁，控制文件拖入并测试 DragOver 节流。
 gpui_platform_windows = "=0.3.0"
 trovepal-core = { path = "../../../crates/trovepal-core" }
+trovepal-swf = { path = "../../../crates/trovepal-swf", optional = true }
 gpui-kit = "=1.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

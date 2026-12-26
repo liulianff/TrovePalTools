@@ -8,10 +8,12 @@ TrovePal Tools 桌面端仓库（当前活跃版本基于 Rust + [GPUI Kit](http
 |---|---|---|
 | `gpui-app/` | **GPUI Kit 版桌面端**（含 `scripts/`、`installer/`） | **当前活跃** |
 | `crates/trovepal-core/` | 共享域核心（tmod 解析、汉化更新、游戏目录探测、字体与配置、服务层） | 共享 |
+| `crates/trovepal-swf/` | SWF 工具适配层（反编译、资源预览、SVG/XFL 导出） | 可选 feature（默认开启） |
+| `third_party/trove-swfdec/` | 内置 SWF 解析/反编译核心库（`LGPL-3.0-or-later`） | 内置依赖 |
 
 > 说明：
 > - 仓库默认已通过 `.gitignore` 忽略 `TrovePalTools/`、`tauri-app/`、`mygo/`、`nsh/`、`gpui-app/docs/` 等历史/内部目录，不会随 Git 提交。
-> - 本公开分支已移除依赖外部 `Trove-SWFdec` 仓库的可选 SWF 工具，可直接零外部仓库依赖编译。
+> - `trove-swfdec` 核心库已内置于 `third_party/trove-swfdec/`，克隆本仓库即可直接编译完整版本（含 SWF 工具），无需额外仓库依赖；如需精简构建可传入 `--no-default-features`。
 
 ## 从源码构建
 
@@ -75,4 +77,4 @@ cd gpui-app
 
 ## 开源协议
 
-本项目主体代码基于 [MIT License](LICENSE) 开源。`gpui-app/vendor/` 下包含少量上游 crate 的本地补丁副本，其权利与许可归各上游项目所有，请保留其原有许可证声明。
+本项目主体代码基于 [MIT License](LICENSE) 开源。`third_party/trove-swfdec/` 基于 `LGPL-3.0-or-later` 开源；`gpui-app/vendor/` 下包含少量上游 crate 的本地补丁副本，其权利与许可归各上游项目所有，请保留其原有许可证声明。

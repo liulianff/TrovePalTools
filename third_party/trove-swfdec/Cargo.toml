@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/swfdec-core", "crates/trove-swfdec", "crates/swfdec-abc", "crates/swfdec-avm1", "crates/trove-swfdec-app", "crates/swfdec-as3", "crates/swfdec-xfl"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "LGPL-3.0-or-later"
+authors = ["Trove-SWFdec"]
+
+# Keep the inflate codec fast in the desktop debug build. Workspace crates
+# retain their normal debug settings and release already optimizes the codec.
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+# Keep the interactive preview rasterizer responsive in desktop debug builds.
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
+[profile.dev.package."resvg:0.45.1"]
+opt-level = 2
+
+[profile.dev.package."usvg:0.45.1"]
+opt-level = 2
