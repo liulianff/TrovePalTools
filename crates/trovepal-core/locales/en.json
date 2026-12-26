@@ -603,7 +603,7 @@
   "about.updateTitle": "App update",
   "about.updateChannel": "Update channel",
   "about.updateChannelAuto": "Auto",
-  "about.updateChannelServer": "Official",
+  "about.updateChannelServer": "TrovePal",
   "about.updateChannelGitHub": "GitHub",
   "about.currentVerLabel": "Current version",
   "about.changelogSub": "What changed in each release",

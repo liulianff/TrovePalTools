@@ -618,7 +618,7 @@
   "about.updateTitle": "软件更新",
   "about.updateChannel": "更新渠道",
   "about.updateChannelAuto": "自动",
-  "about.updateChannelServer": "官方",
+  "about.updateChannelServer": "TrovePal",
   "about.updateChannelGitHub": "GitHub",
   "about.currentVerLabel": "当前版本",
   "about.changelogSub": "每个版本带来了什么",
