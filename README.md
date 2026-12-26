@@ -75,6 +75,21 @@ cd gpui-app
 > - 签名私钥位于本机用户目录（默认 `%USERPROFILE%\.tauri\trovepal.key` 与 `%USERPROFILE%\.wails-updater\updater.key`），**切勿提交到仓库**。
 > - 客户端验签公钥改为编译期通过环境变量 `TROVEPAL_UPDATE_PUBKEY` 注入，仓库中不再内置公钥。
 > - 推送 `v*` tag 会由 `.github/workflows/release.yml` 自动构建并发布 `TrovePalTools.exe`、`TrovePalTools.exe.gz` 与 `TrovePalTools-Setup-<版本>.exe` 到 GitHub Releases。
+
+### 生成与使用更新签名密钥（minisign）
+
+自更新官方渠道使用 minisign 验签。如果你要自行分发带签名验证的更新包，首次在本地生成密钥对：
+
+```powershell
+# 生成私钥文件（默认保存到 %USERPROFILE%\.tauri\trovepal.key），命令会同时打印对应的公钥
+npx --yes @tauri-apps/cli@2 signer generate -w "$env:USERPROFILE\.tauri\trovepal.key"
+```
+
+- **私钥**：仅保留在本机（如 `%USERPROFILE%\.tauri\trovepal.key`），**切勿提交到仓库或上传到公开环境**；执行 `.\scripts\release.ps1` 时会自动读取并签名。
+- **公钥**：将命令输出的公钥（单行 Base64）填入：
+  - 本地：`gpui-app\.env.release.ps1` 中的 `$env:TROVEPAL_UPDATE_PUBKEY = "<公钥>"`；
+  - GitHub Actions（可选）：仓库 **Settings → Secrets and variables → Actions** 中新增 `TROVEPAL_UPDATE_PUBKEY`。
+- **说明**：未配置 `TROVEPAL_UPDATE_PUBKEY` 时不影响本地编译和使用，仅在走官方渠道执行签名校验时会拒绝安装未验签的更新包。
 > - 未设置 `TROVEPAL_PRIMARY_URL` / `TROVEPAL_FALLBACK_URL` 时，发版脚本会在构建前直接拦截，防止误发空后端版本。
 > - `DEPLOY_COM_HOST` / `DEPLOY_BACKEND_PATH` 未设置时，加 `-Upload` 会直接提示并终止，脚本中不保留硬编码服务器地址。
 > - 双签脚本已内置于 `gpui-app/scripts/sign-update.ps1`；minisign 签名通过 `npx --yes @tauri-apps/cli@2 signer sign` 执行，不依赖旧版目录。
