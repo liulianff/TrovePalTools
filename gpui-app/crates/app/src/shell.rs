@@ -1223,11 +1223,16 @@ impl AppShell {
         self.app_update_bg_busy = true;
         self.last_app_update_check = Some(Instant::now());
         let base = self.cfg.backend_url.clone();
+        let channel = trovepal_core::selfupdate::UpdateChannel::parse(&self.cfg.update_channel);
         let task = cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    trovepal_core::selfupdate::check(&base, trovepal_core::service::APP_VERSION)
+                    trovepal_core::selfupdate::check_channel(
+                        &base,
+                        channel,
+                        trovepal_core::service::APP_VERSION,
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -1381,11 +1386,16 @@ impl AppShell {
         self.last_app_update_check = Some(Instant::now());
         cx.notify();
         let base = self.cfg.backend_url.clone();
+        let channel = trovepal_core::selfupdate::UpdateChannel::parse(&self.cfg.update_channel);
         let task = cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    trovepal_core::selfupdate::check(&base, trovepal_core::service::APP_VERSION)
+                    trovepal_core::selfupdate::check_channel(
+                        &base,
+                        channel,
+                        trovepal_core::service::APP_VERSION,
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {

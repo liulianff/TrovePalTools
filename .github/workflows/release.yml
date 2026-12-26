@@ -40,24 +40,70 @@ jobs:
           workspaces: |
             gpui-app -> target
 
-      - name: Build TrovePalTools
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Build TrovePalTools and package assets
         working-directory: gpui-app
         shell: pwsh
         run: |
           $profile = "${{ inputs.profile || 'release' }}"
           cargo build -p trovepal-app --profile $profile
-          New-Item -ItemType Directory -Force -Path "${{ github.workspace }}/dist" | Out-Null
-          Copy-Item "target/$profile/TrovePalTools.exe" "${{ github.workspace }}/dist/TrovePalTools.exe"
+
+          $dist = Join-Path "${{ github.workspace }}" "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $exeSrc = (Resolve-Path "target/$profile/TrovePalTools.exe").Path
+          $exeOut = Join-Path $dist "TrovePalTools.exe"
+          Copy-Item $exeSrc $exeOut -Force
+
+          # 预压缩主程序（供应用内 GitHub 更新渠道优先拉取）
+          $gzOut = Join-Path $dist "TrovePalTools.exe.gz"
+          $inStream = [System.IO.File]::OpenRead($exeOut)
+          $outStream = [System.IO.File]::Create($gzOut)
+          $gzip = New-Object System.IO.Compression.GZipStream($outStream, [System.IO.Compression.CompressionLevel]::Optimal)
+          try {
+            $inStream.CopyTo($gzip)
+          } finally {
+            $gzip.Dispose()
+            $outStream.Dispose()
+            $inStream.Dispose()
+          }
+
+          # 解析版本号（tag 推送取 tag，手动触发读 gpui-app/Cargo.toml）
+          $ref = "${{ github.ref }}"
+          if ($ref.StartsWith("refs/tags/v")) {
+            $ver = $ref.Substring("refs/tags/v".Length)
+          } else {
+            $cargoText = Get-Content "Cargo.toml" -Raw
+            if ($cargoText -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = "0.0.0"
+            }
+          }
+
+          # 构建 NSIS 安装包
+          $nsi = (Resolve-Path "installer/trovepal-gpui.nsi").Path
+          $ico = (Resolve-Path "crates/app/app.ico").Path
+          $setupOut = Join-Path $dist "TrovePalTools-Setup-$ver.exe"
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { $makensis = "makensis" }
+          & $makensis "/DVERSION=$ver" "/DEXE_SRC=$exeOut" "/DICON_SRC=$ico" "/DOUT_FILE=$setupOut" $nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+
+          Get-ChildItem $dist | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}}
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: TrovePalTools-windows-x64
-          path: dist/TrovePalTools.exe
+          path: dist/
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/TrovePalTools.exe
+          files: dist/*
           generate_release_notes: true

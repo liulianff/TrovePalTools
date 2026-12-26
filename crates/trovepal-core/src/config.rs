@@ -60,6 +60,9 @@ pub struct TargetCfg {
 pub struct Config {
     #[serde(rename = "BackendURL")]
     pub backend_url: String,
+    /// 应用更新渠道："" / "auto"（优先官方，失败或未配置时回落 GitHub）、"server"（仅官方）、"github"（仅 GitHub Releases）
+    #[serde(rename = "UpdateChannel")]
+    pub update_channel: String,
     #[serde(rename = "Language")]
     pub language: String,
     #[serde(rename = "DownloadPath")]
@@ -122,6 +125,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             backend_url: String::new(),
+            update_channel: String::new(),
             language: "zh-Hans".to_string(),
             // 相对路径按应用数据目录解析,见 updater::run_once
             download_path: "downloads".to_string(),
@@ -453,6 +457,9 @@ pub fn load(path: &Path) -> ParsedIni {
                         cfg.backend_url = val;
                     }
                 }
+                "update_channel" => {
+                    cfg.update_channel = val;
+                }
                 "language" => {
                     if !val.is_empty() {
                         cfg.language = val;
@@ -540,6 +547,9 @@ pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
     b.push_str("[Settings]\r\n");
     if !cfg.backend_url.is_empty() {
         b.push_str(&format!("backend_url={}\r\n", cfg.backend_url));
+    }
+    if !cfg.update_channel.is_empty() {
+        b.push_str(&format!("update_channel={}\r\n", cfg.update_channel));
     }
     b.push_str(&format!("language={}\r\n", cfg.language));
     b.push_str(&format!("download_path={}\r\n", cfg.download_path));

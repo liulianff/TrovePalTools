@@ -261,10 +261,16 @@ impl AppShell {
             AppUpdateState::Idle => (i18n::t("about.suIdleHint"), p.ink3),
             AppUpdateState::Checking => (i18n::t("about.suChecking"), p.sky),
             AppUpdateState::Ready => match self.app_update.as_ref() {
-                Some(u) => (
-                    i18n::tf("about.suReleased", &[u.version.clone()]),
-                    p.good,
-                ),
+                Some(u) => {
+                    let base = i18n::tf("about.suReleased", &[u.version.clone()]);
+                    let label = match u.source {
+                        trovepal_core::selfupdate::UpdateSource::GitHub => {
+                            format!("{base} · GitHub")
+                        }
+                        trovepal_core::selfupdate::UpdateSource::Server => base,
+                    };
+                    (label, p.good)
+                }
                 None => (i18n::t("about.suIdleHint"), p.ink3),
             },
             AppUpdateState::Installing => {
@@ -377,6 +383,96 @@ impl AppShell {
                 )
                 .child(actions),
         );
+
+        // 更新渠道切换：自动（优先官方，失败或未配置回落 GitHub）/ 官方 / GitHub
+        let cur_channel =
+            trovepal_core::selfupdate::UpdateChannel::parse(&self.cfg.update_channel);
+        let mut ch_row = h_flex()
+            .mt(px(10.))
+            .pt(px(10.))
+            .border_t_1()
+            .border_color(p.line)
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.ink3)
+                    .mr(px(2.))
+                    .child(t_or("about.updateChannel", "更新渠道")),
+            );
+        for (ch, label) in [
+            (
+                trovepal_core::selfupdate::UpdateChannel::Auto,
+                t_or("about.updateChannelAuto", "自动"),
+            ),
+            (
+                trovepal_core::selfupdate::UpdateChannel::Server,
+                t_or("about.updateChannelServer", "官方"),
+            ),
+            (
+                trovepal_core::selfupdate::UpdateChannel::GitHub,
+                t_or("about.updateChannelGitHub", "GitHub"),
+            ),
+        ] {
+            let active = cur_channel == ch;
+            ch_row = ch_row.child(
+                div()
+                    .id(SharedString::from(format!("upd-ch-{}", ch.as_str())))
+                    .cursor_pointer()
+                    .h(px(22.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .text_size(px(11.))
+                    .border_1()
+                    .border_color(if active {
+                        p.accent.opacity(0.5)
+                    } else {
+                        p.line
+                    })
+                    .bg(if active { p.accent_soft } else { p.bg })
+                    .text_color(if active { p.accent_text } else { p.ink2 })
+                    .hover(move |s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(p.hover).border_color(p.line2).text_color(p.ink)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = ch.as_str().to_string();
+                        if this.cfg.update_channel == next {
+                            return;
+                        }
+                        this.cfg.update_channel = next;
+                        if let Err(e) = this.service.save_config(this.cfg.clone()) {
+                            this.push_toast(e, crate::overlay::Tone::Danger, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        ch_row = ch_row.child(div().flex_1()).child(
+            div()
+                .id("upd-ch-gh-link")
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(p.ink3)
+                .hover(|s| s.text_color(p.accent_text).underline())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Err(e) = this
+                        .service
+                        .open_external(trovepal_core::selfupdate::GITHUB_RELEASES_URL)
+                    {
+                        this.push_toast(e, crate::overlay::Tone::Danger, cx);
+                    }
+                }))
+                .child("GitHub Releases ↗"),
+        );
+        card = card.child(ch_row);
 
         // 下载中显示真实百分比（总长未知时退回不定态进度条）
         if matches!(self.app_update_state, AppUpdateState::Installing) {

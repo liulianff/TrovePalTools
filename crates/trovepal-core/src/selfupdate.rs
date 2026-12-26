@@ -26,6 +26,49 @@ const PUBKEY_B64: &str = match option_env!("TROVEPAL_UPDATE_PUBKEY") {
     None => "",
 };
 
+/// GitHub Releases 更新仓库（默认 `liulianff/TrovePalTools`）。
+pub const GITHUB_REPO: &str = "liulianff/TrovePalTools";
+pub const GITHUB_API_LATEST: &str =
+    "https://api.github.com/repos/liulianff/TrovePalTools/releases/latest";
+pub const GITHUB_RELEASES_URL: &str =
+    "https://github.com/liulianff/TrovePalTools/releases";
+
+/// 用户选择的更新检查渠道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChannel {
+    /// 优先官方服务器；未配置或网络失败时回落 GitHub Releases。
+    Auto,
+    /// 仅检查官方/自定义后端服务器（强制 minisign 验签）。
+    Server,
+    /// 仅检查 GitHub Releases。
+    GitHub,
+}
+
+impl UpdateChannel {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "server" | "official" => Self::Server,
+            "github" | "git" => Self::GitHub,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Server => "server",
+            Self::GitHub => "github",
+        }
+    }
+}
+
+/// 实际命中的更新来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSource {
+    Server,
+    GitHub,
+}
+
 /// 一次检查得到的更新信息。
 #[derive(Debug, Clone)]
 pub struct AppUpdate {
@@ -48,6 +91,8 @@ pub struct AppUpdate {
     /// 清单里的安装包元信息（reinstall 模式用；version 与 binary 不一致时为空）
     pub setup_version: String,
     pub setup_sha256: String,
+    /// 本次更新的实际来源（决定验签策略与 UI 展示）
+    pub source: UpdateSource,
 }
 
 /// `/api/public/app/latest` 清单里的 binary 子对象（裸主程序制品）。
@@ -180,6 +225,170 @@ fn http_download() -> Result<reqwest::blocking::Client, String> {
             crate::diag::error("selfupdate", format!("创建下载客户端失败 error={e}"));
             format!("创建 HTTP 客户端失败: {e}")
         })
+}
+
+/// 按渠道检查最新版本。
+/// - `Auto`：若已配置后端地址则优先检查官方线路，失败时回落 GitHub Releases；未配置则直接检查 GitHub Releases。
+/// - `Server`：仅检查官方/自定义后端。
+/// - `GitHub`：仅检查 GitHub Releases。
+pub fn check_channel(
+    base_url: &str,
+    channel: UpdateChannel,
+    current: &str,
+) -> Result<Option<AppUpdate>, String> {
+    match channel {
+        UpdateChannel::Server => check(base_url, current),
+        UpdateChannel::GitHub => check_github(current),
+        UpdateChannel::Auto => {
+            if !crate::endpoints::is_configured(base_url) {
+                return check_github(current);
+            }
+            match check(base_url, current) {
+                Ok(v) => Ok(v),
+                Err(server_err) => {
+                    crate::diag::warn(
+                        "selfupdate",
+                        format!("官方更新渠道失败，回落 GitHub Releases: {server_err}"),
+                    );
+                    check_github(current).map_err(|gh_err| format!("{server_err}；GitHub: {gh_err}"))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GithubAsset {
+    name: String,
+    #[serde(default)]
+    size: i64,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GithubRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+fn parse_github_release(rel: GithubRelease, current: &str) -> Result<Option<AppUpdate>, String> {
+    let version = rel.tag_name.trim().trim_start_matches('v').to_string();
+    if version.is_empty() || !is_newer(&version, current) {
+        return Ok(None);
+    }
+    let exe = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("TrovePalTools.exe"))
+        .or_else(|| {
+            rel.assets.iter().find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.ends_with(".exe") && !n.contains("setup")
+            })
+        })
+        .ok_or_else(|| "GitHub Release 中未找到可更新的 .exe 文件".to_string())?;
+    if exe.browser_download_url.is_empty() {
+        return Err("GitHub Release 缺少下载地址".to_string());
+    }
+    let gz_name = format!("{}.gz", exe.name);
+    let (compressed_url, compressed_size) = rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&gz_name) && !a.browser_download_url.is_empty())
+        .map(|a| (a.browser_download_url.clone(), a.size))
+        .unwrap_or_default();
+    let sha256 = exe
+        .digest
+        .as_deref()
+        .and_then(|d| d.trim().strip_prefix("sha256:"))
+        .unwrap_or("")
+        .to_string();
+    let notes = if rel.name.trim().is_empty() {
+        rel.body.clone()
+    } else if rel.body.trim().is_empty() {
+        rel.name.clone()
+    } else {
+        format!("{}\n{}", rel.name.trim(), rel.body.trim())
+    };
+    Ok(Some(AppUpdate {
+        version,
+        file_name: exe.name.clone(),
+        size: exe.size,
+        sha256,
+        url: exe.browser_download_url.clone(),
+        compressed_url,
+        compressed_size,
+        notes,
+        signature: String::new(),
+        mode: UpdateMode::Optional,
+        min_client_version: String::new(),
+        setup_version: String::new(),
+        setup_sha256: String::new(),
+        source: UpdateSource::GitHub,
+    }))
+}
+
+/// 检查 GitHub Releases 最新版本。
+pub fn check_github(current: &str) -> Result<Option<AppUpdate>, String> {
+    let client = http()?;
+    let resp = client
+        .get(GITHUB_API_LATEST)
+        .header("User-Agent", format!("TrovePalTools/{APP_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|e| {
+            crate::diag::net_failure("selfupdate", "检查 GitHub 更新", GITHUB_API_LATEST, &e);
+            format!("检查 GitHub 更新失败: {e}")
+        })?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp.text().unwrap_or_default();
+        crate::diag::http_failure("selfupdate", "检查 GitHub 更新", GITHUB_API_LATEST, status, &body);
+        return Err(format!("检查 GitHub 更新失败: HTTP {status}"));
+    }
+    let text = resp
+        .text()
+        .map_err(|e| format!("读取 GitHub Release 清单失败: {e}"))?;
+    let rel: GithubRelease =
+        serde_json::from_str(&text).map_err(|e| format!("解析 GitHub Release 清单失败: {e}"))?;
+    let mut upd = match parse_github_release(rel, current)? {
+        Some(u) => u,
+        None => return Ok(None),
+    };
+    // 可选：如果 Release 附带同名 .sig 文件，顺带拉取供 minisign 验签。
+    let sig_name = format!("{}.sig", upd.file_name);
+    if let Ok(rel_raw) = serde_json::from_str::<GithubRelease>(&text) {
+        if let Some(sig_asset) = rel_raw
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(&sig_name))
+        {
+            if let Ok(sig_resp) = client
+                .get(&sig_asset.browser_download_url)
+                .header("User-Agent", format!("TrovePalTools/{APP_VERSION}"))
+                .send()
+            {
+                if sig_resp.status().is_success() {
+                    if let Ok(sig_text) = sig_resp.text() {
+                        upd.signature = sig_text;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(upd))
 }
 
 /// 查最新版本。无制品（204/404，或清单里 binary 缺失/签名未就绪）视为已是最新。
@@ -317,6 +526,7 @@ fn check_one(base: &str, current: &str) -> Result<Option<AppUpdate>, (bool, Stri
         min_client_version,
         setup_version,
         setup_sha256,
+        source: UpdateSource::Server,
     }))
 }
 
@@ -440,16 +650,36 @@ pub fn install(upd: &AppUpdate) -> Result<(), String> {
             return Err("更新包摘要不符，已拒绝安装".to_string());
         }
     }
-    verify_signature(&bytes, &upd.signature).map_err(|e| {
-        crate::diag::error(
-            "selfupdate",
-            format!(
-                "签名校验失败 version={} file={} error={e}",
-                upd.version, upd.file_name
-            ),
-        );
-        e
-    })?;
+    match upd.source {
+        UpdateSource::Server => {
+            verify_signature(&bytes, &upd.signature).map_err(|e| {
+                crate::diag::error(
+                    "selfupdate",
+                    format!(
+                        "签名校验失败 version={} file={} error={e}",
+                        upd.version, upd.file_name
+                    ),
+                );
+                e
+            })?;
+        }
+        UpdateSource::GitHub => {
+            // GitHub Releases 若附带 .sig 且内置了公钥，则强制验签；
+            // 否则依赖 HTTPS + Release 摘要（sha256）。
+            if !upd.signature.trim().is_empty() && !PUBKEY_B64.trim().is_empty() {
+                verify_signature(&bytes, &upd.signature).map_err(|e| {
+                    crate::diag::error(
+                        "selfupdate",
+                        format!(
+                            "GitHub 签名校验失败 version={} file={} error={e}",
+                            upd.version, upd.file_name
+                        ),
+                    );
+                    e
+                })?;
+            }
+        }
+    }
 
     let target = std::env::current_exe().map_err(|e| {
         crate::diag::error(
@@ -803,5 +1033,49 @@ mod tests {
             effective_mode(&p("optional", "1.0.3"), "1.0.3"),
             UpdateMode::Optional
         );
+    }
+
+    #[test]
+    fn parses_github_release_payload() {
+        let body = r#"{
+            "tag_name": "v1.2.0",
+            "name": "TrovePalTools v1.2.0",
+            "body": "Release notes",
+            "assets": [
+                {
+                    "name": "TrovePalTools.exe",
+                    "size": 123456,
+                    "browser_download_url": "https://github.com/liulianff/TrovePalTools/releases/download/v1.2.0/TrovePalTools.exe",
+                    "digest": "sha256:abcdef0123456789"
+                },
+                {
+                    "name": "TrovePalTools.exe.gz",
+                    "size": 45678,
+                    "browser_download_url": "https://github.com/liulianff/TrovePalTools/releases/download/v1.2.0/TrovePalTools.exe.gz"
+                },
+                {
+                    "name": "TrovePalTools-Setup-1.2.0.exe",
+                    "size": 99999,
+                    "browser_download_url": "https://github.com/liulianff/TrovePalTools/releases/download/v1.2.0/TrovePalTools-Setup-1.2.0.exe"
+                }
+            ]
+        }"#;
+        let rel: GithubRelease = serde_json::from_str(body).expect("GitHub Release 应可解析");
+        let upd = parse_github_release(rel, "1.1.1")
+            .expect("解析应成功")
+            .expect("应识别为新版本");
+        assert_eq!(upd.version, "1.2.0");
+        assert_eq!(upd.file_name, "TrovePalTools.exe");
+        assert_eq!(upd.size, 123456);
+        assert_eq!(upd.sha256, "abcdef0123456789");
+        assert_eq!(upd.compressed_size, 45678);
+        assert!(upd.compressed_url.ends_with("TrovePalTools.exe.gz"));
+        assert_eq!(upd.source, UpdateSource::GitHub);
+        assert!(parse_github_release(
+            serde_json::from_str(body).unwrap(),
+            "1.2.0"
+        )
+        .unwrap()
+        .is_none());
     }
 }
