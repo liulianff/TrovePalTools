@@ -24,7 +24,8 @@ TrovePal Tools 桌面端仓库（当前活跃版本基于 Rust + [GPUI Kit](http
 本仓库源码中不包含线上后端域名。直接构建时：
 
 - **本地功能可正常使用**：游戏目录探测、本地模组扫描/启禁/导入、配置编辑与备份、本地字体管理、启动游戏等；
-- **依赖后端的功能会提示未配置**：汉化更新检查、应用自更新检查、在线字体下载、匿名统计上报与官网外链跳转。
+- **应用自更新可走 GitHub Releases**：`自动` 模式下默认优先检查 GitHub Releases（支持 `gh-proxy.com` 加速前缀 → 直连 GitHub，可通过 `TROVEPAL_GITHUB_PROXY` 自定义），失败且配置了后端域名时再回落官方/自定义后端；
+- **依赖后端的功能会提示未配置**：汉化更新检查、在线字体下载、匿名统计上报与官网外链跳转。
 
 ```powershell
 cd gpui-app
@@ -72,11 +73,12 @@ cd gpui-app
 
 > 说明：
 > - 签名私钥位于本机用户目录（默认 `%USERPROFILE%\.tauri\trovepal.key` 与 `%USERPROFILE%\.wails-updater\updater.key`），**切勿提交到仓库**。
-> - 仓库中仅内置用于客户端验签的**公钥**。
+> - 客户端验签公钥改为编译期通过环境变量 `TROVEPAL_UPDATE_PUBKEY` 注入，仓库中不再内置公钥。
+> - 推送 `v*` tag 会由 `.github/workflows/release.yml` 自动构建并发布 `TrovePalTools.exe`、`TrovePalTools.exe.gz` 与 `TrovePalTools-Setup-<版本>.exe` 到 GitHub Releases。
 > - 未设置 `TROVEPAL_PRIMARY_URL` / `TROVEPAL_FALLBACK_URL` 时，发版脚本会在构建前直接拦截，防止误发空后端版本。
 > - `DEPLOY_COM_HOST` / `DEPLOY_BACKEND_PATH` 未设置时，加 `-Upload` 会直接提示并终止，脚本中不保留硬编码服务器地址。
 > - 双签脚本已内置于 `gpui-app/scripts/sign-update.ps1`；minisign 签名通过 `npx --yes @tauri-apps/cli@2 signer sign` 执行，不依赖旧版目录。
 
 ## 开源协议
 
-本项目主体代码基于 [MIT License](LICENSE) 开源。`third_party/trove-swfdec/` 基于 `LGPL-3.0-or-later` 开源；`gpui-app/vendor/` 下包含少量上游 crate 的本地补丁副本，其权利与许可归各上游项目所有，请保留其原有许可证声明。
+本项目主体代码基于 [MIT License](LICENSE) 开源。`third_party/trove-swfdec/` 基于 `LGPL-3.0-or-later` 开源（行为参考 [JPEXS Free Flash Decompiler](https://github.com/jindrapetrik/jpexs-decompiler)）；`gpui-app/vendor/` 下包含少量上游 crate 的本地补丁副本，其权利与许可归各上游项目所有，请保留其原有许可证声明。
