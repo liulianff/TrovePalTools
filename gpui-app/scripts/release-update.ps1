@@ -57,7 +57,7 @@ if (Test-Path -LiteralPath $ReleaseEnvFile) {
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $AppRoot 'release' }
 if ([string]::IsNullOrWhiteSpace($KeyPath)) {
-    $KeyPath = Join-Path $env:USERPROFILE '.tauri\trovepal.key'
+    $KeyPath = Join-Path $env:USERPROFILE '.trovepal\trovepal.key'
 }
 if ([string]::IsNullOrWhiteSpace($DeployHost)) {
     $DeployHost = $env:DEPLOY_COM_HOST
