@@ -399,20 +399,20 @@ impl AppShell {
                     .text_size(px(11.5))
                     .text_color(p.ink3)
                     .mr(px(2.))
-                    .child(t_or("about.updateChannel", "更新渠道")),
+                    .child(i18n::t("about.updateChannel")),
             );
         for (ch, label) in [
             (
                 trovepal_core::selfupdate::UpdateChannel::Auto,
-                t_or("about.updateChannelAuto", "自动"),
+                i18n::t("about.updateChannelAuto"),
             ),
             (
                 trovepal_core::selfupdate::UpdateChannel::Server,
-                t_or("about.updateChannelServer", "官方"),
+                i18n::t("about.updateChannelServer"),
             ),
             (
                 trovepal_core::selfupdate::UpdateChannel::GitHub,
-                t_or("about.updateChannelGitHub", "GitHub"),
+                i18n::t("about.updateChannelGitHub"),
             ),
         ] {
             let active = cur_channel == ch;
