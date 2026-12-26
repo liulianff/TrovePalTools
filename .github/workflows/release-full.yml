@@ -1,0 +1,73 @@
+name: Release Full
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Cargo profile (fast or release)"
+        required: false
+        default: "fast"
+        type: choice
+        options:
+          - fast
+          - release
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-full:
+    runs-on: windows-latest
+    env:
+      TROVEPAL_PRIMARY_URL: ${{ secrets.TROVEPAL_PRIMARY_URL }}
+      TROVEPAL_FALLBACK_URL: ${{ secrets.TROVEPAL_FALLBACK_URL }}
+      TROVEPAL_UPDATE_PUBKEY: ${{ secrets.TROVEPAL_UPDATE_PUBKEY }}
+    steps:
+      - name: Checkout TrovePalTools
+        uses: actions/checkout@v4
+        with:
+          path: TrovePalTools
+
+      - name: Checkout private Trove-SWFdec
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.SWFDEC_REPO || 'liulianff/Trove-SWFdec' }}
+          token: ${{ secrets.SWFDEC_REPO_TOKEN }}
+          path: Trove-SWFdec
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            TrovePalTools/gpui-app -> target
+            Trove-SWFdec/trove-swfdec -> target
+
+      - name: Build TrovePalTools
+        working-directory: TrovePalTools/gpui-app
+        shell: pwsh
+        run: |
+          $profile = "${{ inputs.profile || 'fast' }}"
+          cargo build -p trovepal-app --profile $profile
+          New-Item -ItemType Directory -Force -Path "${{ github.workspace }}/dist" | Out-Null
+          Copy-Item "target/$profile/TrovePalTools.exe" "${{ github.workspace }}/dist/"
+
+      - name: Build trove-swfdec-app
+        working-directory: Trove-SWFdec/trove-swfdec
+        shell: pwsh
+        run: |
+          cargo build -p trove-swfdec-app --release
+          Copy-Item "target/release/*.exe" "${{ github.workspace }}/dist/"
+
+      - name: Upload full bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrovePalTools-full-windows-x64
+          path: dist/
