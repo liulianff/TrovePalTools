@@ -1,4 +1,6 @@
 /target
+/docs
+/tools
 Cargo.lock
 *.swf
 *.png
