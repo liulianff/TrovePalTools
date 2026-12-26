@@ -233,10 +233,7 @@ const GITHUB_PROXY_ENV: &str = match option_env!("TROVEPAL_GITHUB_PROXY") {
     None => "",
 };
 
-const GITHUB_MIRROR_PREFIXES: &[&str] = &[
-    "https://gh-proxy.com/",
-    "https://ghfast.top/",
-];
+const GITHUB_MIRROR_PREFIXES: &[&str] = &["https://gh-proxy.com/"];
 
 /// 为 GitHub Release 下载 URL 生成候选列表：自定义前缀 → 内置国内加速前缀 → 直连 GitHub。
 fn github_download_candidates(raw_url: &str) -> Vec<String> {
@@ -1091,7 +1088,7 @@ mod tests {
     fn github_download_candidates_prepends_mirrors() {
         let raw = "https://github.com/liulianff/TrovePalTools/releases/download/v1.2.0/TrovePalTools.exe.gz";
         let list = github_download_candidates(raw);
-        assert!(list.len() >= 3);
+        assert!(list.len() >= 2);
         assert!(list[0].ends_with(raw));
         assert_ne!(list[0], raw);
         assert_eq!(list.last().map(String::as_str), Some(raw));
