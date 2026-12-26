@@ -27,6 +27,54 @@ fn embedded_player_traits() -> PlayerTraits {
     crate::classgen::player_traits_from_abcs(&abcs)
 }
 
+/// A stripped method can keep its newactivation and numbered slot
+/// instructions without any name traits. Preserve each slot as a separate
+/// function-scoped binding. Never infer a slot from a different receiver.
+fn bind_unnamed_activation(
+    tree: &[crate::fd::item::It],
+    ctx: &mut render::RenderCtx,
+    insns: &[Insn],
+    diagnostics: &mut String,
+    path: &str,
+    body: usize,
+) -> String {
+    if insns.iter().filter(|i| i.name == "newactivation").count() != 1 {
+        return String::new();
+    }
+    let mut pending = tree.to_vec();
+    let mut visited = HashSet::new();
+    let mut slots = std::collections::BTreeMap::new();
+    while let Some(it) = pending.pop() {
+        if !visited.insert(std::rc::Rc::as_ptr(&it)) { continue; }
+        if matches!(it.borrow().k, K::NewFunction { .. }) { continue; }
+        pending.extend(behav::sub_items(&it));
+        let mut node = it.borrow_mut();
+        let (name, scope, index) = match &mut node.k {
+            K::SetSlot { slot_name, scope: Some(scope), slot_index, .. }
+            | K::GetSlot { slot_name, scope: Some(scope), slot_index, .. }
+                if slot_name.is_none() && *slot_index > 0 => (slot_name, scope, *slot_index),
+            _ => continue,
+        };
+        if !matches!(scope.borrow().k, K::NewActivation { .. }) { continue; }
+        let key = -index;
+        *name = Some(key);
+        slots.entry(index).or_insert_with(|| {
+            let mut name = format!("_activation{index}_");
+            while ctx.slot_names.values().chain(ctx.local_reg_names.values()).any(|n| n == &name) {
+                name.push('_');
+            }
+            std::sync::Arc::make_mut(&mut ctx.slot_names).insert(key, name.clone());
+            name
+        });
+    }
+    let mut declarations = String::new();
+    for (index, name) in slots {
+        writeln!(diagnostics, "ACTIVATION {path} body={body} slot={index} missing trait -> {name}").unwrap();
+        writeln!(declarations, "         var {name}:*;").unwrap();
+    }
+    declarations
+}
+
 /// Mirror FFDec's first-slot-write declaration for straight-line assignments.
 /// Retain the existing uninitialized declaration for conditional/compound
 /// writes or assignments that the renderer did not print as a statement.
@@ -629,7 +677,7 @@ impl<'a> Probe<'a> {
             }
             let mut functions = HashMap::new();
             self.collect_functions(&tree, path, &context, &mut functions);
-            let render_ctx = render::RenderCtx {
+            let mut render_ctx = render::RenderCtx {
                 local_reg_names: context.local_reg_names,
                 slot_names: self.slot_names.clone(),
                 this_class: class.map(|i| {
@@ -646,9 +694,11 @@ impl<'a> Probe<'a> {
                 functions,
                 ..render::RenderCtx::default()
             };
+            let mut out = bind_unnamed_activation(
+                &tree, &mut render_ctx, &insns, &mut self.diagnostics, path, ix,
+            );
             let activation_initializers =
                 self.fold_activation_initializers(body, &mut tree, &render_ctx);
-            let mut out = String::new();
             // Activation traits are method-local declarations rather than
             // class fields. Preserve assignments where they occur in the tree.
             let activation_declarations: Vec<_> = body
@@ -1044,7 +1094,7 @@ impl<'a> Probe<'a> {
         };
         let mut functions = HashMap::new();
         self.collect_functions(tree, path, &context, &mut functions);
-        let render_ctx = render::RenderCtx {
+        let mut render_ctx = render::RenderCtx {
             local_reg_names: context.local_reg_names,
             slot_names: self.slot_names.clone(),
             this_class: Some(
@@ -1057,8 +1107,10 @@ impl<'a> Probe<'a> {
             functions,
             ..render::RenderCtx::default()
         };
+        let mut out = bind_unnamed_activation(
+            tree, &mut render_ctx, &insns, &mut self.diagnostics, path, body_index,
+        );
         let text = render::body_to_source(tree, &render_ctx).ok()?;
-        let mut out = String::new();
         if !is_static {
             let mut declared = HashSet::new();
             for trait_ in &body.traits {
@@ -1665,6 +1717,46 @@ pub fn render_abc_fd_with_static_context_and_movie_metadata_and_namespace_aliase
         movie_metadata, namespace_aliases, None)
 }
 
+// Private AVM2 QNames are distinct from inherited methods of the same
+// spelling. Compc rejects such declarations as incompatible overrides.
+// Rename only exact private namespace bindings in the source view. Neither
+// the shared string constants nor the movie's serialized ABC are changed.
+fn disambiguate_private_methods(abc: &Abc, player: &PlayerTraits) -> Option<(Abc, String)> {
+    let mut aliases = std::collections::BTreeMap::new();
+    let mut used = HashSet::new();
+    let mut diagnostics = String::new();
+    for (ix, inst) in abc.instances.iter().enumerate() {
+        for t in &inst.traits {
+            let base = t.kind & 7;
+            if !matches!(base, trait_kind::METHOD | trait_kind::GETTER | trait_kind::SETTER) {
+                continue;
+            }
+            let Some(mn) = abc.pool.multiname(t.name) else { continue };
+            if !abc.pool.namespace(mn.ns).is_some_and(|ns|
+                ns.kind == swfdec_abc::model::ns_kind::PRIVATE) { continue; }
+            let Some(name) = abc.pool.string(mn.name) else { continue };
+            if !is_override(abc, ix, name, base, player, true) { continue; }
+            if used.is_empty() { used.extend(abc.pool.strings.iter().cloned()); }
+            aliases.entry((mn.ns, mn.name)).or_insert_with(|| {
+                let mut alias = format!("_private_{name}");
+                while !used.insert(alias.clone()) { alias.push('_'); }
+                writeln!(diagnostics, "PRIVATE class={ix} {name} -> {alias}").unwrap();
+                alias
+            });
+        }
+    }
+    if aliases.is_empty() { return None; }
+    let mut view = abc.clone();
+    for ((ns, name), alias) in aliases {
+        view.pool.strings.push(alias);
+        let index = view.pool.strings.len() as u32;
+        for mn in &mut view.pool.multinames {
+            if mn.ns == ns && mn.name == name { mn.name = index; }
+        }
+    }
+    Some((view, diagnostics))
+}
+
 pub(super) fn render_abc_fd_filtered(
     abc: &Abc,
     player: &PlayerTraits,
@@ -1674,6 +1766,8 @@ pub(super) fn render_abc_fd_filtered(
     namespace_aliases: &crate::classgen::NamespaceAliases,
     filter: Option<&dyn Fn(&str) -> bool>,
 ) -> FdClassExport {
+    let private_view = disambiguate_private_methods(abc, player);
+    let abc = private_view.as_ref().map_or(abc, |(view, _)| view);
     let mut probe = Probe::new_with_movie_metadata(
         abc,
         external_static_const_traits.clone(),
@@ -1682,6 +1776,9 @@ pub(super) fn render_abc_fd_filtered(
         player.clone(),
         namespace_aliases.clone(),
     );
+    if let Some((_, diagnostics)) = &private_view {
+        probe.diagnostics.push_str(diagnostics);
+    }
     let all_classes = qualified_class_names(abc);
     let layout = Layout::new(abc, As3Engine::Fd);
     probe.diagnostics.push_str(&layout.diagnostics);
@@ -2083,4 +2180,14 @@ fn fd_activation_dup_preserves_slot_receiver() {
     assert!(source.contains("var captured:* = 7;"), "{source}");
     assert!(source.contains("return captured;"), "{source}");
     assert!(!source.contains("\u{a7}\u{a7}pop()"), "{source}");
+
+    // The same bytecode with the slot name stripped still carries its
+    // numeric identity. Report the missing metadata as well as the binding.
+    abc.bodies[0].traits.clear();
+    let mut probe = Probe::new(&abc, Default::default(), Default::default());
+    let source = probe.body(0, None, -1, false, "stripped");
+    assert!(source.contains("var _activation1_:*;"), "{source}");
+    assert!(source.contains("_activation1_ = 7;"), "{source}");
+    assert!(source.contains("return _activation1_;"), "{source}");
+    assert!(probe.diagnostics.contains("slot=1 missing trait"));
 }

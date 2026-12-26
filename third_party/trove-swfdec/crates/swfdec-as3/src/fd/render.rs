@@ -333,7 +333,9 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
             }
         }
         K::Global => {
-            w.append("global");
+            // AS3 has no identifier for AVM2 getglobalscope. An unbound
+            // Function called with a null receiver uses the global object.
+            w.append("(function():Object { return this; }).call(null)");
         }
         // ---- locals ----
         K::LocalReg { reg, .. } => {
@@ -395,8 +397,27 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
             op, left, right, ..
         } => {
             let prec = op.precedence();
+            // AVM2 permits comparisons between a String and a number or
+            // array. Preserve the actual operand and the equality opcode:
+            // pre-converting a nullable String to Number changes null == 0.
+            let (widen_left, widen_right) = if matches!(op,
+                BinOp::Eq | BinOp::Neq | BinOp::StrictEq | BinOp::StrictNeq |
+                BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
+            {
+                let l = super::behav::return_type(left);
+                let r = super::behav::return_type(right);
+                let string = super::behav::type_string();
+                let other = |ty: &It| is_numeric_type(Some(ty))
+                    || super::behav::type_equals(ty, &super::behav::type_array());
+                (super::behav::type_equals(&l, &string) && other(&r),
+                 super::behav::type_equals(&r, &string) && other(&l))
+            } else { (false, false) };
             let lp = left.borrow().precedence;
-            if lp > prec || matches!(left.borrow().k, K::Ternary { .. }) {
+            if widen_left {
+                w.append("((");
+                append_to(w, left, ctx)?;
+                w.append(") as Object)");
+            } else if lp > prec || matches!(left.borrow().k, K::Ternary { .. }) {
                 w.append("(");
                 append_to(w, left, ctx)?;
                 w.append(")");
@@ -407,7 +428,11 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
             w.append(op.operator());
             w.append(" ");
             let rp = right.borrow().precedence;
-            if rp >= prec || matches!(right.borrow().k, K::Ternary { .. }) {
+            if widen_right {
+                w.append("((");
+                append_to(w, right, ctx)?;
+                w.append(") as Object)");
+            } else if rp >= prec || matches!(right.borrow().k, K::Ternary { .. }) {
                 w.append("(");
                 append_to(w, right, ctx)?;
                 w.append(")");
@@ -926,7 +951,19 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
                     w.append(",");
                     w.new_line();
                 }
-                append_to(w, k2, ctx)?;
+                // Object literal keys are names, not general expressions.
+                // AVM2 converts numeric keys to strings before newobject;
+                // AS3 already does this for a numeric literal in key position.
+                let numeric_key = {
+                    let key = k2.borrow();
+                    match &key.k {
+                        K::Convert { ty } | K::Coerce { ty }
+                            if super::behav::type_equals(ty, &super::behav::type_string()) =>
+                            key.value.clone().filter(|v| matches!(v.borrow().k, K::Int(_) | K::Double(_))),
+                        _ => None,
+                    }
+                };
+                append_to(w, numeric_key.as_ref().unwrap_or(k2), ctx)?;
                 w.append(":");
                 if matches!(v.borrow().k, K::Ternary { .. }) {
                     w.append("(");
@@ -979,6 +1016,22 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
         // ---- casts / conversions ----
         K::Coerce { ty } => {
             if let Some(v) = k.value.clone() {
+                // Distribute coerce_s over a conditional. Only the chosen
+                // operand executes and null keeps its coerce_s semantics.
+                if super::behav::type_equals(ty, &super::behav::type_string()) {
+                    if let K::Ternary { expression, on_true, on_false } = &v.borrow().k {
+                        if [on_true, on_false].iter().any(|arm| display_primitive_coerce(arm, ty)) {
+                            let cast = |arm: &It| item::mk(K::Coerce { ty: ty.clone() },
+                                None, None, item::prec::PRIMARY, Some(arm.clone()));
+                            let branch = item::mk(K::Ternary {
+                                expression: expression.clone(),
+                                on_true: cast(on_true),
+                                on_false: cast(on_false),
+                            }, k.src, k.ls, v.borrow().precedence, None);
+                            return append_to(w, &branch, ctx);
+                        }
+                    }
+                }
                 if !is_implicit_reference_coerce(&v, ty) && display_primitive_coerce(&v, ty) {
                     append_to(w, ty, ctx)?;
                     w.append("(");
@@ -1276,7 +1329,8 @@ fn display_primitive_coerce(value: &It, ty: &It) -> bool {
         return false;
     }
     match target.as_str() {
-        "*" | "String" => false,
+        "*" => false,
+        "String" => matches!(source.as_str(), "int" | "uint" | "Number" | "Boolean"),
         "Boolean" => {
             source != "Boolean" || matches!(&value.borrow().k, K::BinaryOp { op: BinOp::In, .. })
         }
@@ -1309,6 +1363,11 @@ pub(crate) fn set_type_coerce_value(value: &It, target: &It) -> It {
         inner
     };
 
+    if matches!(inner.borrow().k, K::Ternary { .. })
+        && super::behav::type_equals(target, &super::behav::type_string())
+    {
+        return value.clone();
+    }
     let inner_type = super::behav::return_type(&inner);
     // Preserve explicit Number conversions for dynamically typed display
     // dimensions. FFDec resolves those player-global reads more specifically
@@ -2697,6 +2756,12 @@ fn contains_effectful_local_write(root: &It, reg: i32, current: &It) -> bool {
         let keeps_binding = {
             let borrowed = item.borrow();
             match &borrowed.k {
+                // Switch cases render their direct statements without the
+                // block dead-store pass. Even a literal store needs its name.
+                K::Switch { case_commands, .. } => case_commands.iter().flatten().any(|cmd| {
+                    matches!(&cmd.borrow().k, K::SetLocal { reg: found, hide_value: false, .. }
+                        if *found == reg)
+                }),
                 K::SetLocal {
                     reg: found,
                     compound_operator,
@@ -2992,6 +3057,16 @@ mod try_render_tests {
         };
         let pure = conditional(set_local(make(K::Null, None)));
         assert!(is_dead_local_assignment(&declaration, &[pure], &[]));
+        let switch = make(K::Switch {
+            loop_id: 0,
+            switched_object: Some(make(K::Int(1), None)),
+            case_values: vec![make(K::Int(1), None)],
+            case_commands: vec![vec![set_local(make(K::Null, None))]],
+            values_mapping: vec![0],
+            additional_default_position: -1,
+            label_used: false,
+        }, None);
+        assert!(!is_dead_local_assignment(&declaration, &[switch], &[]));
         let call = make(
             K::CallMethod {
                 receiver: None,

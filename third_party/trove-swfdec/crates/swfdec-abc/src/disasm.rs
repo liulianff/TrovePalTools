@@ -604,17 +604,17 @@ impl ConstantPool {
 
     /// Cpool namespace at 1-based `index`.
     pub fn namespace(&self, index: u32) -> Option<&crate::model::Namespace> {
-        self.namespaces.get(index as usize - 1)
+        self.namespaces.get(index.checked_sub(1)? as usize)
     }
 
     /// Cpool namespace set at 1-based `index`.
     pub fn ns_set(&self, index: u32) -> Option<&crate::model::NsSet> {
-        self.ns_sets.get(index as usize - 1)
+        self.ns_sets.get(index.checked_sub(1)? as usize)
     }
 
     /// Cpool multiname at 1-based `index`.
     pub fn multiname(&self, index: u32) -> Option<&crate::model::Multiname> {
-        self.multinames.get(index as usize - 1)
+        self.multinames.get(index.checked_sub(1)? as usize)
     }
 }
 
@@ -824,4 +824,12 @@ pub fn escape_pcode_string(s: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[test]
+fn zero_pool_indices_have_no_explicit_namespace_or_multiname() {
+    let abc = crate::Abc::default();
+    assert!(abc.pool.namespace(0).is_none());
+    assert!(abc.pool.ns_set(0).is_none());
+    assert!(abc.pool.multiname(0).is_none());
 }

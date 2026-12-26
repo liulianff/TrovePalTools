@@ -327,20 +327,12 @@ fn static_getlex_owners<'a>(abcs: impl IntoIterator<Item = &'a Abc>) -> StaticGe
                 let Some(member_name) = abc.pool.string(multiname.name) else {
                     continue;
                 };
-                let Some(namespace) = abc.pool.namespace(multiname.ns) else {
-                    continue;
-                };
-                let namespace_name = abc.pool.string(namespace.name).unwrap_or("");
+                // A trait namespace describes access to the member. It
+                // is never the package of its declaring class (private URIs
+                // can even start with a colon).
+                if abc.pool.namespace(multiname.ns).is_none() { continue; }
                 let (package, _) = qname_parts(abc, instance.name);
-                let owner = if namespace.kind == swfdec_abc::model::ns_kind::PACKAGE {
-                    if package.is_empty() {
-                        class_name.clone()
-                    } else {
-                        format!("{package}.{class_name}")
-                    }
-                } else if !namespace_name.is_empty() {
-                    format!("{namespace_name}:{class_name}")
-                } else if package.is_empty() {
+                let owner = if package.is_empty() {
                     class_name.clone()
                 } else {
                     format!("{package}.{class_name}")
@@ -986,6 +978,9 @@ fn render_trait(
                 .unwrap_or(0);
             let override_kw = if !is_static
                 && !is_interface
+                && !abc.pool.multiname(t.name)
+                    .and_then(|mn| abc.pool.namespace(mn.ns))
+                    .is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PRIVATE)
                 && is_override(abc, instance_ix, &tname, base, player, fd_identifiers)
             {
                 "override "
@@ -1330,6 +1325,7 @@ pub struct PlayerTraits {
 
 #[derive(Debug, Clone, Default)]
 struct PlayerClassTypes {
+    constructor: Vec<String>,
     super_name: Option<String>,
     overridable: std::collections::HashMap<String, u8>,
     instance: std::collections::HashMap<String, PlayerMemberTypes>,
@@ -1345,6 +1341,10 @@ struct PlayerMemberTypes {
 impl PlayerTraits {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn constructor_params(&self, class: &str) -> Option<&[String]> {
+        self.classes.get(class).map(|info| info.constructor.as_slice())
     }
 
     fn has_instance_method(&self, class: &str, name: &str, kind: u8) -> bool {
@@ -1427,6 +1427,9 @@ pub fn player_traits_from_abcs(abcs: &[Abc]) -> PlayerTraits {
                 })
             };
             let mut class_types = PlayerClassTypes {
+                constructor: abc.methods.get(instance.iinit as usize)
+                    .map(|m| m.params.iter().map(|&t| type_name(abc, t)).collect())
+                    .unwrap_or_default(),
                 super_name,
                 ..PlayerClassTypes::default()
             };

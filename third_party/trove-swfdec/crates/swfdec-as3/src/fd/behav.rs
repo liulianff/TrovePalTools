@@ -171,11 +171,11 @@ pub fn sub_items(it: &It) -> Vec<It> {
             out.extend(ns.iter().cloned());
         }
         K::FindProperty { prop } => out.push(prop.clone()),
-        K::GetProperty { object, prop, .. } | K::InitProperty { object, prop, .. } => {
+        K::GetProperty { object, prop, .. } => {
             out.extend(object.iter().cloned());
             out.push(prop.clone());
         }
-        K::SetProperty { object, prop, .. } => {
+        K::SetProperty { object, prop, .. } | K::InitProperty { object, prop, .. } => {
             out.extend(object.iter().cloned());
             out.push(prop.clone());
             out.extend(b.value.iter().cloned());

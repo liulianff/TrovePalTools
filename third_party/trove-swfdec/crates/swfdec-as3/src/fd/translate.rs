@@ -862,6 +862,49 @@ fn vector_element_type(obj: &It) -> Option<It> {
     Some(behav::type_named(element))
 }
 
+// AVM2 coerces parameters and returns at the signature boundary. Strict
+// AS3 requires an explicit cast between unrelated concrete primitive types.
+// Keep null/undefined and dynamic expressions intact, especially coerce_s.
+fn signature_coercion(value: &It, target: &str) -> It {
+    let ty = behav::return_type(value);
+    let source = match &ty.borrow().k {
+        K::Type { full_type_name, .. } => full_type_name.to_raw(),
+        _ => return value.clone(),
+    };
+    let required = match target {
+        "String" => matches!(source.as_str(), "int" | "uint" | "Number" | "Boolean"),
+        "Number" | "int" | "uint" => source == "String",
+        _ => false,
+    };
+    if !required { return value.clone(); }
+    let node = value.borrow();
+    item::mk(K::Convert { ty: behav::type_named(target) }, node.src, node.ls,
+        prec::PRIMARY, Some(value.clone()))
+}
+
+fn coerce_call_arguments(ctx: &Ctx, obj: &It, mn: u32, args: &mut [It]) {
+    if args.is_empty() { return; }
+    let resolved = receiver_class(ctx, obj).or_else(|| {
+        let receiver = obj.borrow();
+        let K::GetLex { property_name, .. } = receiver.k else { return None };
+        ctx.abc.instances.iter().position(|inst| inst.name == property_name as u32)
+            .map(|ix| (ix, true))
+    });
+    let Some((ix, is_static)) = resolved else { return };
+    let traits = if is_static {
+        ctx.abc.classes.get(ix).map(|c| &c.traits)
+    } else {
+        ctx.abc.instances.get(ix).map(|c| &c.traits)
+    };
+    let Some(t) = traits.and_then(|ts| ts.iter().find(|t| t.name == mn)) else { return };
+    if t.kind & 7 != trait_kind::METHOD { return; }
+    let TraitData::Method { method_info, .. } = t.data else { return };
+    let Some(method) = ctx.abc.methods.get(method_info as usize) else { return };
+    for (arg, &index) in args.iter_mut().zip(&method.params) {
+        *arg = signature_coercion(arg, &crate::classgen::type_name(ctx.abc, index));
+    }
+}
+
 /// A coerce that only satisfies the enclosing method's declared return type
 /// is implicit in ActionScript source. FFDec omits it for primitive and class
 /// return types alike. Explicit `convert_*` instructions remain separate item
@@ -2093,8 +2136,20 @@ pub fn translate_insn(
         "getlex" => {
             let mn_index = ops[0] as u32;
             let (is_static, mut ty) = resolve_lex_type(ctx, mn_index);
-            let raw = captured_slot_name(ctx, mn_index)
-                .unwrap_or_else(|| ctx.names.get_name_with_ns(mn_index, false).to_raw());
+            let raw = captured_slot_name(ctx, mn_index).unwrap_or_else(|| {
+                // A private namespace URI is not an AS3 expression. Only
+                // shorten a binding owned by the current class itself.
+                let private = ctx.abc.pool.multiname(mn_index)
+                    .and_then(|mn| ctx.abc.pool.namespace(mn.ns))
+                    .is_some_and(|ns| ns.kind == ns_kind::PRIVATE);
+                if private && ctx.class_index >= 0 && ctx.abc.classes.get(ctx.class_index as usize)
+                    .is_some_and(|class| class.traits.iter().any(|t| t.name == mn_index))
+                {
+                    ctx.names.get_name(mn_index, None, true, false)
+                } else {
+                    ctx.names.get_name_with_ns(mn_index, false).to_raw()
+                }
+            });
             let builtin_return_type = ty
                 .is_none()
                 .then(|| global_builtin_call_type(&raw))
@@ -2314,6 +2369,8 @@ pub fn translate_insn(
                     obj = value_of(&obj);
                 }
             }
+            let mut args = args;
+            coerce_call_arguments(ctx, &obj, mn_index, &mut args);
             let (_, ty, call_ty) = resolve_property_type(ctx, &obj, mn_index);
             let is_void = name == "callpropvoid";
             let call = item::mk(
@@ -2450,6 +2507,13 @@ pub fn translate_insn(
             let args = pop_args(stack, ops[1] as usize);
             let obj = stack.pop();
             let ty = ctx.multiname_to_type(mn_index);
+            let mut args = args;
+            let class = ctx.names.get_name_with_ns(mn_index, false).to_raw();
+            if let Some(params) = ctx.player_traits.constructor_params(&class) {
+                for (arg, target) in args.iter_mut().zip(params) {
+                    *arg = signature_coercion(arg, target);
+                }
+            }
             let (_, _, call_ty) = resolve_property_type(ctx, &obj, mn_index);
             stack.push(item::mk(
                 K::ConstructProp {
@@ -3370,6 +3434,9 @@ pub fn translate_insn(
             let value = declared_return
                 .as_ref()
                 .map_or(value.clone(), |ty| strip_declared_return_coerce(&value, ty));
+            let value = if let Some(method) = ctx.abc.methods.get(ctx.method_index as usize) {
+                signature_coercion(&value, &crate::classgen::type_name(ctx.abc, method.return_type))
+            } else { value };
             stack.add_to_output(item::mk(
                 K::ReturnValue,
                 Some(src),
@@ -4174,6 +4241,18 @@ mod return_coerce_tests {
         };
         result(false);
         result(true);
+    }
+
+    #[test]
+    fn concrete_signature_conversions_preserve_null_and_dynamic_values() {
+        let value = item::mk(K::Int(11), None, None, prec::PRIMARY, None);
+        let cast = signature_coercion(&value, "String");
+        assert!(matches!(cast.borrow().k, K::Convert { .. }));
+        assert!(Rc::ptr_eq(&value, &signature_coercion(&value, "Number")));
+        for k in [K::Null, K::Undefined] {
+            let original = item::mk(k, None, None, prec::PRIMARY, None);
+            assert!(Rc::ptr_eq(&original, &signature_coercion(&original, "String")));
+        }
     }
 
     #[test]

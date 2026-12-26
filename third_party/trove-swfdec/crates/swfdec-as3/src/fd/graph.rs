@@ -56,6 +56,7 @@ pub struct GraphEnv<'a> {
     /// Exception indices already consumed by `checkTry` in this pass.
     pub parsed_exceptions: HashSet<usize>,
     handlers: Vec<Handler>,
+    entering_try: Option<PKey>,
 }
 
 /// `LoopLocalData` (Graph.java orig 5051).
@@ -231,6 +232,9 @@ pub fn print_graph(
         // The exit of an inner loop can also be the outer loop's increment
         // block. Classify the edge in the innermost active loop first, then
         // the enclosing walk will handle the continuation of its own loop.
+        // A try can start exactly at the active loop header. Its first
+        // protected instruction is not a back edge into that loop.
+        let entering_try = env.entering_try.take() == Some(part);
         let closing_loop = loops
             .iter()
             .enumerate()
@@ -238,6 +242,7 @@ pub fn print_graph(
             .filter(|(index, loop_)| {
                 loop_.phase == 1
                     && current_loop != Some(*index)
+                    && !(entering_try && loop_.continue_part == Some(part))
                     && [loop_.break_part, loop_.pre_continue, loop_.continue_part]
                         .contains(&Some(part))
             })
@@ -338,7 +343,9 @@ pub fn print_graph(
         // through once so check_try can claim it before a recursive try walk.
         let can_handle_visited = can_handle_visited(env, part);
         // visited → goto fallback
-        if can_handle_visited && visited.contains(&part) {
+        let replay = can_handle_visited && visited.contains(&part)
+            && stack.is_empty() && replayable_tail(env, part, loops);
+        if can_handle_visited && visited.contains(&part) && !replay {
             let label_name = format!("addr{}", env.insns[part.0 as usize].offset);
             if let Some(first_code) = env.part_codes.get(&part) {
                 let mut fc = first_code.borrow_mut();
@@ -412,12 +419,17 @@ pub fn print_graph(
             if let Some(after_part) = try_result.after_part {
                 parent = Some(part);
                 walk_part = Some(after_part);
+                is_loop = false;
+                current_loop = None;
+                loop_type_found = false;
+                do_while_candidate = false;
+                precontinue_commands.clear();
                 continue 'loop_print_graph;
             }
             break 'loop_print_graph;
         }
         let output: Output = Rc::new(RefCell::new(Vec::new()));
-        if can_handle_visited {
+        if can_handle_visited && !replay {
             env.part_codes.insert(part, Rc::clone(&cur));
             env.part_code_pos.insert(part, cur.borrow().len());
         }
@@ -1331,6 +1343,12 @@ fn restore_single_iteration_enumerations(
         let statement = items[position].clone();
         let branch = {
             let borrowed = statement.borrow();
+            // A regular loop may already have consumed the nextvalue or
+            // nextname store in print_graph. Track its local just like a
+            // single-iteration enumeration restored below.
+            if let K::ForEachIn { iterator, .. } | K::ForIn { iterator, .. } = &borrowed.k {
+                iterators.push(iterator.clone());
+            }
             if let K::If {
                 expression,
                 on_true,
@@ -2333,6 +2351,34 @@ fn can_handle_loop(env: &GraphEnv, loops: &[LoopData], part: PKey) -> bool {
     true
 }
 
+/// Re-emit a small shared acyclic suffix on mutually exclusive paths.
+/// Charge every occurrence, including each path through a diamond. A
+/// cycle therefore exhausts the budget and keeps the normal goto path.
+fn replayable_tail(env: &GraphEnv, part: PKey, loops: &[LoopData]) -> bool {
+    if !env.ctx.body.exceptions.is_empty() { return false; }
+    let mut budget = 128usize;
+    let mut pending = vec![part];
+    while let Some(block) = pending.pop() {
+        if block != part && loops.iter().any(|l| l.phase == 1 && l.break_part == Some(block)) {
+            continue;
+        }
+        let Some(code) = env.insns.get(block.0 as usize..=block.1 as usize)
+            .filter(|code| !code.is_empty() && code.len() <= budget)
+        else { return false };
+        budget -= code.len();
+        if code.iter().any(|i| matches!(i.name,
+            "pushscope" | "pushwith" | "popscope" | "newactivation" | "newcatch" | "newfunction"
+        )) { return false; }
+        if matches!(code.last().unwrap().name, "returnvoid" | "returnvalue" | "throw") {
+            continue;
+        }
+        let next = next_parts(env.g, block);
+        if !(1..=2).contains(&next.len()) { return false; }
+        pending.extend(next);
+    }
+    true
+}
+
 fn can_handle_visited(env: &GraphEnv, part: PKey) -> bool {
     !env.ctx
         .body
@@ -2591,6 +2637,7 @@ fn check_try(
     }
     let try_output: Output = Rc::new(RefCell::new(Vec::new()));
     let mut try_stack = stack.clone_stack();
+    env.entering_try = Some(part);
     print_graph(
         env,
         visited,
@@ -7639,6 +7686,32 @@ fn is_unbounded_local_type(ty: &It) -> bool {
         || super::behav::type_equals(ty, &super::behav::type_unknown())
 }
 
+/// ASC emits "pushtrue; iftrue header" for some while(true) latches.
+/// Preserve byte offsets for debug/exception tables. If any other edge
+/// enters the test directly the pushed literal cannot prove the branch.
+fn normalize_literal_latches(
+    code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>,
+    exceptions: &[swfdec_abc::model::ExceptionInfo],
+) {
+    let candidates: Vec<_> = code.windows(2).enumerate().filter_map(|(i, pair)| {
+        let [value, branch] = pair else { return None };
+        (matches!((value.name, branch.name), ("pushtrue", "iftrue") | ("pushfalse", "iffalse"))
+            && branch.target().is_some_and(|dest| dest < value.offset))
+            .then_some(i)
+    }).collect();
+    if candidates.is_empty() { return; }
+    let entries: HashSet<_> = code.iter().flat_map(|i| i.targets.iter().copied())
+        .chain(exceptions.iter().map(|e| e.target as usize)).collect();
+    for i in candidates {
+        if entries.contains(&code[i + 1].offset) { continue; }
+        let code = code.to_mut();
+        code[i].op = 0x02;
+        code[i].name = "nop";
+        code[i + 1].op = 0x10;
+        code[i + 1].name = "jump";
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decompile_body_pass(
     abc: &swfdec_abc::Abc,
@@ -7649,7 +7722,8 @@ fn decompile_body_pass(
     context: &MethodContext,
     second_pass: Option<&SecondPassData>,
 ) -> Result<GraphPassResult, String> {
-    let (prepared, handlers) = finally::prepare(insns, &body.exceptions)?;
+    let (mut prepared, handlers) = finally::prepare(insns, &body.exceptions)?;
+    normalize_literal_latches(&mut prepared, &body.exceptions);
     let insns = prepared.as_ref();
     let index: std::collections::HashMap<usize, usize> = insns
         .iter()
@@ -7759,6 +7833,7 @@ fn decompile_body_pass(
         found_gotos: Vec::new(),
         has_empty_stack_pops: false,
         gotos_used: false,
+        entering_try: None,
         part_codes: HashMap::new(),
         part_code_pos: HashMap::new(),
         switch_cases: switch_cases.to_vec(),
@@ -7889,6 +7964,43 @@ mod postprocess_tests {
             traits: vec![],
         };
         (abc, body)
+    }
+
+    #[test]
+    fn shared_return_suffix_does_not_drop_the_other_incoming_path() {
+        let (mut abc, mut body) = terminal_try_return_test();
+        body.exceptions.clear();
+        body.local_count = 3;
+        body.max_stack = 1;
+        // If r1 then return r2 or 1 depending on r2, else return r2.
+        body.code = vec![
+            0xd1, 0x12, 8, 0, 0,
+            0xd2, 0x11, 3, 0, 0,
+            0x24, 1, 0x48, 0xd2, 0x48,
+        ];
+        abc.methods[0].params = vec![0, 0];
+        abc.bodies.push(body.clone());
+        let insns = crate::insn::decode_insns(&body.code).unwrap();
+        let tree = decompile_body(&abc, &body, 0, &insns, "shared").unwrap();
+        let text = crate::fd::render::body_to_source(&tree, &Default::default()).unwrap();
+        assert!(!text.contains("§§"), "{text}");
+        assert!(text.contains("return 1;") && text.contains("return _loc2_;"), "{text}");
+    }
+
+    #[test]
+    fn literal_latch_respects_independent_branch_entries() {
+        let original = crate::insn::decode_insns(&[0x09, 0x26, 0x11, 0xfa, 0xff, 0xff, 0x47]).unwrap();
+        let mut code = std::borrow::Cow::Borrowed(original.as_slice());
+        normalize_literal_latches(&mut code, &[]);
+        assert_eq!(code[1].name, "nop");
+        assert_eq!(code[2].name, "jump");
+        assert_eq!(code[2].target(), Some(0));
+        let original = crate::insn::decode_insns(&[
+            0x10, 2, 0, 0, 0x09, 0x26, 0x11, 0xfa, 0xff, 0xff, 0x47
+        ]).unwrap();
+        let mut code = std::borrow::Cow::Borrowed(original.as_slice());
+        normalize_literal_latches(&mut code, &[]);
+        assert_eq!(code[3].name, "iftrue");
     }
 
     #[test]
@@ -8357,6 +8469,26 @@ mod postprocess_tests {
         let source = crate::fd::render::body_to_source(&items, &Default::default()).unwrap();
         assert!(source.contains("var _loc4_:int;"), "{source}");
         assert_eq!(source.matches(" = 7").count(), 1, "{source}");
+    }
+
+    #[test]
+    fn regular_enumerations_declare_a_shared_iterator_once() {
+        let (abc, mut body) = terminal_try_return_test();
+        body.local_count = 6;
+        let mut items = vec![
+            plain(K::ForEachIn {
+                loop_id: 0, iterator: local(5), collection: local(1), commands: vec![],
+            }),
+            plain(K::ForIn {
+                loop_id: 1, iterator: local(5), collection: local(1), commands: vec![],
+            }),
+        ];
+        let mut iterators = Vec::new();
+        restore_single_iteration_enumerations(&mut items, &mut iterators, &[]);
+        inject_root_local_declarations(&abc, &body, &[], &mut items, &iterators);
+        let source = crate::fd::render::body_to_source(&items, &Default::default()).unwrap();
+        assert_eq!(source.matches("var _loc5_").count(), 1, "{source}");
+        assert_eq!(source.matches("_loc5_ in ").count(), 2, "{source}");
     }
 
     #[test]
