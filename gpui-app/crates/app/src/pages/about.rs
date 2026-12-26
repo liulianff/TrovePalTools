@@ -188,7 +188,6 @@ impl AppShell {
                 .child(
                     widgets::button("open-github-repo")
                         .small()
-                        .kind(BtnKind::Quiet)
                         .icon("github")
                         .label(i18n::t("about.githubRepo"))
                         .render(p)
