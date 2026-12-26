@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/app"]
+
+# 本地补丁：gpui_platform_windows 的 WM_MOVE 会无条件回调 moved → GPUI 的
+# `Window::bounds_changed` → `refresh()`，导致"移动窗口 = 整窗重绘"，
+# 拖动时每个 WM_MOVE 都是一帧全量 layout+paint（模组页 ~19ms/帧）→ 拖动卡顿。
+# 移动时不再调用 moved（尺寸/DPI/跨屏另有 WM_SIZE / WM_DPICHANGED 负责）。
+# 另有空闲节流补丁：静止 300ms 后每 40ms 检查异步更新，输入和绘制主动唤醒。
+# 升级 gpui-kit 时需按同版本重新同步 vendor/gpui_platform_windows 并复检该补丁。
+#
+# 核心与 D3D11 必须和 Windows 平台层使用同一版本。
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+
+[workspace.package]
+version = "1.1.1"
+edition = "2021"
+rust-version = "1.100"
+authors = ["LiuLianF"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+
+[profile.dev]
+incremental = true
+
+# 迭代/测量用：保留 release 的优化与 GUI 子系统，但把 full LTO 换成 thin，
+# codegen-units 放开。memory 读数与正式 release 基本一致，构建从 30+ 分钟降到几分钟。
+[profile.fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
+# S5-2 试验档：与 fast 完全一致，只把 opt-level 从 "s"（体积优先）换成 2（速度优先）。
+# 用来回答"运行期速度换体积是否划算"，结论见 docs/optimization-plan.md。
+[profile.fast-o2]
+inherits = "fast"
+opt-level = 2

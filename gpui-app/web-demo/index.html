@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,"><title>TrovePal Tools · 模组管理演示</title>
+<style>
+  /* GPUI's canvas uses height:100%; without a definite parent height it scales
+     by its intrinsic aspect ratio and the desktop footer falls below the viewport. */
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+  body { font: 16px system-ui; }
+  #status { position: fixed; inset: 0; display: grid; place-items: center; z-index: 1; background: Canvas; }
+  .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+<body>
+<div id="status" role="status">正在加载模组演示…</div>
+<div id="demo-summary" class="visually-hidden" aria-live="polite"></div>
+<script type="module">
+  const params = new URLSearchParams(location.search);
+  const allowedPages = new Set(['main', 'mods', 'online', 'launch', 'settings', 'about']);
+  const resolvePage = name => name === 'fonts' ? 'main' : name;
+  const page = resolvePage(params.get('page'));
+  const instance = params.get('instance');
+  const english = params.get('lang') === 'en';
+  const title = english ? 'TrovePal Tools · Browser demo' : 'TrovePal Tools · 浏览器演示';
+  document.documentElement.lang = english ? 'en' : 'zh-CN';
+  document.title = title;
+  window.trovepalCheckTime = () => {
+    const now = new Date();
+    return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', ' ');
+  };
+  window.trovepalInitialDark = () => params.get('theme') !== 'light';
+  window.trovepalInitialPage = () => allowedPages.has(page) ? page : 'mods';
+  window.trovepalInitialEnglish = () => english;
+  window.trovepalInitialPrism = () => params.get('skin') === 'prism';
+  const status = document.getElementById('status');
+  const summary = document.getElementById('demo-summary');
+  let connected = false;
+  const send = (type, extra = {}) => {
+    if (instance && window.parent !== window) window.parent.postMessage({ type, instance, ...extra }, location.origin);
+  };
+  window.trovepalSetNavigator = navigate => {
+    if (!instance || window.parent === window) return;
+    window.addEventListener('message', event => {
+      const data = event.data;
+      if (!connected || event.source !== window.parent || event.origin !== location.origin
+          || data?.instance !== instance || data?.type !== 'trovepal:demo-navigate'
+          || !allowedPages.has(resolvePage(data.page))) return;
+      navigate(resolvePage(data.page));
+    });
+  };
+  window.trovepalDemoSummary = (page, text) => {
+    const changedPage = summary.dataset.page !== page;
+    summary.dataset.page = page;
+    if (connected && changedPage) send('trovepal:demo-page', { page });
+    if (summary.textContent !== text) summary.textContent = text;
+  };
+  if (english) status.textContent = 'Loading the TrovePal demo…';
+  let finished = false;
+  const finish = (ok) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timeout);
+    if (ok) status.remove();
+    else status.textContent = english ? 'The demo could not start. Check graphics acceleration or reload.' :
+      '无法加载演示，请检查浏览器图形加速设置或刷新重试。';
+    connected = ok;
+    send(ok ? 'trovepal:demo-ready' : 'trovepal:demo-error');
+  };
+  const timeout = setTimeout(() => finish(false), 20000);
+  window.trovepalDemoReady = () => requestAnimationFrame(() => finish(true));
+  try {
+    // Probe the same detached 2D canvas API used by the GPUI glyph atlas.
+    const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    ctx.font = '16px sans-serif';
+    ctx.fillText('汉', 0, 18);
+    if (!ctx.getImageData(0, 0, 32, 24).data.some(value => value)) throw new Error('Text rendering unavailable');
+    const [{ default: init }, wasm] = await Promise.all([
+      import('./trovepal_web_demo.js'), fetch('./trovepal_web_demo_bg.wasm'),
+    ]);
+    if (!wasm.ok) throw new Error('WASM HTTP ' + wasm.status);
+    await init({ module_or_path: wasm });
+  } catch (error) {
+    finish(false);
+    console.error(error);
+  }
+</script>
+</body>
+</html>

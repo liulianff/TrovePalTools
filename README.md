@@ -1,0 +1,78 @@
+# TrovePalTools
+
+TrovePal Tools 桌面端仓库（当前活跃版本基于 Rust + [GPUI Kit](https://gpui-kit.com)）。
+
+## 目录结构
+
+| 目录 | 说明 | 状态 |
+|---|---|---|
+| `gpui-app/` | **GPUI Kit 版桌面端**（含 `scripts/`、`installer/`） | **当前活跃** |
+| `crates/trovepal-core/` | 共享域核心（tmod 解析、汉化更新、游戏目录探测、字体与配置、服务层） | 共享 |
+
+> 说明：
+> - 仓库默认已通过 `.gitignore` 忽略 `TrovePalTools/`、`tauri-app/`、`mygo/`、`nsh/`、`gpui-app/docs/` 等历史/内部目录，不会随 Git 提交。
+> - 本公开分支已移除依赖外部 `Trove-SWFdec` 仓库的可选 SWF 工具，可直接零外部仓库依赖编译。
+
+## 从源码构建
+
+### 1. 默认构建（未配置后端，不自动连接远端）
+
+本仓库源码中不包含线上后端域名。直接构建时：
+
+- **本地功能可正常使用**：游戏目录探测、本地模组扫描/启禁/导入、配置编辑与备份、本地字体管理、启动游戏等；
+- **依赖后端的功能会提示未配置**：汉化更新检查、应用自更新检查、在线字体下载、匿名统计上报与官网外链跳转。
+
+```powershell
+cd gpui-app
+if (Test-Path .\.env.release.ps1) { . .\.env.release.ps1 }
+.\scripts\check.ps1
+cargo build --profile fast -p trovepal-app
+```
+
+> 说明：`gpui-app\scripts\check.ps1` 已默认自动加载本地 `.env.release.ps1`（若存在），确保本地构建注入 `TROVEPAL_PRIMARY_URL` / `TROVEPAL_FALLBACK_URL`。
+
+也可以在运行时的配置文件中填写你自己的 `backend_url`（自建后端地址）。
+
+### 2. 注入后端域名构建（可选）
+
+编译期通过以下环境变量注入主/备用后端地址（`crates/trovepal-core/src/endpoints.rs` 使用 `option_env!` 读取）：
+
+```powershell
+$env:TROVEPAL_PRIMARY_URL = "https://your-primary.example.com"
+$env:TROVEPAL_FALLBACK_URL = "https://your-fallback.example.com"
+
+cd gpui-app
+cargo build --profile fast -p trovepal-app
+```
+
+## 发版与上传（维护者）
+
+首次使用先复制本地配置模板（`.env.release.ps1` 已在 `.gitignore` 中忽略，切勿提交）：
+
+```powershell
+cd gpui-app
+Copy-Item .env.release.ps1.example .env.release.ps1
+# 编辑 .env.release.ps1 填入你的域名与服务器地址
+```
+
+之后即可一条命令完成自更新包 + NSIS 安装包的构建、双签与上传：
+
+```powershell
+cd gpui-app
+.\scripts\release.ps1 -Version <版本>           # 仅构建 + 签名
+.\scripts\release.ps1 -Version <版本> -Upload   # 构建 + 签名 + 上传
+.\scripts\release.ps1 -Version <版本> -DryRun   # 预检
+```
+
+也可以单独运行 `.\scripts\release-update.ps1` 或 `.\scripts\release-installer.ps1`。
+
+> 说明：
+> - 签名私钥位于本机用户目录（默认 `%USERPROFILE%\.tauri\trovepal.key` 与 `%USERPROFILE%\.wails-updater\updater.key`），**切勿提交到仓库**。
+> - 仓库中仅内置用于客户端验签的**公钥**。
+> - 未设置 `TROVEPAL_PRIMARY_URL` / `TROVEPAL_FALLBACK_URL` 时，发版脚本会在构建前直接拦截，防止误发空后端版本。
+> - `DEPLOY_COM_HOST` / `DEPLOY_BACKEND_PATH` 未设置时，加 `-Upload` 会直接提示并终止，脚本中不保留硬编码服务器地址。
+> - 双签脚本已内置于 `gpui-app/scripts/sign-update.ps1`；minisign 签名通过 `npx --yes @tauri-apps/cli@2 signer sign` 执行，不依赖旧版目录。
+
+## 开源协议
+
+本项目主体代码基于 [MIT License](LICENSE) 开源。`gpui-app/vendor/` 下包含少量上游 crate 的本地补丁副本，其权利与许可归各上游项目所有，请保留其原有许可证声明。

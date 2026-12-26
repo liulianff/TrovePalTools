@@ -1,0 +1,67 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.trae/
+.claude/
+.workbuddy/
+.zcode/
+.zcodeignore
+.agents/
+
+# Logs & temp
+logs/
+*.log
+.tmp/
+.tmp-*
+.tmpextract/
+.env.release.ps1
+*.tsbuildinfo
+
+# Internal docs (keep local only)
+/gpui-app/docs/
+
+# Rust / Cargo
+target/
+/gpui-app/target/
+/gpui-app/release/
+/crates/trovepal-core/target/
+/crates/trovepal-swf/target/
+/nsh/target/
+/nsh-app/target/
+/tauri-app/src-tauri/target/
+
+# Node / Web
+node_modules/
+dist/
+dist-ssr/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Native Shell
+/.nsh/
+/nsh/.nsh/
+/nsh-app/.nsh/
+
+# Legacy / experimental subprojects
+/TrovePalTools/
+/tauri-app/
+/mygo/
+/nsh/
+
+# Wails (legacy TrovePalTools/)
+/TrovePalTools/bin/
+/TrovePalTools/frontend/dist/
+/TrovePalTools/frontend/bindings/
+/TrovePalTools/.tmp-run.log
+/TrovePalTools/build/bin/
+/TrovePalTools/build/.task/
+/TrovePalTools/build/darwin/
+/TrovePalTools/wails_windows_amd64.syso
+/TrovePalTools/docs/ui-proposals/**/shots/
+/TrovePalTools/docs/recaptcha-relay-plan.md
