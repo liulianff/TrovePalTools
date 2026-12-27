@@ -439,7 +439,12 @@ fn static_getlex_owners<'a>(abcs: impl IntoIterator<Item = &'a Abc>) -> StaticGe
                 // A trait namespace describes access to the member. It
                 // is never the package of its declaring class (private URIs
                 // can even start with a colon).
-                if abc.pool.namespace(multiname.ns).is_none() { continue; }
+                // A private slot is never an external lexical binding.
+                if abc.pool.namespace(multiname.ns)
+                    .is_none_or(|ns| ns.kind == swfdec_abc::model::ns_kind::PRIVATE)
+                {
+                    continue;
+                }
                 let (package, _) = qname_parts(abc, instance.name);
                 let owner = if package.is_empty() {
                     class_name.clone()
@@ -703,7 +708,7 @@ pub(crate) fn literal_from_kind(abc: &Abc, kind: u8, index: u32) -> Option<Strin
     Some(match kind {
         0x01 => {
             let s = abc.pool.string(index)?;
-            format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+            format!("\"{}\"", crate::fd::render::escape_action_script_string(s))
         }
         0x03 => format!("{}", abc.pool.int(index)?),
         0x04 => format!("{}", abc.pool.uint(index)?),
@@ -1248,8 +1253,13 @@ fn collect_imports(
             }
         }
     }
-    for bix in body_ixs {
-        let Some(body) = abc.bodies.get(*bix) else {
+    // Closure bodies share their enclosing compilation unit's imports.
+    // Walk newfunction edges once, including recursive method references.
+    let mut pending = body_ixs.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(bix) = pending.pop() {
+        if !seen.insert(bix) { continue; }
+        let Some(body) = abc.bodies.get(bix) else {
             continue;
         };
         // DependencyParser.parseDependenciesFromMethodInfo also visits
@@ -1261,6 +1271,11 @@ fn collect_imports(
             continue;
         };
         for ins in &insns {
+            if ins.name == "newfunction" {
+                if let Some(child) = body_ix_for(abc, ins.values[0] as u32) {
+                    pending.push(child);
+                }
+            }
             // only Multiname-kind operands count (wrong slots would turn
             // pushbyte counts into bogus pool lookups)
             let Some(def) = swfdec_abc::disasm::opcode_def(ins.op) else {
@@ -2524,7 +2539,7 @@ fn fold_imports(
         names.push((q, bare));
     }
     // A bare name shared by two explicit classes is ambiguous even when
-    // both are imported. FFDec keeps both imports and the qualified uses.
+    // both are imported. Preserve qualified uses through import folding.
     let mut first_by_bare = std::collections::HashMap::new();
     let mut ambiguous = std::collections::HashSet::new();
     for q in explicit_deps.iter().filter(|_| preserve_conflicts) {
@@ -2549,11 +2564,16 @@ fn fold_imports(
             {
                 continue;
             }
-            let from = format!(".{q}::");
-            let to = format!(".{bare}::");
+            let from = format!("{q}::");
             for (start, end) in code_spans(&out).into_iter().rev() {
-                let code = out[start..end].replace(&from, &to);
-                out.replace_range(start..end, &code);
+                let positions: Vec<_> = out[start..end].match_indices(&from)
+                    .map(|(pos, _)| start + pos)
+                    .collect();
+                for pos in positions.into_iter().rev() {
+                    if !out[..pos].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$')) {
+                        out.replace_range(pos..pos + q.len(), bare);
+                    }
+                }
             }
         }
     }
@@ -2686,12 +2706,30 @@ fn contains_bare_code_identifier(text: &str, name: &str) -> bool {
 }
 
 #[test]
+fn string_defaults_escape_control_characters_once() {
+    let mut abc = Abc::default();
+    abc.pool.strings.push("\n\r\t\\n\"\0".into());
+    assert_eq!(literal_from_kind(&abc, 1, 1).unwrap(), r#""\n\r\t\\n\"\u0000""#);
+}
+
+#[test]
+fn fd_preserves_both_imports_for_qualified_casts() {
+    let empty = std::collections::HashSet::new();
+    let deps = ["flash.geom.Transform".into(), "mx.geom.Transform".into()].into_iter().collect();
+    let input = "var t:flash.geom.Transform = v as mx.geom.Transform; trace(\"Transform\");";
+    let source = fold_imports(input, "", "Clip", &deps, &empty, &deps, true);
+    assert!(source.contains(input));
+    assert!(source.contains("import flash.geom.Transform;"));
+    assert!(source.contains("import mx.geom.Transform;"));
+}
+
+#[test]
 fn fd_preserves_shadowed_base_and_shortens_namespace_qualifiers() {
     let empty = std::collections::HashSet::new();
     let deps = ["pkg.Widget".into(), "ns.custom".into()].into_iter().collect();
-    let input = "class Widget extends pkg.Widget { this.ns.custom::x = \"this.ns.custom::x\"; }";
+    let input = "class Widget extends pkg.Widget { ns.custom::y = 1; this.ns.custom::x = \"this.ns.custom::x\"; }";
     let source = fold_imports(input, "", "Widget", &deps, &empty, &deps, true);
-    assert!(source.contains("class Widget extends pkg.Widget"));
+    assert!(source.contains("class Widget extends pkg.Widget { custom::y = 1;"));
     assert!(source.contains("this.custom::x = \"this.ns.custom::x\";"));
 }
 

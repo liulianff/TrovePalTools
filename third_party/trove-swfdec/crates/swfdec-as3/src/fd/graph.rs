@@ -7986,6 +7986,79 @@ fn normalize_call_receivers(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::i
     }
 }
 
+#[test]
+fn namespace_call_requires_matching_receiver_and_single_entry() {
+    use swfdec_abc::model::{mn_kind, Multiname};
+    let mut abc = Abc::default();
+    abc.pool.multinames.push(Multiname {
+        kind: mn_kind::RTQNAME, name: 1, ns: 0, ns_set: 0, qname: 0, params: vec![],
+    });
+    let mut insns = crate::insn::decode_insns(&[
+        0x60, 2, 0x80, 3, 0x5d, 1, 0x2a, 0xd6, 0x60, 2, 0x80, 3, 0x66, 1,
+        0xd2, 0x41, 0, 0x29, 0x08, 2, 0x47,
+    ]).unwrap();
+    let normalize = |input: &[crate::insn::Insn]| {
+        let mut code = std::borrow::Cow::Borrowed(input);
+        normalize_namespace_calls(&abc, &mut code);
+        code[7].name
+    };
+    assert_eq!(normalize(&insns), "callproperty");
+    insns[8].name = "getlocal3";
+    assert_eq!(normalize(&insns), "getproperty");
+    insns[8].name = "getlocal2";
+    let target = insns[5].offset;
+    insns[12].targets.push(target);
+    assert_eq!(normalize(&insns), "getproperty");
+}
+
+// ASC saves the scope receiver for a runtime-qualified call in a
+// temporary. Keep both namespace loads, but let callproperty consume
+// the original findpropstrict receiver instead of printing the temporary.
+fn normalize_namespace_calls(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>) {
+    use swfdec_abc::model::mn_kind;
+    let register = |ins: &crate::insn::Insn, prefix: &str| -> Option<i64> {
+        match ins.name.strip_prefix(prefix)? {
+            "" => ins.values.first().copied(),
+            suffix => suffix.parse().ok(),
+        }
+    };
+    let mut entries = None;
+    for i in 0..code.len().saturating_sub(10) {
+        let w = &code[i..];
+        if w[2].name != "findpropstrict" || w[3].name != "dup"
+            || w[0].name != "getlex" || w[1].name != "coerce"
+            || w[5].name != "getlex" || w[5].values != w[0].values
+            || w[6].name != "coerce" || w[6].values != w[1].values
+            || w[7].name != "getproperty" || w[7].values != w[2].values
+            || w[9].name != "call" || w[9].values != [0]
+            || !abc.pool.multiname(w[2].values[0] as u32).is_some_and(|m| m.kind == mn_kind::RTQNAME)
+        {
+            continue;
+        }
+        let Some(reg) = register(&w[4], "setlocal") else { continue };
+        let end = if w[10].name == "pop" { 11 } else { 10 };
+        if reg <= 0 || register(&w[8], "getlocal") != Some(reg)
+            || !w.get(end).is_some_and(|ins| ins.name == "kill" && ins.values == [reg])
+        {
+            continue;
+        }
+        let targets = entries.get_or_insert_with(|| code.iter()
+            .flat_map(|ins| ins.targets.iter().copied()).collect::<HashSet<_>>());
+        if w[1..=end].iter().any(|ins| targets.contains(&ins.offset)) {
+            continue;
+        }
+        let w = &mut code.to_mut()[i..];
+        for pos in [3, 4, 8, 9] {
+            w[pos].name = "nop";
+            w[pos].op = 0x02;
+            w[pos].values.clear();
+        }
+        w[7].name = "callproperty";
+        w[7].op = 0x46;
+        w[7].values.push(0);
+    }
+}
+
 /// ASC emits "pushtrue; iftrue header" for some while(true) latches.
 /// Preserve byte offsets for debug/exception tables. If any other edge
 /// enters the test directly the pushed literal cannot prove the branch.
@@ -8024,6 +8097,7 @@ fn decompile_body_pass(
 ) -> Result<GraphPassResult, String> {
     let (mut prepared, handlers) = finally::prepare(insns, &body.exceptions)?;
     if body.exceptions.is_empty() {
+        normalize_namespace_calls(abc, &mut prepared);
         normalize_call_receivers(abc, &mut prepared);
         normalize_prefix_updates(abc, &mut prepared);
     }

@@ -47,6 +47,7 @@ pub struct RenderCtx {
     pub namespace_aliases: std::collections::HashMap<String, String>,
     /// Fixed Adobe Flex QName indices whose lexical writes may explicitly use
     /// the mx_internal namespace imported by the class shell.
+    pub private_qnames: std::sync::Arc<std::collections::HashSet<i32>>,
     pub mx_internal_qnames: std::sync::Arc<std::collections::HashSet<i32>>,
     pub file_private_getlex: Option<(i32, String)>,
     /// Decompiled bodies for anonymous `newfunction` items, keyed by ABC method index.
@@ -75,6 +76,7 @@ impl Default for RenderCtx {
             getlex_static_owners: Default::default(),
             getlex_visible_static_owners: std::collections::HashSet::new(),
             namespace_aliases: std::collections::HashMap::new(),
+            private_qnames: Default::default(),
             mx_internal_qnames: Default::default(),
             file_private_getlex: None,
             functions: std::collections::HashMap::new(),
@@ -673,6 +675,8 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
             let qualified = ctx
                 .getlex_static_owners
                 .get(raw)
+                // Private QNames cannot resolve to another class's static member.
+                .filter(|_| !ctx.private_qnames.contains(property_name))
                 .filter(|owner| !is_visible_static_owner(owner, ctx))
                 .map(|owner| format!("{owner}.{raw}"))
                 .unwrap_or_else(|| raw.clone());
@@ -1026,6 +1030,7 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
                     getlex_visible_static_owners: ctx.getlex_visible_static_owners.clone(),
                     namespace_aliases: ctx.namespace_aliases.clone(),
                     file_private_getlex: None,
+                    private_qnames: ctx.private_qnames.clone(),
                     mx_internal_qnames: ctx.mx_internal_qnames.clone(),
                     functions: ctx.functions.clone(),
                     is_as3: ctx.is_as3,
@@ -3787,6 +3792,24 @@ mod try_render_tests {
             body_to_source(&[call, set], &RenderCtx::default()).unwrap(),
             "   super.configUI();\r\n   super.configUI = 3;\r\n"
         );
+    }
+
+    #[test]
+    fn private_lexical_read_ignores_unrelated_static_owner() {
+        let ctx = RenderCtx {
+            private_qnames: std::sync::Arc::new([1].into()),
+            getlex_static_owners: std::sync::Arc::new([("manager".into(), "Other".into())].into()),
+            ..RenderCtx::default()
+        };
+        for (property_name, expected) in [(1, "manager;"), (2, "Other.manager;")] {
+            let value = item::mk(
+                K::GetLex {
+                    property_name, raw: "manager".into(), ty: None, call_ty: None, is_static: false,
+                },
+                None, None, item::prec::PRIMARY, None,
+            );
+            assert_eq!(body_to_source(&[value], &ctx).unwrap().trim(), expected);
+        }
     }
 
     #[test]

@@ -718,6 +718,7 @@ struct Probe<'a> {
     abc: &'a Abc,
     player_traits: std::sync::Arc<PlayerTraits>,
     slot_names: std::sync::Arc<HashMap<i32, String>>,
+    private_qnames: std::sync::Arc<HashSet<i32>>,
     mx_internal_qnames: std::sync::Arc<HashSet<i32>>,
     namespace_aliases: crate::classgen::NamespaceAliases,
     file_private_getlex: Option<(i32, String)>,
@@ -758,6 +759,12 @@ impl<'a> Probe<'a> {
                 (!raw.is_empty()).then(|| (i as i32, names::print_identifier(true, raw)))
             })
             .collect();
+        let private_qnames = (1..=abc.pool.multinames.len() as u32)
+            .filter(|&i| abc.pool.multiname(i)
+                .and_then(|mn| abc.pool.namespace(mn.ns))
+                .is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PRIVATE))
+            .map(|i| i as i32)
+            .collect();
         let mx_internal_qnames = (1..=abc.pool.multinames.len() as u32)
             .filter(|&i| {
                 abc.pool.multiname(i).is_some_and(|mn| {
@@ -775,6 +782,7 @@ impl<'a> Probe<'a> {
             abc,
             player_traits: std::sync::Arc::new(player_traits),
             slot_names: std::sync::Arc::new(slot_names),
+            private_qnames: std::sync::Arc::new(private_qnames),
             mx_internal_qnames: std::sync::Arc::new(mx_internal_qnames),
             namespace_aliases,
             file_private_getlex: None,
@@ -862,6 +870,7 @@ impl<'a> Probe<'a> {
                     .unwrap_or_default(),
                 namespace_aliases: self.namespace_aliases.clone(),
                 file_private_getlex: self.file_private_getlex.clone(),
+                private_qnames: self.private_qnames.clone(),
                 mx_internal_qnames: class
                     .map(|_| self.mx_internal_qnames.clone())
                     .unwrap_or_default(),
@@ -1277,6 +1286,7 @@ impl<'a> Probe<'a> {
             getlex_static_owners: self.static_getlex_owners.clone(),
             getlex_visible_static_owners: visible_static_owners(self.abc, class),
             namespace_aliases: self.namespace_aliases.clone(),
+            private_qnames: self.private_qnames.clone(),
             mx_internal_qnames: self.mx_internal_qnames.clone(),
             functions,
             ..render::RenderCtx::default()

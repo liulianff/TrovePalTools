@@ -131,6 +131,70 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    // Static local 0 is the class itself. A script-private class has no
+    // package qualifier even when its ABC namespace has a nonempty URI.
+    fn class_receiver(&self, name: u32) -> DottedChain {
+        if self.is_script_helper(name) {
+            DottedChain::parse_no_suffix(&self.names.get_name(name, None, true, false))
+        } else {
+            self.names.get_name_with_ns(name, true)
+        }
+    }
+
+    // A protected getter and an open custom-namespace setter can share
+    // a local name. Retain the namespace chosen by the ABC for this read.
+    fn shadowed_protected_member(&self, index: u32) -> bool {
+        let Some(mn) = self.abc.pool.multiname(index) else { return false };
+        if mn.kind != mn_kind::QNAME
+            || !self.abc.pool.namespace(mn.ns).is_some_and(|ns| ns.kind == ns_kind::PROTECTED)
+        {
+            return false;
+        }
+        let Some(owner) = self.abc.instances.get(self.class_index as usize) else { return false };
+        owner.traits.iter().any(|t| t.name == index)
+            && owner.traits.iter().any(|t| self.abc.pool.multiname(t.name).is_some_and(|other| {
+                other.kind == mn_kind::QNAME && other.name == mn.name
+                    && self.abc.pool.namespace(other.ns).is_some_and(|ns|
+                        matches!(ns.kind, ns_kind::NAMESPACE | ns_kind::EXPLICIT))
+            }))
+    }
+
+    fn type_operand_name(&self, index: u32) -> String {
+        if self.abc.pool.multiname(index).is_some_and(|m| m.kind == mn_kind::QNAME
+            && self.abc.pool.namespace(m.ns).is_some_and(|ns| ns.kind == ns_kind::PACKAGE))
+        {
+            self.names.get_name_with_ns(index, false).to_raw()
+        } else {
+            self.mn_name(index)
+        }
+    }
+
+    // A late cast may load a type with findpropstrict + getproperty.
+    // Only qualify the exact lexical pair. A receiver expression is a
+    // runtime value and must remain intact.
+    fn late_type_operand(&self, ty: It) -> It {
+        let index = match &ty.borrow().k {
+            K::GetProperty { object: Some(object), prop, .. } => {
+                let fixed = |it: &It| match &it.borrow().k {
+                    K::FullMultiname { mn, name: None, ns: None, .. } => u32::try_from(*mn).ok(),
+                    _ => None,
+                };
+                match &object.borrow().k {
+                    K::FindProperty { prop: found } => fixed(prop).filter(|i| fixed(found) == Some(*i)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(index) = index {
+            let name = self.type_operand_name(index);
+            if name.contains('.') && name != self.mn_name(index) {
+                return behav::type_named(&name);
+            }
+        }
+        ty
+    }
+
     // A private static slot can hold a constructor. Its namespace URI
     // identifies the owner, and cannot be used as an AS3 package path.
     fn is_private_slot_constructor(&self, object: &It, index: u32) -> bool {
@@ -2316,6 +2380,13 @@ pub fn translate_insn(
             } else {
                 obj
             };
+            if matches!(rendered_object.borrow().k, K::This { .. })
+                && ctx.shadowed_protected_member(mn_index)
+            {
+                if let K::FullMultiname { resolved, name: None, ns: None, .. } = &mut mn.borrow_mut().k {
+                    *resolved = Some(format!("protected::{}", ctx.mn_name(mn_index)));
+                }
+            }
             stack.push(item::mk(
                 K::GetProperty {
                     object: Some(rendered_object),
@@ -2941,7 +3012,7 @@ pub fn translate_insn(
         }
         "istype" => {
             let v = stack.pop();
-            let resolved = ctx.mn_name(ops[0] as u32);
+            let resolved = ctx.type_operand_name(ops[0] as u32);
             let ty = item::mk(
                 K::FullMultiname {
                     mn: ops[0] as i32,
@@ -2964,7 +3035,7 @@ pub fn translate_insn(
         }
         "astype" => {
             let v = stack.pop();
-            let resolved = ctx.mn_name(ops[0] as u32);
+            let resolved = ctx.type_operand_name(ops[0] as u32);
             let ty = item::mk(
                 K::FullMultiname {
                     mn: ops[0] as i32,
@@ -2981,7 +3052,7 @@ pub fn translate_insn(
             stack.push(binop(super::item::BinOp::AsType, src, ls, v, ty));
         }
         "astypelate" => {
-            let ty = stack.pop();
+            let ty = ctx.late_type_operand(stack.pop());
             let v = stack.pop();
             stack.push(binop(super::item::BinOp::AsType, src, ls, v, ty));
         }
@@ -3700,7 +3771,7 @@ fn translate_get_local(ctx: &mut Ctx, stack: &mut Stack, output: &Output, src: u
         }
         if ctx.is_static {
             let name = ctx.abc.instances[ctx.class_index as usize].name;
-            let chain = ctx.names.get_name_with_ns(name, true);
+            let chain = ctx.class_receiver(name);
             stack.push(item::mk(
                 K::Class {
                     class_name: name as i32,
@@ -4293,6 +4364,56 @@ mod return_coerce_tests {
         let from_player = player_trait_type("Vector.<flash.geom.Vector3D>");
         assert!(behav::type_equals(&from_opcode, &from_player));
         assert!(!behav::type_equals(&ctx.multiname_to_type(5), &from_player));
+    }
+
+    #[test]
+    fn static_local_zero_constructs_file_private_class_without_uri() {
+        use swfdec_abc::model::{ClassInfo, InstanceInfo, Multiname, Namespace, ScriptInfo, Trait};
+        let mut abc = Abc::default();
+        abc.pool.strings.extend(["Owner.as$1".into(), "Helper".into(), "pkg".into()]);
+        abc.pool.namespaces.extend([
+            Namespace { kind: ns_kind::PRIVATE, name: 1 },
+            Namespace { kind: ns_kind::PACKAGE, name: 3 },
+        ]);
+        for ns in [1, 2] {
+            abc.pool.multinames.push(Multiname {
+                kind: mn_kind::QNAME, name: 2, ns, ns_set: 0, qname: 0, params: vec![],
+            });
+        }
+        abc.instances.push(InstanceInfo {
+            name: 1, super_index: 0, flags: 0, protected_ns: 0, interfaces: vec![],
+            iinit: 0, traits: vec![],
+        });
+        abc.classes.push(ClassInfo { cinit: 0, traits: vec![] });
+        abc.scripts.push(ScriptInfo { init: 0, traits: vec![Trait {
+            name: 1, kind: trait_kind::CLASS, metadata: vec![],
+            data: TraitData::Class { slot_id: 1, class_info: 0 },
+        }] });
+        for (code, expected) in [
+            (vec![0xd0, 0x42, 0, 0x48], "return new Helper();"),
+            (vec![0xd1, 0x5d, 2, 0x66, 2, 0x87, 0x48], "return _loc1_ as (pkg.Helper);"),
+            (vec![0xd1, 0xd1, 0x66, 2, 0x87, 0x48], "return _loc1_ as _loc1_.Helper;"),
+        ] {
+            let body = MethodBody {
+                method: 0, max_stack: 2, local_count: 2, init_scope_depth: 0,
+                max_scope_depth: 0, exceptions: vec![], traits: vec![], code,
+            };
+            let locals = HashMap::new();
+            let insns = crate::insn::decode_insns(&body.code).unwrap();
+            let temps = Rc::new(RefCell::new(0));
+            let mut ctx = Ctx::new(
+                &abc, Names::new(&abc), &body, 0, 0, true, 0, 0, &locals, temps.clone(),
+            );
+            let mut stack = Stack::new(temps);
+            let output = Output::default();
+            stack.set_connected_output(0, output.clone());
+            let mut visited = vec![false; insns.len()];
+            to_source_output(
+                &mut ctx, &mut stack, &output, &insns, 0, insns.len() - 1, &mut visited,
+            ).unwrap();
+            let text = crate::fd::render::body_to_source(&output.borrow(), &Default::default()).unwrap();
+            assert_eq!(text.trim(), expected);
+        }
     }
 
     #[test]
