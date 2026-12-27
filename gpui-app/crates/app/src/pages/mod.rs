@@ -7,8 +7,10 @@ pub(crate) mod catalog;
 pub(crate) mod feedback;
 mod home;
 mod launch;
+pub(crate) mod mod_tools;
 pub(crate) mod mods;
 mod settings;
+pub(crate) mod tools;
 
 use gpui_kit::Div;
 use gpui_kit::px;

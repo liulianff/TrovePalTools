@@ -82,6 +82,8 @@ pub enum Page {
     Launch,
     Mods,
     Catalog,
+    ModTools,
+    Tools,
     Swf,
     Settings,
     Feedback,
@@ -226,6 +228,10 @@ pub struct AppShell {
     pub(crate) catalog: crate::pages::catalog::CatalogState,
     /// 问题反馈与本地诊断状态
     pub(crate) feedback: crate::pages::feedback::FeedbackUiState,
+    /// 文件工具（TFA / 语言）状态
+    pub(crate) tools: crate::pages::tools::ToolsUiState,
+    /// 模组工具（打包 / 解包）状态
+    pub(crate) mod_tools: crate::pages::mod_tools::ModToolsUiState,
     pub(crate) custom_live: Entity<InputState>,
     pub(crate) custom_pts: Entity<InputState>,
     pub(crate) busy: bool,
@@ -539,6 +545,8 @@ impl AppShell {
         });
         let catalog = crate::pages::catalog::CatalogState::new(window, cx);
         let feedback = crate::pages::feedback::FeedbackUiState::new(&cfg.backend_url, window, cx);
+        let tools = crate::pages::tools::ToolsUiState::new(window, cx);
+        let mod_tools = crate::pages::mod_tools::ModToolsUiState::new(window, cx);
         let catalog_sub = cx.subscribe_in(&catalog.search, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -692,6 +700,8 @@ impl AppShell {
             captcha_cert_installed: false,
             captcha_residual: false,
             feedback,
+            tools,
+            mod_tools,
             ui_langs: Vec::new(),
             app_update: None,
             app_update_state: AppUpdateState::Idle,
@@ -734,12 +744,22 @@ impl AppShell {
                 this.page = Page::Settings;
                 this.refresh_legacy_bg(cx, false);
             }
+            "tools" => {
+                this.page = Page::Tools;
+            }
+            "modtools" => {
+                this.page = Page::ModTools;
+            }
             #[cfg(feature = "swf")]
             "swf" => this.page = Page::Swf,
             "about" => this.page = Page::About,
             "feedback" => this.page = Page::Feedback,
             _ => {}
         }
+
+        // 默认填充文件工具与模组工具的路径（基于当前设置的游戏目录）
+        this.ensure_tools_defaults(window, cx);
+        this.ensure_mod_tools_defaults(window, cx);
 
         // 旧版安装探测在启动即拉一次(主页「旧版安装」横幅要用;有 TTL 与在途
         // 守护,重复调用廉价)。此前只在进设置页/动作后刷新,主页横幅永远空。
@@ -4753,6 +4773,8 @@ impl AppShell {
         let p = crate::theme::palette(self.skin, self.cfg.theme != "light");
         let prism = p.is_prism();
         let page_name = match self.page {
+            Page::ModTools => i18n::t("modtools.title"),
+            Page::Tools => i18n::t("tools.title"),
             Page::Swf => i18n::t("swf.title"),
             Page::Main => i18n::t("nav.main"),
             Page::Launch => i18n::t("nav.launch"),
@@ -4996,30 +5018,52 @@ impl AppShell {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.switch_page(Page::Catalog, cx))),
                     )
+                    .child(
+                        crate::shared_ui::nav_entry(
+                            &p, 7, "nav-modtools", "box",
+                            i18n::t("nav.modTools"), i18n::t("nav.modToolsTagline"), "",
+                            self.page == Page::ModTools, 0, false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.ensure_mod_tools_defaults(window, cx);
+                            this.switch_page(Page::ModTools, cx);
+                        })),
+                    )
+                    .child(crate::shared_ui::nav_group_label(&p, i18n::t("nav.groupTools")))
+                    .child(
+                        crate::shared_ui::nav_entry(
+                            &p, 6, "nav-tools", "box",
+                            i18n::t("nav.tools"), i18n::t("nav.toolsTagline"), "",
+                            self.page == Page::Tools, 0, false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.ensure_tools_defaults(window, cx);
+                            this.switch_page(Page::Tools, cx);
+                        })),
+                    )
                     .when(cfg!(feature = "swf"), |el| {
-                        el.child(crate::shared_ui::nav_group_label(&p, i18n::t("nav.groupTools")))
-                            .child(
-                                crate::shared_ui::nav_entry(
-                                    &p, 5, "nav-swf", "folder",
-                                    i18n::t("swf.title"), i18n::t("swf.subtitle"), "",
-                                    self.page == Page::Swf, 0, false,
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(p.accent.opacity(0.32))
-                                        .bg(p.accent_soft)
-                                        .text_size(px(10.))
-                                        .font_weight(crate::widgets::W600)
-                                        .text_color(p.accent_text)
-                                        .child(i18n::t("swf.beta")),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.switch_page(Page::Swf, cx))),
+                        el.child(
+                            crate::shared_ui::nav_entry(
+                                &p, 5, "nav-swf", "folder",
+                                i18n::t("swf.title"), i18n::t("swf.subtitle"), "",
+                                self.page == Page::Swf, 0, false,
                             )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(p.accent.opacity(0.32))
+                                    .bg(p.accent_soft)
+                                    .text_size(px(10.))
+                                    .font_weight(crate::widgets::W600)
+                                    .text_color(p.accent_text)
+                                    .child(i18n::t("swf.beta")),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.switch_page(Page::Swf, cx))),
+                        )
                     }),
             )
             .child(div().flex_1())
@@ -5450,7 +5494,11 @@ impl AppShell {
                     .text_size(px(14.))
                     .font_weight(crate::widgets::W650)
                     .text_color(p.ink)
-                    .child(i18n::t(if self.page == Page::Swf { "swf.empty" } else { "mods.dropHint" })),
+                    .child(i18n::t(match self.page {
+                        Page::Swf => "swf.empty",
+                        Page::ModTools => "modtools.dropHint",
+                        _ => "mods.dropHint",
+                    })),
             );
         v_flex()
             .absolute()
@@ -5473,6 +5521,8 @@ impl AppShell {
         let theme = cx.theme().clone();
         let body = match self.page {
             #[cfg(feature = "swf")]
+            Page::ModTools => self.page_mod_tools(window, cx).into_any_element(),
+            Page::Tools => self.page_tools(window, cx).into_any_element(),
             Page::Swf => self.swf.clone().into_any_element(),
             #[cfg(not(feature = "swf"))]
             Page::Swf => div().into_any_element(),
@@ -5816,7 +5866,9 @@ impl Render for AppShell {
         // 在 render 里同步是因为切页必然经过重绘，不会漏；gate（首启引导）和
         // busy（导入进行中）期间同样拒收。
         gpui_platform_windows::FILE_DROP_ALLOWED.store(
-            matches!(self.page, Page::Mods | Page::Swf) && !self.gate.open && !self.busy,
+            matches!(self.page, Page::Mods | Page::ModTools | Page::Swf)
+                && !self.gate.open
+                && !self.busy,
             std::sync::atomic::Ordering::Relaxed,
         );
         // 筛选/搜索/排序/目标变化时把列表拉回顶部（只认内容签名，不打断用户滚动）
@@ -5896,6 +5948,11 @@ impl Render for AppShell {
                     if let Some(path) = paths.paths().first() {
                         this.swf.update(cx, |view, cx| view.open(path.clone(), window, cx));
                     }
+                    return;
+                }
+                if this.page == Page::ModTools {
+                    this.mod_tools.tab = crate::pages::mod_tools::ModToolsTab::Pack;
+                    this.mod_tools_add_paths(paths.paths().to_vec(), cx);
                     return;
                 }
                 if this.page != Page::Mods {

@@ -634,6 +634,327 @@ pub fn build(input: &BuildInput) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// `.tmod` 解包汇总结果。
+#[derive(Debug, Clone, Default)]
+pub struct TmodExtractSummary {
+    pub files: usize,
+    pub total_bytes: u64,
+    pub hash_mismatches: usize,
+    pub output_dir: String,
+    pub yaml_path: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// `.tmod` 目录打包汇总结果。
+#[derive(Debug, Clone, Default)]
+pub struct TmodPackDirSummary {
+    pub files: usize,
+    pub output_path: String,
+    pub output_bytes: u64,
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control())
+        .collect()
+}
+
+fn yaml_escape(s: &str) -> String {
+    if s.is_empty()
+        || s.contains([':', '#', '\n', '\r', '"', '\'', '{', '}', '[', ']', ',', '&', '*', '?', '|', '-', '<', '>', '=', '!', '%', '@', '`'])
+        || s.starts_with(' ')
+        || s.ends_with(' ')
+    {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', ""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn safe_mod_join(base: &Path, rel: &str) -> Result<std::path::PathBuf, String> {
+    let cleaned = rel.replace('\\', "/");
+    let cleaned = cleaned.trim_start_matches('/');
+    if cleaned.is_empty() {
+        return Err("mod 内路径为空".to_string());
+    }
+    let mut out = base.to_path_buf();
+    for comp in Path::new(cleaned).components() {
+        use std::path::Component;
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("非法 mod 内路径: {rel}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 解包 `.tmod` 到 `output_dir/<mod_stem>/`（语义对齐 `TModExtract.Extract`）。
+pub fn extract_to_dir(
+    tmod_path: &Path,
+    output_dir: &Path,
+    create_override_folders: bool,
+    create_yaml_file: bool,
+) -> Result<TmodExtractSummary, String> {
+    let stem = tmod_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let target_root = output_dir.join(if stem.is_empty() { "mod" } else { &stem });
+    std::fs::create_dir_all(&target_root).map_err(|e| format!("创建输出目录失败: {e}"))?;
+
+    let blob = std::fs::read(tmod_path).map_err(|e| format!("读取 .tmod 失败: {e}"))?;
+    let header = parse_header(&blob)?;
+    let start = header.header_size as usize;
+    if start > blob.len() {
+        return Err("头部越过文件长度".to_string());
+    }
+    let decompressed = decompress_data(&blob[start..])?;
+    let mut summary = TmodExtractSummary {
+        output_dir: target_root.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+
+    for fi in &header.files {
+        let end = (fi.offset as usize)
+            .checked_add(fi.length as usize)
+            .ok_or_else(|| format!("文件偏移溢出: {}", fi.path))?;
+        if end > decompressed.len() {
+            return Err(format!(
+                "文件越界: {} (offset={} len={} total={})",
+                fi.path,
+                fi.offset,
+                fi.length,
+                decompressed.len()
+            ));
+        }
+        let slice = &decompressed[fi.offset as usize..end];
+        let actual_hash = trove_file_hash_value(slice);
+        if actual_hash != fi.hash {
+            summary.hash_mismatches += 1;
+            if summary.warnings.len() < 20 {
+                summary.warnings.push(format!(
+                    "哈希不匹配: {} (预期=0x{:08X}, 实际=0x{:08X})",
+                    fi.path, fi.hash, actual_hash
+                ));
+            }
+        }
+        let mut out_path = safe_mod_join(&target_root, &fi.path)?;
+        if create_override_folders {
+            let file_name = out_path
+                .file_name()
+                .ok_or_else(|| format!("非法文件名: {}", fi.path))?
+                .to_os_string();
+            if let Some(parent) = out_path.parent() {
+                out_path = parent.join("override").join(file_name);
+            }
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+        std::fs::write(&out_path, slice).map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?;
+        summary.files += 1;
+        summary.total_bytes += fi.length as u64;
+    }
+
+    if create_yaml_file {
+        let title = header
+            .properties
+            .get(TITLE_KEY)
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| stem.clone());
+        let mut safe_title = sanitize_file_name(&title);
+        if safe_title.trim().is_empty() {
+            safe_title = "mod".to_string();
+        }
+        let yaml_path = target_root.join(format!("{safe_title}.yaml"));
+        let mut yaml = String::from("---\n");
+        if let Some(author) = header.properties.get(AUTHOR_KEY).filter(|s| !s.is_empty()) {
+            yaml.push_str(&format!("author: {}\n", yaml_escape(author)));
+        }
+        if let Some(gv) = header.properties.get(GAME_VERSION_KEY).filter(|s| !s.is_empty()) {
+            yaml.push_str(&format!("gameVersion: {}\n", yaml_escape(gv)));
+        }
+        yaml.push_str(&format!("title: {}\n", yaml_escape(&title)));
+        if let Some(notes) = header.properties.get(NOTES_KEY).filter(|s| !s.is_empty()) {
+            yaml.push_str(&format!("notes: {}\n", yaml_escape(notes)));
+        }
+        if let Some(pp) = header.properties.get(PREVIEW_PATH_KEY).filter(|s| !s.is_empty()) {
+            yaml.push_str(&format!("previewPath: {}\n", yaml_escape(pp)));
+        }
+        yaml.push_str("files:\n");
+        for fi in &header.files {
+            yaml.push_str(&format!("- {}\n", yaml_escape(&fi.path)));
+        }
+        let tags: Vec<&str> = header
+            .properties
+            .get(TAGS_KEY)
+            .map(|s| s.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()).collect())
+            .unwrap_or_default();
+        if !tags.is_empty() {
+            yaml.push_str("tags:\n");
+            for t in tags {
+                yaml.push_str(&format!("- {}\n", yaml_escape(t)));
+            }
+        }
+        yaml.push_str("...\n");
+        std::fs::write(&yaml_path, yaml).map_err(|e| format!("写入 YAML 失败: {e}"))?;
+        summary.yaml_path = Some(yaml_path.to_string_lossy().to_string());
+    }
+
+    Ok(summary)
+}
+
+fn collect_mod_files(root: &Path, dir: &Path, out: &mut Vec<BuildFile>) -> Result<(), String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("读取目录 {} 失败: {e}", dir.display()))?;
+    for ent in rd {
+        let ent = ent.map_err(|e| e.to_string())?;
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let ft = ent.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
+            collect_mod_files(root, &p, out)?;
+        } else if ft.is_file() {
+            let lower = name.to_ascii_lowercase();
+            // 跳过解包生成的元数据 yaml 文件
+            if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            // 若路径包含 /override/，按 Trove 约定去掉 override 层还原为 mod 内逻辑路径
+            let trove_path = rel
+                .split('/')
+                .filter(|seg| !seg.eq_ignore_ascii_case("override"))
+                .collect::<Vec<_>>()
+                .join("/")
+                .to_lowercase();
+            let data = std::fs::read(&p).map_err(|e| format!("读取 {rel} 失败: {e}"))?;
+            out.push(BuildFile { trove_path, data });
+        }
+    }
+    Ok(())
+}
+
+/// 将源目录打包为 `.tmod` 文件并输出到 `output_dir/<name>.tmod`。
+pub fn pack_dir_to_tmod(
+    source_dir: &Path,
+    output_dir: &Path,
+    name: &str,
+    author: &str,
+    game_version: &str,
+    tags: &str,
+    notes: &str,
+    preview_path: &str,
+) -> Result<TmodPackDirSummary, String> {
+    if !source_dir.is_dir() {
+        return Err(format!("源目录不存在: {}", source_dir.display()));
+    }
+    let mut files = Vec::new();
+    collect_mod_files(source_dir, source_dir, &mut files)?;
+    files.sort_by(|a, b| a.trove_path.cmp(&b.trove_path));
+    if files.is_empty() {
+        return Err("源目录中没有可打包的文件（已自动忽略隐藏文件与 .yaml）".to_string());
+    }
+    let fallback_name = source_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let final_name = if name.trim().is_empty() {
+        if fallback_name.is_empty() {
+            "mod".to_string()
+        } else {
+            fallback_name
+        }
+    } else {
+        name.trim().to_string()
+    };
+    let blob = build(&BuildInput {
+        name: final_name.clone(),
+        author: author.trim().to_string(),
+        game_version: game_version.trim().to_string(),
+        tags: tags.trim().to_string(),
+        notes: notes.trim().to_string(),
+        preview_path: preview_path.trim().replace('\\', "/").to_lowercase(),
+        files: files.clone(),
+    })?;
+    std::fs::create_dir_all(output_dir).map_err(|e| format!("创建输出目录失败: {e}"))?;
+    let mut safe_stem = sanitize_file_name(&final_name);
+    if safe_stem.trim().is_empty() {
+        safe_stem = "mod".to_string();
+    }
+    let out_path = output_dir.join(format!("{safe_stem}.tmod"));
+    std::fs::write(&out_path, &blob).map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?;
+    Ok(TmodPackDirSummary {
+        files: files.len(),
+        output_path: out_path.to_string_lossy().to_string(),
+        output_bytes: blob.len() as u64,
+    })
+}
+
+/// 按 `(trove_path, 磁盘路径)` 列表直接打包为 `.tmod` 文件（无需源目录）。
+pub fn pack_entries_to_tmod(
+    entries: &[(String, std::path::PathBuf)],
+    output_dir: &Path,
+    name: &str,
+    author: &str,
+    game_version: &str,
+    tags: &str,
+    notes: &str,
+    preview_path: &str,
+) -> Result<TmodPackDirSummary, String> {
+    if entries.is_empty() {
+        return Err("请先添加要打包的文件".to_string());
+    }
+    let mut files = Vec::with_capacity(entries.len());
+    for (trove_path, disk_path) in entries {
+        let data = std::fs::read(disk_path)
+            .map_err(|e| format!("读取 {} 失败: {e}", disk_path.display()))?;
+        files.push(BuildFile {
+            trove_path: trove_path.trim().replace('\\', "/").to_lowercase(),
+            data,
+        });
+    }
+    files.sort_by(|a, b| a.trove_path.cmp(&b.trove_path));
+    let final_name = if name.trim().is_empty() {
+        "mod".to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let blob = build(&BuildInput {
+        name: final_name.clone(),
+        author: author.trim().to_string(),
+        game_version: game_version.trim().to_string(),
+        tags: tags.trim().to_string(),
+        notes: notes.trim().to_string(),
+        preview_path: preview_path.trim().replace('\\', "/").to_lowercase(),
+        files: files.clone(),
+    })?;
+    std::fs::create_dir_all(output_dir).map_err(|e| format!("创建输出目录失败: {e}"))?;
+    let mut safe_stem = sanitize_file_name(&final_name);
+    if safe_stem.trim().is_empty() {
+        safe_stem = "mod".to_string();
+    }
+    let out_path = output_dir.join(format!("{safe_stem}.tmod"));
+    std::fs::write(&out_path, &blob).map_err(|e| format!("写入 {} 失败: {e}", out_path.display()))?;
+    Ok(TmodPackDirSummary {
+        files: files.len(),
+        output_path: out_path.to_string_lossy().to_string(),
+        output_bytes: blob.len() as u64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,5 +1070,53 @@ mod tests {
 
         assert_eq!(preview_bytes(&path).unwrap(), preview_from_blob(&blob).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_and_pack_dir_roundtrip() {
+        let root = std::env::temp_dir().join(format!("trovepal-tmod-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let out_tmod_dir = root.join("packed");
+        let out_extract_dir = root.join("extracted");
+        std::fs::create_dir_all(src.join("ui/override")).unwrap();
+        std::fs::write(src.join("ui/override/panel.swf"), b"FWS-sample-data").unwrap();
+        std::fs::write(src.join("preview.png"), b"\x89PNG\r\n\x1a\n1234").unwrap();
+
+        let packed = pack_dir_to_tmod(
+            &src,
+            &out_tmod_dir,
+            "DemoMod",
+            "Author",
+            "1.0",
+            "ui,test",
+            "sample notes",
+            "preview.png",
+        )
+        .expect("pack_dir_to_tmod");
+        assert_eq!(packed.files, 2);
+
+        let extracted = extract_to_dir(
+            Path::new(&packed.output_path),
+            &out_extract_dir,
+            true,
+            true,
+        )
+        .expect("extract_to_dir");
+        assert_eq!(extracted.files, 2);
+        assert_eq!(extracted.hash_mismatches, 0);
+        assert!(extracted.yaml_path.is_some());
+        let base = Path::new(&extracted.output_dir);
+        assert_eq!(
+            std::fs::read(base.join("ui/override/panel.swf")).unwrap(),
+            b"FWS-sample-data"
+        );
+        assert_eq!(
+            std::fs::read(base.join("override/preview.png")).unwrap(),
+            b"\x89PNG\r\n\x1a\n1234"
+        );
+        assert!(Path::new(extracted.yaml_path.as_ref().unwrap()).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
