@@ -1172,6 +1172,15 @@ fn recognize_enumeration_loop(condition: &It, commands: &mut Vec<It>) -> Option<
     let slot_iterator = {
         let borrowed = first.borrow();
         match &borrowed.k {
+            // A for-each target may be a lexical field rather than a local.
+            // Dynamic keys and evaluated receivers must stay in the loop.
+            K::SetProperty { object: Some(object), prop, compound_operator: None, .. }
+                if matches!(object.borrow().k, K::FindProperty { .. })
+                    && matches!(&prop.borrow().k, K::FullMultiname {
+                        name: None, ns: None, resolved: Some(_), .. }) =>
+            {
+                Some((prop.clone(), borrowed.value.clone()?))
+            }
             K::SetSlot {
                 slot_name: Some(slot_name),
                 scope: Some(scope),

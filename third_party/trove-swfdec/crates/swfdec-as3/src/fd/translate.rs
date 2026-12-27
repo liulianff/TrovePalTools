@@ -407,7 +407,11 @@ fn resolve_multiname(
             ns = Some(stack.pop());
         }
     }
-    let resolved = ctx.mn_name(mn_index);
+    let mut resolved = ctx.mn_name(mn_index);
+    if let Some(alias) = ctx.player_traits.custom_members.get(&mn_index) {
+        let bare = alias.rsplit('.').next().unwrap_or(alias);
+        resolved = format!("{bare}::{resolved}");
+    }
     item::mk(
         K::FullMultiname {
             mn: mn_index as i32,
@@ -2404,6 +2408,9 @@ pub fn translate_insn(
                 let lexical_member = ctx.abc.pool.multiname(mn_index)
                     .and_then(|mn| ctx.abc.pool.namespace(mn.ns))
                     .is_some_and(|ns| match ns.kind {
+                        ns_kind::PRIVATE => ctx.abc.scripts.get(ctx.script_index as usize)
+                            .is_some_and(|script| script.traits.iter().any(|t|
+                                t.name == mn_index && matches!(t.data, TraitData::Slot { .. }))),
                         ns_kind::PACKAGE_INTERNAL => ctx.abc.instances.get(ctx.class_index as usize)
                             .is_some_and(|owner| ctx.abc.pool.string(ns.name)
                                 == ctx.abc.pool.multiname(owner.name)
@@ -2413,7 +2420,10 @@ pub fn translate_insn(
                             == Some("http://ns.adobe.com/textLayout/internal/2008"),
                         _ => false,
                     });
-                if lexical_member || ctx.is_script_helper(mn_index) || non_public && ctx.class_index >= 0 && ctx.abc.classes.get(ctx.class_index as usize)
+                if let Some(alias) = ctx.player_traits.custom_members.get(&mn_index) {
+                    let bare = alias.rsplit('.').next().unwrap_or(alias);
+                    format!("{bare}::{}", ctx.mn_name(mn_index))
+                } else if lexical_member || ctx.is_script_helper(mn_index) || non_public && ctx.class_index >= 0 && ctx.abc.classes.get(ctx.class_index as usize)
                     .is_some_and(|class| class.traits.iter().any(|t| t.name == mn_index))
                 {
                     ctx.names.get_name(mn_index, None, true, false)
@@ -4480,6 +4490,32 @@ pub fn to_source_output(
                 continue;
             }
         }
+        // The temporary holds the lexical receiver, not the method itself.
+        if name == "findpropstrict" && ip + 12 <= end && ip + 12 < insns.len()
+            && !ctx.player_traits.custom_members.is_empty()
+        {
+            if let Some(mn) = bound_namespace_call(ctx, &insns[ip..ip + 13], insns) {
+                translate_insn(ctx, stack, output, ip + 3, "findpropstrict", &[mn])?;
+                translate_insn(ctx, stack, output, ip + 11, "callproperty", &[mn, 0])?;
+                visited[ip..ip + 13].fill(true);
+                ip += 13;
+                continue;
+            }
+        }
+        // ASC stores a named function in a fresh with-scope to bind its
+        // recursive name. Require a closed, single-entry instruction sequence.
+        if name == "newobject" && ip + 7 <= end && ip + 7 < insns.len() {
+            let seq = &insns[ip..ip + 8];
+            if let Some(binding) = named_function_binding(ctx, seq, insns) {
+                translate_insn(ctx, stack, output, ip + 2, "newfunction", &seq[2].values)?;
+                if let K::NewFunction { function_name, .. } = &mut stack.peek().borrow_mut().k {
+                    *function_name = binding;
+                }
+                visited[ip..ip + 8].fill(true);
+                ip += 8;
+                continue;
+            }
+        }
         // newfunction followed by pop: dead lambda, skip both
         if name == "newfunction"
             && ip + 1 <= end
@@ -4497,6 +4533,58 @@ pub fn to_source_output(
         ip += 1;
     }
     Ok(())
+}
+
+// Flex lowers ns::method() to two reads of the same namespace constant,
+// a cached findpropstrict receiver, getproperty and call. Recombine only a
+// uniquely declared namespace method on the enclosing instance.
+fn bound_namespace_call(ctx: &Ctx, seq: &[crate::insn::Insn], code: &[crate::insn::Insn]) -> Option<i64> {
+    let [find, get, cast, owner, dup, save, find2, get2, cast2, method, load, call, kill] = seq else {
+        return None;
+    };
+    if ctx.is_static || find.name != "findpropstrict" || get.name != "getproperty"
+        || cast.name != "coerce" || owner.name != "findpropstrict" || dup.name != "dup"
+        || find2.name != find.name || get2.name != get.name || cast2.name != cast.name
+        || method.name != "getproperty" || call.name != "call" || call.values != [0]
+        || kill.name != "kill" || find.values != get.values || find.values != find2.values
+        || get2.values != get.values || cast.values != cast2.values || owner.values != method.values
+    { return None; }
+    let reg = |ins: &crate::insn::Insn, prefix: &str| match ins.name.strip_prefix(prefix)? {
+        "" => ins.values.first().copied(), suffix => suffix.parse::<i64>().ok(),
+    };
+    let temp = reg(save, "setlocal")?;
+    if temp <= 0 || reg(load, "getlocal")? != temp || kill.values != [temp]
+        || code.iter().any(|op| op.targets.iter().any(|&t| find.offset < t && t <= kill.offset))
+        || crate::classgen::type_name(ctx.abc, cast.values[0] as u32) != "Namespace"
+    { return None; }
+    let key = ctx.abc.pool.multiname(method.values[0] as u32)?;
+    if key.kind != mn_kind::RTQNAME { return None; }
+    let alias = crate::classgen::type_name(ctx.abc, find.values[0] as u32);
+    let inst = ctx.abc.instances.get(ctx.class_index as usize)?;
+    let mut matches = inst.traits.iter().filter(|t| t.kind & 7 == trait_kind::METHOD
+        && ctx.player_traits.custom_members.get(&t.name) == Some(&alias)
+        && ctx.abc.pool.multiname(t.name).is_some_and(|mn| mn.name == key.name));
+    let name = matches.next()?.name;
+    matches.next().is_none().then_some(i64::from(name))
+}
+
+fn named_function_binding(ctx: &Ctx, seq: &[crate::insn::Insn], code: &[crate::insn::Insn]) -> Option<String> {
+    let [obj, scope, function, dup, target, swap, write, pop] = seq else { return None };
+    if obj.values != [0] || scope.name != "pushwith" || function.name != "newfunction"
+        || dup.name != "dup" || target.name != "getscopeobject"
+        || target.values != [ctx.local_scope_stack.len() as i64] || swap.name != "swap"
+        || write.name != "setproperty" || pop.name != "popscope"
+        || code.iter().any(|op| op.targets.iter().any(|&t| obj.offset < t && t <= pop.offset))
+    { return None; }
+    let pool = &ctx.abc.pool;
+    let mn = pool.multiname(write.values[0] as u32)?;
+    let ns = pool.namespace(mn.ns)?;
+    if mn.kind != mn_kind::QNAME || ns.kind != ns_kind::PACKAGE
+        || !pool.string(ns.name).unwrap_or_default().is_empty() { return None; }
+    let name = pool.string(mn.name)?;
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$')))
+        .then(|| name.to_owned())
 }
 
 /// Graph-stage inversion entry point (`GraphTargetItem.invert`).
@@ -4609,6 +4697,30 @@ mod return_coerce_tests {
             let text = crate::fd::render::body_to_source(&output.borrow(), &Default::default()).unwrap();
             assert_eq!(text.trim(), expected);
         }
+    }
+
+    #[test]
+    fn named_function_requires_the_fresh_scope_and_public_key() {
+        use swfdec_abc::model::{Multiname, Namespace};
+        let mut abc = Abc::default();
+        abc.pool.strings.push("recursive".into());
+        abc.pool.namespaces.push(Namespace { kind: ns_kind::PACKAGE, name: 0 });
+        abc.pool.multinames.push(Multiname {
+            name: 1, ns: 1, kind: mn_kind::QNAME, qname: 0, ns_set: 0, params: vec![],
+        });
+        let body = MethodBody {
+            method: 0, max_stack: 3, local_count: 1, init_scope_depth: 0, max_scope_depth: 1,
+            exceptions: vec![], traits: vec![], code: vec![],
+        };
+        let locals = HashMap::new();
+        let ctx = Ctx::new(&abc, Names::new(&abc), &body, 0, 0, false, 0, -1,
+            &locals, Rc::new(RefCell::new(0)));
+        let mut code = crate::insn::decode_insns(&[
+            0x55, 0, 0x1c, 0x40, 1, 0x2a, 0x65, 0, 0x2b, 0x61, 1, 0x1d,
+        ]).unwrap();
+        assert_eq!(named_function_binding(&ctx, &code, &code).as_deref(), Some("recursive"));
+        code[4].values[0] = 1;
+        assert!(named_function_binding(&ctx, &code, &code).is_none());
     }
 
     #[test]

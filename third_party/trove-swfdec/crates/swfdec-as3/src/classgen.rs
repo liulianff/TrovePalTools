@@ -527,6 +527,7 @@ pub fn render_abc_sources(
                     }
                 }
             }
+            player.custom_members = std::sync::Arc::new(custom_member_bindings(abc, all_abcs));
             let export = fd_class::render_abc_fd_filtered(
                 abc, &player, &static_const_traits(all_abcs.iter().copied()),
                 &static_getlex_owners(all_abcs.iter().copied()), metadata,
@@ -535,6 +536,57 @@ pub fn render_abc_sources(
             As3ClassExport { files: export.files, diagnostics: export.diagnostics }
         }
     }
+}
+
+// Map colliding traits to their namespace declarations across DoABC
+// boundaries. An ambiguous URI must not select an arbitrary import.
+fn custom_member_bindings(abc: &Abc, all: &[&Abc]) -> std::collections::HashMap<u32, String> {
+    use swfdec_abc::model::ns_kind;
+    let mut collisions = std::collections::HashSet::new();
+    let mut candidates = Vec::new();
+    for (inst, class) in abc.instances.iter().zip(&abc.classes) {
+        if inst.flags & 4 != 0 { continue; }
+        for traits in [&inst.traits, &class.traits] {
+            for t in traits {
+                let Some(mn) = abc.pool.multiname(t.name) else { continue };
+                let Some(ns) = abc.pool.namespace(mn.ns) else { continue };
+                let Some(uri) = abc.pool.string(ns.name) else { continue };
+                // AIR can encode a declared namespace as PackageInternalNs("pkg:alias").
+                if uri.is_empty() || !(matches!(ns.kind, ns_kind::NAMESPACE | ns_kind::EXPLICIT)
+                    || ns.kind == ns_kind::PACKAGE_INTERNAL && uri.contains(':')) { continue; }
+                candidates.push((t.name, uri));
+                if traits.iter().any(|other| abc.pool.multiname(other.name)
+                    .is_some_and(|m| m.ns != mn.ns && m.name == mn.name))
+                {
+                    collisions.insert(uri);
+                }
+            }
+        }
+    }
+    let mut bindings = std::collections::HashMap::new();
+    if collisions.is_empty() { return bindings; }
+    let mut aliases = std::collections::HashMap::new();
+    for other in all {
+        for t in other.scripts.iter().flat_map(|script| &script.traits) {
+            let TraitData::Slot { value_kind, value_index, .. } = t.data else { continue };
+            if !matches!(value_kind, ns_kind::NAMESPACE | ns_kind::EXPLICIT | ns_kind::PACKAGE_INTERNAL)
+                || !other.pool.multiname(t.name).and_then(|mn| other.pool.namespace(mn.ns))
+                    .is_some_and(|ns| ns.kind == ns_kind::PACKAGE) { continue; }
+            let Some(uri) = other.pool.namespace(value_index).and_then(|ns| other.pool.string(ns.name))
+                else { continue };
+            let (pkg, name) = qname_parts(other, t.name);
+            if matches!(name.as_str(), "flash_proxy" | "mx_internal") { continue; }
+            let full = if pkg.is_empty() { name } else { format!("{pkg}.{name}") };
+            aliases.entry(uri).and_modify(|alias: &mut Option<String>| {
+                if alias.as_ref() != Some(&full) { *alias = None; }
+            }).or_insert(Some(full));
+        }
+    }
+    for (mn, uri) in candidates {
+        if !collisions.contains(uri) { continue; }
+        if let Some(Some(alias)) = aliases.get(uri) { bindings.insert(mn, alias.clone()); }
+    }
+    bindings
 }
 
 fn namespace_aliases<'a>(abcs: impl IntoIterator<Item = &'a Abc>) -> NamespaceAliases {
@@ -1202,7 +1254,12 @@ fn render_trait(
 ) {
     let base = t.kind & 0x07;
     let tname = simple_name(abc, t.name);
-    let modifier = access_modifier(abc, t.name);
+    // A custom QName and an ordinary method may share the same spelling.
+    // Preserve the URI's exported namespace instead of collapsing both to public.
+    let custom = player.custom_members.get(&t.name)
+        .filter(|_| fd_identifiers && !is_interface)
+        .map(|q| format!("{} ", q.rsplit('.').next().unwrap_or(q)));
+    let modifier = custom.as_deref().unwrap_or_else(|| access_modifier(abc, t.name));
     let static_kw = if is_static { "static " } else { "" };
     match &t.data {
         TraitData::Slot {
@@ -1638,6 +1695,7 @@ type MovieReturns = std::collections::HashMap<String, std::collections::HashMap<
 
 #[derive(Debug, Clone, Default)]
 pub struct PlayerTraits {
+    pub(crate) custom_members: std::sync::Arc<std::collections::HashMap<u32, String>>,
     pub(crate) movie_returns: std::sync::Arc<MovieReturns>,
     // Interface definitions frequently live in a different DoABC from
     // their callers. Keep movie traits separate from playerglobal.
@@ -2172,7 +2230,15 @@ fn render_class_with(
     let interfaces: Vec<String> = inst
         .interfaces
         .iter()
-        .map(|ix| type_name(abc, *ix))
+        .map(|ix| {
+            let ty = type_name(abc, *ix);
+            if !legacy_initializers && ty == name {
+                // ASC may store an interface as a Multiname with a single
+                // package namespace. A bare reference here extends itself.
+                return crate::fd::names::Names::new(abc).get_name_with_ns(*ix, false).to_raw();
+            }
+            ty
+        })
         .collect();
     let impls = if interfaces.is_empty() {
         String::new()
@@ -2457,6 +2523,10 @@ fn render_class_with(
     let needs_mx_import = (has_mx || body.contains("mx_internal::")) && pkg != "mx.core";
     let mut import_deps = explicit_deps;
     if !legacy_initializers {
+        import_deps.extend(trait_mns.iter().filter_map(|mn| player.custom_members.get(mn))
+            .filter(|q| q.contains('.')).cloned());
+    }
+    if !legacy_initializers {
         // Inferred local types may come from playerglobal rather than an
         // explicit ABC operand in this class. Use the index, not spelling.
         for chain in qualified_names(&body) {
@@ -2725,6 +2795,9 @@ fn fold_imports(
     let mut first_by_bare = std::collections::HashMap::new();
     let mut ambiguous = std::collections::HashSet::new();
     for q in explicit_deps.iter().filter(|_| preserve_conflicts) {
+        if q.rsplit_once('.').is_some_and(|(pkg, bare)| pkg != own_pkg && bare == own_class) {
+            ambiguous.insert(own_class);
+        }
         let Some((_, bare)) = q.rsplit_once('.') else { continue };
         if class_like(bare) && !is_package_or_class_member(q, all_classes) {
             if first_by_bare.insert(bare, q).is_some_and(|first| first != q) {
@@ -2918,6 +2991,7 @@ fn fd_preserves_shadowed_base_and_shortens_namespace_qualifiers() {
 #[test]
 fn fd_keeps_qualified_class_when_wildcard_exposes_same_short_name() {
     let player = PlayerTraits {
+        custom_members: Default::default(),
         movie_returns: Default::default(),
         movie_interfaces: Default::default(),
         classes: std::sync::Arc::new(

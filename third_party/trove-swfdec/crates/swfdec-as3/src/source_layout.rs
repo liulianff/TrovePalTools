@@ -112,6 +112,7 @@ impl Layout {
                 }
             }
             if engine == As3Engine::Fd {
+                if fd_class::private_script_block(abc, i).is_some() { continue; }
                 if let Some(binding) = script_private_binding(abc, script) {
                     if binding.owner.is_none() {
                         let (pkg, name) = qname_parts(abc, script.traits[0].name);
@@ -239,6 +240,73 @@ mod tests {
             Some(&|out| out == path));
         assert_eq!(render("p/C.as").files, export.files);
         assert!(render("FilePrivateNS_003aC/hidden.as").files.is_empty());
+    }
+
+    #[test]
+    fn interface_keeps_parent_package_for_single_namespace_multiname() {
+        use swfdec_abc::model::*;
+        let mut abc = private_function_fixture();
+        abc.scripts[0].traits.truncate(1);
+        abc.instances[0].flags = 5;
+        abc.instances[0].super_index = 0;
+        abc.instances[0].interfaces = vec![5];
+        abc.pool.strings.push("other".into());
+        abc.pool.namespaces.push(Namespace { kind: ns_kind::PACKAGE, name: 7 });
+        abc.pool.ns_sets.push(NsSet { ns: vec![4] });
+        abc.pool.multinames.push(Multiname {
+            name: 2, ns: 0, kind: mn_kind::MULTINAME, ns_set: 1, qname: 0, params: vec![],
+        });
+        let export = fd_class::render_abc_fd(&abc, &PlayerTraits::new());
+        assert!(export.files[0].1.contains("interface C extends other.C"), "{}", export.files[0].1);
+    }
+
+    #[test]
+    fn private_members_with_distinct_qnames_keep_distinct_references() {
+        use swfdec_abc::model::*;
+        let mut abc = private_function_fixture();
+        abc.scripts[0].traits.truncate(1);
+        abc.pool.namespaces.push(Namespace { kind: ns_kind::PRIVATE, name: 4 });
+        abc.pool.multinames.push(Multiname {
+            name: 5, ns: 4, kind: mn_kind::QNAME, ns_set: 0, qname: 0, params: vec![],
+        });
+        for name in [3, 5] {
+            abc.instances[0].traits.push(Trait {
+                name, kind: trait_kind::METHOD, metadata: vec![],
+                data: TraitData::Method { disp_id: 0, method_info: 3 },
+            });
+        }
+        abc.bodies[1].code = vec![0xd0, 0x30, 0xd0, 0x49, 0, 0xd0, 0x4f, 3, 0,
+            0xd0, 0x4f, 5, 0, 0x47];
+        let export = fd_class::render_abc_fd(&abc, &PlayerTraits::new());
+        let source = &export.files[0].1;
+        for ns in [3, 4] {
+            assert!(source.contains(&format!("private function hidden_private_{ns}()")), "{source}");
+            assert!(source.contains(&format!("this.hidden_private_{ns}()")), "{source}");
+        }
+        assert_eq!(abc.pool.string(5), Some("hidden"));
+        assert_eq!(abc.pool.multiname(3).unwrap().name, abc.pool.multiname(5).unwrap().name);
+    }
+
+    #[test]
+    fn private_script_keeps_assignments_and_const_in_order() {
+        use swfdec_abc::model::*;
+        let mut abc = private_function_fixture();
+        abc.pool.strings.extend(["int".into(), "limit".into()]);
+        for (name, ns) in [(7, 2), (8, 3)] {
+            abc.pool.multinames.push(Multiname {
+                name, ns, kind: mn_kind::QNAME, ns_set: 0, qname: 0, params: vec![],
+            });
+        }
+        let traits = &mut abc.scripts[0].traits;
+        traits[1].data = TraitData::Slot { slot_id: 2, type_index: 5, value_index: 0, value_kind: 0 };
+        traits.push(Trait { name: 6, kind: trait_kind::CONST, metadata: vec![],
+            data: TraitData::Slot { slot_id: 3, type_index: 5, value_index: 0, value_kind: 0 } });
+        abc.bodies[0].code.splice(13.., [0x5e, 3, 0x24, 5, 0x61, 3, 0x5e, 6, 0x24, 8, 0x68, 6, 0x47]);
+        abc.bodies[1].code = vec![0xd0, 0x30, 0xd0, 0x49, 0, 0x47];
+        let block = fd_class::private_script_block(&abc, 0).unwrap();
+        assert!(block.find("hidden = 5;").unwrap() < block.find("const limit:int = 8;").unwrap());
+        abc.pool.namespaces[2].kind = ns_kind::PACKAGE;
+        assert!(fd_class::private_script_block(&abc, 0).is_none());
     }
 
     #[test]

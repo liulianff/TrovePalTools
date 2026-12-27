@@ -1030,9 +1030,14 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
             }
             w.append("}");
         }
-        K::NewFunction { method_index, .. } => {
+        K::NewFunction { method_index, function_name, .. } => {
             if let Some(function) = ctx.functions.get(method_index) {
-                w.append("function(");
+                w.append("function");
+                if !function_name.is_empty() {
+                    w.append(" ");
+                    w.append(function_name);
+                }
+                w.append("(");
                 w.append(&function.params);
                 w.append("):");
                 w.append(&function.return_type);

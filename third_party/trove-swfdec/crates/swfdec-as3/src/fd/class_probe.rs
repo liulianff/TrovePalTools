@@ -1433,6 +1433,12 @@ impl<'a> Probe<'a> {
         let mut out = bind_unnamed_activation(
             tree, &mut render_ctx, &insns, &mut self.diagnostics, path, body_index,
         );
+        if is_static {
+            // Debug register names in a class initializer can duplicate
+            // actual static fields. Keep synthetic locals distinct.
+            render_ctx.local_reg_names.retain(|_, name| !abc.classes[class].traits.iter()
+                .any(|t| simple_name(abc, t.name) == *name));
+        }
         let text = render::body_to_source(tree, &render_ctx).ok()?;
         if !is_static {
             let mut declared = HashSet::new();
@@ -2003,6 +2009,89 @@ fn constructor_guard_keeps_super_and_the_tail_together() {
     }
 }
 
+// Private script variables and executable statements share file scope.
+// Keep assignments in bytecode order, especially const writes after branches.
+pub(super) fn private_script_block(abc: &Abc, index: usize) -> Option<String> {
+    let script = abc.scripts.get(index)?;
+    if script.traits.len() < 3 { return None; }
+    let classes = script_class_indices(abc, script);
+    let [owner] = classes.as_slice() else { return None };
+    let owner = *owner;
+    if !public_script_class(abc, owner) { return None; }
+    let class = &abc.instances[owner];
+    let class_name = simple_name(abc, class.name);
+    let mut declarations = String::new();
+    let mut constants = HashMap::new();
+    let mut seen = HashSet::new();
+    for t in &script.traits {
+        if matches!(t.data, TraitData::Class { .. }) { continue; }
+        let TraitData::Slot { type_index, value_index: 0, .. } = t.data else { return None };
+        let mn = abc.pool.multiname(t.name)?;
+        let ns = abc.pool.namespace(mn.ns)?;
+        let uri = abc.pool.string(ns.name)?;
+        let name = abc.pool.string(mn.name)?;
+        if t.metadata.iter().any(|&m| abc.metadatas.get(m as usize)
+            .and_then(|entry| abc.pool.string(entry.name)) != Some("__go_to_definition_help"))
+            || ns.kind != swfdec_abc::model::ns_kind::PRIVATE || !fd_usable_binding_name(name)
+            || !seen.insert(name) || (uri != format!("FilePrivateNS:{class_name}")
+                && !uri.strip_prefix(&format!("{class_name}.as$"))
+                    .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit())))
+        { return None; }
+        let ty = type_name(abc, type_index);
+        if !matches!(ty.as_str(), "int" | "uint" | "Number" | "String" | "Boolean" | "*") {
+            return None;
+        }
+        if t.kind & 7 == trait_kind::CONST {
+            constants.insert(t.name as i32, (name, ty));
+        } else {
+            writeln!(declarations, "var {name}:{ty};").ok()?;
+        }
+    }
+    let ix = body_ix_for(abc, script.init)?;
+    let body = abc.bodies.get(ix)?;
+    if !body.exceptions.is_empty() || !body.traits.is_empty() { return None; }
+    let code = decode_insns(&body.code).ok()?;
+    if code.iter().any(|i| matches!(i.name, "newfunction" | "pushwith")) { return None; }
+    let context = graph::MethodContext {
+        script_index: index as i32, is_static: true, call_stack: vec![ix], ..Default::default()
+    };
+    let tree = graph::decompile_body_with_context(abc, body, ix, &code, "<script>", &context).ok()?;
+    let ctx = render::RenderCtx::default();
+    let mut class_bound = false;
+    let mut pending = Vec::new();
+    for command in &tree {
+        let node = command.borrow();
+        if matches!(node.k, K::ScriptEnd | K::ReturnVoid) { continue; }
+        let prop = match &node.k {
+            K::InitProperty { prop, .. } | K::SetProperty { prop, .. } => {
+                match prop.borrow().k { K::FullMultiname { mn, .. } => Some(mn), _ => None }
+            }
+            _ => None,
+        };
+        if prop == Some(class.name as i32) && node.value.as_ref().is_some_and(|v|
+            matches!(&v.borrow().k, K::Unparsed { value } if value == "§§newclass")) {
+            class_bound = true;
+            continue;
+        }
+        if let Some((name, ty)) = prop.and_then(|p| constants.remove(&p)) {
+            declarations.push_str(&render::body_to_source(&pending, &ctx).ok()?);
+            pending.clear();
+            let value = render::body_to_source(std::slice::from_ref(node.value.as_ref()?), &ctx).ok()?;
+            writeln!(declarations, "const {name}:{ty} = {};", value.trim().trim_end_matches(';')).ok()?;
+        } else {
+            let stmt = if matches!(node.k, K::ReturnValue) { node.value.as_ref()? } else { command };
+            pending.push(stmt.clone());
+        }
+    }
+    declarations.push_str(&render::body_to_source(&pending, &ctx).ok()?);
+    if !class_bound || !constants.is_empty() || declarations.contains("§§") { return None; }
+    let (wildcards, mut deps) = collect_imports(abc, &[ix], &[]);
+    deps.remove(&type_name(abc, class.name));
+    let block = fold_imports(&declarations, "", "", &qualified_class_names(abc), &wildcards, &deps, true);
+    Some(block.lines().map(|line| line.strip_prefix("   ").unwrap_or(line))
+        .collect::<Vec<_>>().join("\n") + "\n")
+}
+
 /// FFDec's ScriptPack writes one sorted import block for the traits after
 /// the package. Keep imports inside the primary package independent.
 fn append_private_class_sources(source: &mut String, helpers: &[String]) {
@@ -2092,6 +2181,41 @@ fn disambiguate_private_methods(abc: &Abc, player: &PlayerTraits) -> Option<(Abc
     let mut aliases = std::collections::BTreeMap::new();
     let mut used = HashSet::new();
     let mut diagnostics = String::new();
+    // Distinct private namespaces can legally contain the same identifier.
+    // AS3 has only one private modifier. Use a stable identifier per QName
+    // (FFDec displays a namespace suffix) and rewrite the cloned pool only.
+    for (ix, inst) in abc.instances.iter().enumerate() {
+        let Some(class) = abc.classes.get(ix) else { continue };
+        for traits in [&inst.traits, &class.traits] {
+            let mut by_name = std::collections::BTreeMap::new();
+            for t in traits {
+                if !matches!(t.data, TraitData::Method { .. } | TraitData::Slot { .. }) { continue; }
+                let Some(mn) = abc.pool.multiname(t.name) else { continue };
+                if mn.kind != swfdec_abc::model::mn_kind::QNAME || !abc.pool.namespace(mn.ns)
+                    .is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PRIVATE) { continue; }
+                let Some(name) = abc.pool.string(mn.name) else { continue };
+                by_name.entry(name).or_insert_with(std::collections::BTreeSet::new).insert(mn.ns);
+            }
+            for (name, namespaces) in by_name {
+                if namespaces.len() < 2 || !fd_usable_binding_name(name) { continue; }
+                // Never decide which binding a namespace-set lookup should use.
+                if abc.pool.multinames.iter().any(|m| abc.pool.string(m.name) == Some(name)
+                    && abc.pool.ns_set(m.ns_set).is_some_and(|set|
+                        set.ns.iter().any(|ns| namespaces.contains(ns)))) { continue; }
+                if used.is_empty() { used.extend(abc.pool.strings.iter().cloned()); }
+                for ns in namespaces {
+                    let mut alias = format!("{name}_private_{ns}");
+                    while !used.insert(alias.clone()) { alias.push('_'); }
+                    for mn in &abc.pool.multinames {
+                        if mn.ns == ns && abc.pool.string(mn.name) == Some(name) {
+                            aliases.insert((ns, mn.name), alias.clone());
+                        }
+                    }
+                    writeln!(diagnostics, "PRIVATE class={ix} ns={ns} {name} -> {alias}").unwrap();
+                }
+            }
+        }
+    }
     for (ix, inst) in abc.instances.iter().enumerate() {
         for t in &inst.traits {
             let base = t.kind & 7;
@@ -2152,6 +2276,7 @@ pub(super) fn render_abc_fd_filtered(
     let mut files = std::collections::BTreeMap::new();
     for (script_index, script) in abc.scripts.iter().enumerate() {
         let file_function = script_private_binding(abc, script);
+        let private_block = private_script_block(abc, script_index);
         let classes = script_class_indices(abc, script);
         let is_public = |ix| public_script_class(abc, ix);
         let first = primary_script_class(abc, &classes);
@@ -2171,6 +2296,9 @@ pub(super) fn render_abc_fd_filtered(
                     .filter(|&ix| ix != primary && !is_public(ix))
                     .map(|helper| probe.class(helper, &relative, &all_classes, player, false))
                     .collect();
+                if let Some(block) = &private_block {
+                    helpers.push(block.clone());
+                }
                 if let Some(f) = local_function {
                     helpers.push(probe.private_declaration(f, script_index, &relative, &all_classes));
                 }
@@ -2185,7 +2313,7 @@ pub(super) fn render_abc_fd_filtered(
             }
         }
 
-        if file_function.as_ref().is_some_and(|f| f.owner.is_some()) { continue; }
+        if private_block.is_some() || file_function.as_ref().is_some_and(|f| f.owner.is_some()) { continue; }
         if filter.is_some_and(|keep| !layout.scripts.get(&script_index).is_some_and(|p| keep(p))) {
             continue;
         }
