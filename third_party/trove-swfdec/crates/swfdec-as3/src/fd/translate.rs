@@ -131,6 +131,26 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    // A private static slot can hold a constructor. Its namespace URI
+    // identifies the owner, and cannot be used as an AS3 package path.
+    fn is_private_slot_constructor(&self, object: &It, index: u32) -> bool {
+        let Some(class) = self.abc.classes.get(self.class_index as usize) else {
+            return false;
+        };
+        let Some(qname) = self.abc.pool.multiname(index) else {
+            return false;
+        };
+        if qname.kind != mn_kind::QNAME
+            || !self.abc.pool.namespace(qname.ns).is_some_and(|ns| ns.kind == ns_kind::PRIVATE)
+            || !class.traits.iter().any(|t| t.name == index && matches!(t.data, TraitData::Slot { .. }))
+        {
+            return false;
+        }
+        matches!(&object.borrow().k, K::FindProperty { prop }
+            if matches!(&prop.borrow().k, K::FullMultiname { mn, name: None, ns: None, .. }
+                if *mn == index as i32))
+    }
+
     /// `AbcIndexing.multinameToType`: the multiname as a type item.
     fn multiname_to_type(&self, index: u32) -> It {
         let is_vector_typename = self
@@ -2640,7 +2660,9 @@ pub fn translate_insn(
             let mn_index = ops[0] as u32;
             let args = pop_args(stack, ops[1] as usize);
             let obj = stack.pop();
-            let ty = if matches!(obj.borrow().k, K::This { .. }) {
+            let ty = if matches!(obj.borrow().k, K::This { .. })
+                || ctx.is_private_slot_constructor(&obj, mn_index)
+            {
                 resolve_multiname(ctx, true, stack, output, mn_index, src)
             } else { ctx.multiname_to_type(mn_index) };
             let mut args = args;
@@ -4271,6 +4293,59 @@ mod return_coerce_tests {
         let from_player = player_trait_type("Vector.<flash.geom.Vector3D>");
         assert!(behav::type_equals(&from_opcode, &from_player));
         assert!(!behav::type_equals(&ctx.multiname_to_type(5), &from_player));
+    }
+
+    #[test]
+    fn constructprop_distinguishes_private_static_slot_from_package_type() {
+        use swfdec_abc::model::{ClassInfo, InstanceInfo, Multiname, Namespace, Trait};
+        let mut abc = Abc::default();
+        abc.pool.strings.extend(["pkg:Owner".into(), "Factory".into(), "pkg".into(), "Owner".into()]);
+        abc.pool.namespaces.extend([
+            Namespace { kind: ns_kind::PRIVATE, name: 1 },
+            Namespace { kind: ns_kind::PACKAGE, name: 3 },
+        ]);
+        for (name, ns) in [(4, 2), (2, 1), (2, 2)] {
+            abc.pool.multinames.push(Multiname {
+                kind: mn_kind::QNAME, name, ns, ns_set: 0, qname: 0, params: vec![],
+            });
+        }
+        abc.instances.push(InstanceInfo {
+            name: 1, super_index: 0, flags: 0, protected_ns: 0, interfaces: vec![],
+            iinit: 0, traits: vec![],
+        });
+        abc.classes.push(ClassInfo {
+            cinit: 0,
+            traits: vec![Trait {
+                kind: trait_kind::SLOT,
+                name: 2,
+                data: TraitData::Slot { slot_id: 1, type_index: 0, value_index: 0, value_kind: 0 },
+                metadata: vec![],
+            }],
+        });
+        // findpropstrict, constructprop (no arguments), returnvalue
+        for (index, expected) in [(2, "return new Factory();"), (3, "return new pkg.Factory();")] {
+            let body = MethodBody {
+                method: 0, max_stack: 1, local_count: 1, init_scope_depth: 0,
+                max_scope_depth: 0, exceptions: vec![], traits: vec![],
+                code: vec![0x5d, index, 0x4a, index, 0, 0x48],
+            };
+            let locals = HashMap::new();
+            let insns = crate::insn::decode_insns(&body.code).unwrap();
+            let temps = Rc::new(RefCell::new(0));
+            let mut ctx = Ctx::new(
+                &abc, Names::new(&abc), &body, 0, 0, false, 0, -1, &locals, temps.clone(),
+            );
+            let mut stack = Stack::new(temps);
+            let output = Output::default();
+            stack.set_connected_output(0, output.clone());
+            let mut visited = vec![false; insns.len()];
+            to_source_output(
+                &mut ctx, &mut stack, &output, &insns, 0, insns.len() - 1, &mut visited,
+            ).unwrap();
+            assert!(stack.is_empty());
+            let text = crate::fd::render::body_to_source(&output.borrow(), &Default::default()).unwrap();
+            assert_eq!(text.trim(), expected);
+        }
     }
 
     #[test]
