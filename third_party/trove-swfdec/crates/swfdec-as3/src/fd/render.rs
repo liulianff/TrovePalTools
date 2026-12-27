@@ -624,6 +624,18 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
         K::FullMultiname {
             name, ns, resolved, ..
         } => {
+            // E4X selects attributes before resolving the namespace. A
+            // runtime qualifier may itself be an expression (this.ttp).
+            if let (Some(ns), None, Some(local)) =
+                (ns, name, resolved.as_deref().and_then(|s| s.strip_prefix('@')))
+            {
+                w.append("@[new QName(");
+                append_to(w, ns, ctx)?;
+                w.append(",\"");
+                w.append(&escape_action_script_string(local));
+                w.append("\")]");
+                return Ok(());
+            }
             if let Some(ns) = ns {
                 append_to(w, ns, ctx)?;
                 w.append("::");
@@ -2976,6 +2988,23 @@ mod try_render_tests {
         });
         assert_eq!(body_to_source(&[call], &RenderCtx::default()).unwrap(),
                    "   _loc5_(1);\r\n");
+    }
+
+    #[test]
+    fn runtime_attribute_uses_qname_without_changing_regular_members() {
+        let make = |k| item::mk(k, None, None, item::prec::PRIMARY, None);
+        for (raw, expected) in [
+            ("@code", r#"@[new QName(ns,"code")];"#),
+            ("code", "ns::code;"),
+        ] {
+            let prop = make(K::FullMultiname {
+                mn: 1, name: None, property: true, resolved: Some(raw.into()),
+                ns: Some(make(K::GetLex {
+                    property_name: 2, raw: "ns".into(), ty: None, call_ty: None, is_static: false,
+                })),
+            });
+            assert_eq!(body_to_source(&[prop], &RenderCtx::default()).unwrap().trim(), expected);
+        }
     }
 
     #[test]

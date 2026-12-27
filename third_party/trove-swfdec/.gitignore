@@ -1,6 +1,7 @@
 /target
 /docs
-/tools
+/tools/*
+!/tools/verify_compc.py
 Cargo.lock
 *.swf
 *.png

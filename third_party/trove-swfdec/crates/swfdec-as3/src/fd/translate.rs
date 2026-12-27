@@ -206,19 +206,23 @@ impl<'a> Ctx<'a> {
         ty
     }
 
-    // A private static slot can hold a constructor. Its namespace URI
-    // identifies the owner, and cannot be used as an AS3 package path.
-    fn is_private_slot_constructor(&self, object: &It, index: u32) -> bool {
+    // Lexical constructors in private slots or the open Flex namespace
+    // refer to the slot itself. The namespace URI is not a package path.
+    fn is_lexical_slot_constructor(&self, object: &It, index: u32) -> bool {
         let Some(class) = self.abc.classes.get(self.class_index as usize) else {
             return false;
         };
         let Some(qname) = self.abc.pool.multiname(index) else {
             return false;
         };
-        if qname.kind != mn_kind::QNAME
-            || !self.abc.pool.namespace(qname.ns).is_some_and(|ns| ns.kind == ns_kind::PRIVATE)
-            || !class.traits.iter().any(|t| t.name == index && matches!(t.data, TraitData::Slot { .. }))
-        {
+        let Some(ns) = self.abc.pool.namespace(qname.ns) else { return false };
+        // mx_internal can also be inherited from a different DoABC.
+        // Private bindings, in contrast, must belong to this class.
+        let flex = matches!(ns.kind, ns_kind::NAMESPACE | ns_kind::EXPLICIT)
+            && self.abc.pool.string(ns.name) == Some("http://www.adobe.com/2006/flex/mx/internal");
+        let private = ns.kind == ns_kind::PRIVATE && class.traits.iter()
+            .any(|t| t.name == index && matches!(t.data, TraitData::Slot { .. }));
+        if qname.kind != mn_kind::QNAME || !(flex || private) {
             return false;
         }
         matches!(&object.borrow().k, K::FindProperty { prop }
@@ -1797,6 +1801,24 @@ fn handle_set_property(
         }
     }
 
+    // Haxe boot code installs extra public properties on the built-in
+    // Math class. Keep the write and receiver, using a dynamic key for
+    // members that strict ASC cannot resolve on the sealed class API.
+    if init && matches!(&obj.borrow().k, K::GetLex { raw, .. } if raw == "Math") {
+        if let Some(key) = ctx.abc.pool.multiname(mn_index)
+            .filter(|mn| mn.kind == mn_kind::QNAME && ctx.abc.pool.namespace(mn.ns)
+                .is_some_and(|ns| ns.kind == ns_kind::PACKAGE
+                    && ctx.abc.pool.string(ns.name).unwrap_or_default().is_empty()))
+            .and_then(|mn| ctx.abc.pool.string(mn.name))
+            .filter(|key| ctx.player_traits.member_types("Math", key, true).is_none())
+        {
+            if let K::FullMultiname { name, .. } = &mut multiname.borrow_mut().k {
+                *name = Some(item::mk(K::Str { value: key.to_owned(), number_value: None },
+                    Some(src), Some(src), prec::PRIMARY, None));
+            }
+        }
+    }
+
     let compound_value = compound.as_ref().map(|(value, _)| value.clone());
     let compound_operator = compound.as_ref().map(|(_, operator)| operator.clone());
     let result = item::mk(
@@ -2782,7 +2804,7 @@ pub fn translate_insn(
             let args = pop_args(stack, ops[1] as usize);
             let obj = stack.pop();
             let ty = if matches!(obj.borrow().k, K::This { .. })
-                || ctx.is_private_slot_constructor(&obj, mn_index)
+                || ctx.is_lexical_slot_constructor(&obj, mn_index)
                 // Interface namespaces identify the declaring interface,
                 // not a package path to append to an explicit receiver.
                 || !matches!(obj.borrow().k, K::FindProperty { .. })
@@ -4481,13 +4503,17 @@ mod return_coerce_tests {
         use swfdec_abc::model::{ClassInfo, InstanceInfo, Multiname, Namespace, Trait};
         let mut abc = Abc::default();
         abc.pool.strings.extend(["pkg:Owner".into(), "Factory".into(), "pkg".into(), "Owner".into()]);
+        abc.pool.strings.extend([
+            "http://www.adobe.com/2006/flex/mx/internal".into(), "Math".into(), "NaN".into(),
+        ]);
         abc.pool.namespaces.extend([
             Namespace { kind: ns_kind::PRIVATE, name: 1 },
             Namespace { kind: ns_kind::PACKAGE, name: 3 },
             Namespace { kind: ns_kind::NAMESPACE, name: 1 },
             Namespace { kind: ns_kind::PACKAGE, name: 0 },
+            Namespace { kind: ns_kind::NAMESPACE, name: 5 },
         ]);
-        for (name, ns) in [(4, 2), (2, 1), (2, 2), (2, 3), (2, 4)] {
+        for (name, ns) in [(4, 2), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5), (6, 4), (7, 4)] {
             abc.pool.multinames.push(Multiname {
                 kind: mn_kind::QNAME, name, ns, ns_set: 0, qname: 0, params: vec![],
             });
@@ -4509,6 +4535,9 @@ mod return_coerce_tests {
             }],
         });
         for (code, shadow, expected) in [
+            (vec![0x5d, 6, 0x4a, 6, 0, 0x48], false, "return new Factory();"),
+            (vec![0x60, 7, 0x24, 1, 0x68, 8], false, r#"Math["NaN"] = 1;"#),
+            (vec![0xd1, 0x24, 1, 0x68, 8], false, "_loc1_.NaN = 1;"),
             (vec![0x5d, 2, 0x4a, 2, 0, 0x48], false, "return new Factory();"),
             (vec![0x5d, 3, 0x4a, 3, 0, 0x48], false, "return new pkg.Factory();"),
             (vec![0xd1, 0x4a, 4, 0, 0x48], false, "return new _loc1_.Factory();"),
@@ -4517,7 +4546,7 @@ mod return_coerce_tests {
             (vec![0xd1, 0x46, 5, 0, 0x48], true, "return _loc1_.Factory();"),
         ] {
             let body = MethodBody {
-                method: 0, max_stack: 1, local_count: 3, init_scope_depth: 0,
+                method: 0, max_stack: 2, local_count: 3, init_scope_depth: 0,
                 max_scope_depth: 0, exceptions: vec![], traits: vec![],
                 code,
             };
