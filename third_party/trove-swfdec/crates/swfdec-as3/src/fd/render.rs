@@ -1334,7 +1334,8 @@ fn append_super_receiver(
     receiver: &It,
     ctx: &RenderCtx,
 ) -> Result<(), RenderError> {
-    let underlying = item::through_duplicate(receiver);
+    // ASC caches this in a register for read-modify-write on super.
+    let underlying = item::through_duplicate(&item::through_register(receiver));
     if !matches!(
         underlying.borrow().k,
         K::This { .. } | K::FindProperty { .. }

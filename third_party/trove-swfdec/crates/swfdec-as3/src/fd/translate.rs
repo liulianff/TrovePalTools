@@ -593,6 +593,47 @@ impl NonZeroU32 for u32 {
     }
 }
 
+// A public namespace-set lookup may be a dynamic field access even
+// though the declared receiver is sealed. Keep the key, not a fake slot.
+fn dynamic_public_access(ctx: &Ctx, obj: &It, prop: &It, index: u32, ty: Option<&It>) {
+    if !ty.is_some_and(|t| behav::type_equals(t, &behav::type_unknown())) {
+        return;
+    }
+    let pool = &ctx.abc.pool;
+    let Some(mn) = pool.multiname(index) else { return };
+    if mn.kind != mn_kind::MULTINAME { return; }
+    let Some(set) = pool.ns_set(mn.ns_set) else { return };
+    let Some(key) = pool.string(mn.name) else { return };
+    if !set.ns.iter().any(|&i| pool.namespace(i).is_some_and(|n|
+        n.kind == ns_kind::PACKAGE && pool.string(n.name).unwrap_or_default().is_empty()))
+    {
+        return;
+    }
+    if matches!(obj.borrow().k, K::This { .. }) {
+        let Some(mut inst) = ctx.abc.instances.get(ctx.class_index as usize) else { return };
+        if inst.flags & 1 == 0 { return; }
+        let mut depth = 0;
+        loop {
+            if depth >= 64 || inst.traits.iter().any(|t| pool.multiname(t.name)
+                .is_some_and(|m| pool.string(m.name) == Some(key))) { return; }
+            let Some(parent) = ctx.abc.instances.iter().find(|i| i.name == inst.super_index) else {
+                if ctx.names.get_name_with_ns(inst.super_index, false).to_raw() != "flash.display.MovieClip" {
+                    return;
+                }
+                break;
+            };
+            inst = parent;
+            depth += 1;
+        }
+    } else if !behav::type_equals(&behav::return_type(obj), &behav::type_named("flash.text.TextField")) {
+        return;
+    }
+    if let K::FullMultiname { name, .. } = &mut prop.borrow_mut().k {
+        *name = Some(item::mk(K::Str { value: key.to_owned(), number_value: None },
+            None, None, prec::PRIMARY, None));
+    }
+}
+
 /// Resolves receiver class traits and method return types across ABC ancestors.
 /// Used for property and call type inference during AVM2 instruction translation.
 fn receiver_class(ctx: &Ctx<'_>, obj: &It) -> Option<(usize, bool)> {
@@ -685,6 +726,21 @@ fn resolve_property_type(ctx: &mut Ctx, obj: &It, mn_index: u32) -> (bool, Optio
     {
         let ty = behav::type_boolean();
         return (false, Some(ty.clone()), Some(ty));
+    }
+    // Preserve numeric result types through coerce_s across DoABC
+    // boundaries without guessing the type of dynamic receivers.
+    if !ctx.player_traits.movie_returns.is_empty() {
+        if let K::ConstructProp { object, prop, .. } = &obj.borrow().k {
+            if let (K::FindProperty { .. }, K::Type { full_type_name, .. }) =
+                (&object.borrow().k, &prop.borrow().k)
+            {
+                if let Some(ty) = ctx.player_traits.movie_returns.get(&full_type_name.to_raw())
+                    .and_then(|methods| methods.get(&name))
+                {
+                    return (false, Some(behav::type_function()), Some(behav::type_named(ty)));
+                }
+            }
+        }
     }
     // MovieClip.currentLabels comes from playerglobal, which is absent from
     // many SWFs' embedded ABCs. Its Array.some/every calls still have a
@@ -1429,6 +1485,7 @@ fn handle_set_property(
 
     let (is_static, ty, call_ty) = resolve_property_type(ctx, &obj, mn_index);
 
+    dynamic_public_access(ctx, &obj, &multiname, mn_index, ty.as_ref());
     if !init {
         if let Some((property, decrement)) =
             same_property_increment(&increment_value, &obj, &multiname, ty.as_ref())
@@ -2308,13 +2365,36 @@ pub fn translate_insn(
                 stack.push(local);
                 return Ok(());
             }
+            // A getter on this class takes precedence over static slot
+            // guesses based on another class with the same member name.
+            if ctx.abc.classes.get(ctx.class_index as usize).is_some_and(|class|
+                class.traits.iter().any(|t| t.name == mn_index && t.kind & 7 == trait_kind::GETTER))
+            {
+                let getter = resolve_multiname(ctx, false, stack, output, mn_index, src);
+                stack.push(getter);
+                return Ok(());
+            }
             let raw = {
                 // A private namespace URI is not an AS3 expression. Only
                 // shorten bindings owned by the class or its script.
                 let non_public = ctx.abc.pool.multiname(mn_index)
                     .and_then(|mn| ctx.abc.pool.namespace(mn.ns))
                     .is_some_and(|ns| matches!(ns.kind, ns_kind::PRIVATE | ns_kind::PACKAGE_INTERNAL | ns_kind::NAMESPACE | ns_kind::EXPLICIT));
-                if ctx.is_script_helper(mn_index) || non_public && ctx.class_index >= 0 && ctx.abc.classes.get(ctx.class_index as usize)
+                // Package-internal inherited getters and the TLF traits
+                // emitted as public members have no package receiver.
+                let lexical_member = ctx.abc.pool.multiname(mn_index)
+                    .and_then(|mn| ctx.abc.pool.namespace(mn.ns))
+                    .is_some_and(|ns| match ns.kind {
+                        ns_kind::PACKAGE_INTERNAL => ctx.abc.instances.get(ctx.class_index as usize)
+                            .is_some_and(|owner| ctx.abc.pool.string(ns.name)
+                                == ctx.abc.pool.multiname(owner.name)
+                                    .and_then(|mn| ctx.abc.pool.namespace(mn.ns))
+                                    .and_then(|owner_ns| ctx.abc.pool.string(owner_ns.name))),
+                        ns_kind::NAMESPACE | ns_kind::EXPLICIT => ctx.abc.pool.string(ns.name)
+                            == Some("http://ns.adobe.com/textLayout/internal/2008"),
+                        _ => false,
+                    });
+                if lexical_member || ctx.is_script_helper(mn_index) || non_public && ctx.class_index >= 0 && ctx.abc.classes.get(ctx.class_index as usize)
                     .is_some_and(|class| class.traits.iter().any(|t| t.name == mn_index))
                 {
                     ctx.names.get_name(mn_index, None, true, false)
@@ -2423,6 +2503,7 @@ pub fn translate_insn(
                 .unwrap_or(objinreg);
             let obj = super::item::through_register(&objinreg);
             let (is_static, ty, call_ty) = resolve_property_type(ctx, &obj, mn_index);
+            dynamic_public_access(ctx, &obj, &mn, mn_index, ty.as_ref());
             // Keep an explicit local as the rendered receiver. `through_register`
             // is still needed for type and trait lookup, but substituting a
             // local's computed constructor/duplicate value here can re-run
@@ -4534,7 +4615,23 @@ mod return_coerce_tests {
                 data: TraitData::Method { disp_id: 0, method_info: 1 }, metadata: vec![],
             }],
         });
+        abc.pool.strings.extend(["MovieClip", "flash.display", "child"].map(String::from));
+        abc.pool.namespaces.push(Namespace { kind: ns_kind::PACKAGE, name: 9 });
+        abc.pool.multinames.push(Multiname {
+            kind: mn_kind::QNAME, name: 8, ns: 6, ns_set: 0, qname: 0, params: vec![],
+        });
+        abc.instances[0].flags = 1;
+        abc.instances[0].super_index = 9;
+        for (ns_set, ns) in [(1, vec![4]), (2, vec![2])] {
+            abc.pool.ns_sets.push(swfdec_abc::model::NsSet { ns });
+            abc.pool.multinames.push(Multiname {
+                kind: mn_kind::MULTINAME, name: 10, ns: 0, ns_set, qname: 0, params: vec![],
+            });
+        }
         for (code, shadow, expected) in [
+            (vec![0xd0, 0x66, 10, 0x48], false, r#"return this["child"];"#),
+            (vec![0xd0, 0x24, 1, 0x61, 10], false, r#"this["child"] = 1;"#),
+            (vec![0xd0, 0x66, 11, 0x48], false, "return this.child;"),
             (vec![0x5d, 6, 0x4a, 6, 0, 0x48], false, "return new Factory();"),
             (vec![0x60, 7, 0x24, 1, 0x68, 8], false, r#"Math["NaN"] = 1;"#),
             (vec![0xd1, 0x24, 1, 0x68, 8], false, "_loc1_.NaN = 1;"),

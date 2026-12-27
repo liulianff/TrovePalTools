@@ -233,6 +233,103 @@ fn resolved_property_name(item: &crate::fd::item::It) -> Option<String> {
     }
 }
 
+// ASC can build a literal vector by duplicating the constructor result
+// and writing every element in order. At class scope the scratch local
+// cannot be declared as an instance field. Require a complete, straight-
+// line initializer with no other statements before replacing it.
+fn static_vector_literal(abc: &Abc, class: usize, code: &[Insn]) -> Option<(String, String)> {
+    let [this, scope, target, find, get, element, apply, size, ctor, writes @ .., store, end] = code else {
+        return None;
+    };
+    if this.name != "getlocal0" || scope.name != "pushscope" || target.name != "findproperty"
+        || find.name != "findpropstrict" || get.name != "getproperty" || element.name != "getlex"
+        || apply.name != "applytype" || apply.values != [1] || size.name != "pushbyte"
+        || ctor.name != "construct" || ctor.values != [1] || store.name != "setproperty"
+        || store.values != target.values || end.name != "returnvoid"
+        || writes.is_empty() || writes.len() % 4 != 0 || size.values != [(writes.len() / 4) as i64]
+    {
+        return None;
+    }
+    let vector = abc.pool.multiname(find.values[0] as u32)?;
+    let [ns] = abc.pool.ns_set(vector.ns_set)?.ns.as_slice() else { return None };
+    if abc.pool.string(abc.pool.namespace(*ns)?.name)? != "__AS3__.vec"
+        || abc.pool.string(vector.name)? != "Vector"
+        || simple_name(abc, get.values[0] as u32) != "Vector"
+    {
+        return None;
+    }
+    let subtype = type_name(abc, element.values[0] as u32);
+    if !matches!(subtype.as_str(), "Number" | "int" | "uint") { return None; }
+    let field = abc.classes.get(class)?.traits.iter().find(|t| t.name == target.values[0] as u32)?;
+    let TraitData::Slot { type_index, value_index: 0, .. } = field.data else { return None };
+    if type_name(abc, type_index) != format!("Vector.<{subtype}>") { return None; }
+    let mut values = Vec::new();
+    for (index, group) in writes.chunks_exact(4).enumerate() {
+        let [dup, key, value, set] = group else { return None };
+        if dup.name != "dup" || key.name != "pushbyte" || key.values != [index as i64]
+            || set.name != "setproperty"
+            || abc.pool.multiname(set.values[0] as u32)?.kind != swfdec_abc::model::mn_kind::MULTINAMEL
+        {
+            return None;
+        }
+        let write = abc.pool.multiname(set.values[0] as u32)?;
+        let [public] = abc.pool.ns_set(write.ns_set)?.ns.as_slice() else { return None };
+        let public = abc.pool.namespace(*public)?;
+        if public.kind != swfdec_abc::model::ns_kind::PACKAGE
+            || !abc.pool.string(public.name).unwrap_or_default().is_empty()
+        {
+            return None;
+        }
+        let n = match value.name {
+            "dup" => index as i64,
+            "pushbyte" => value.values[0],
+            _ => return None,
+        };
+        values.push(n.to_string());
+    }
+    Some((simple_name(abc, field.name), format!("new <{subtype}>[{}]", values.join(","))))
+}
+
+#[test]
+fn static_vector_requires_complete_ordered_public_writes() {
+    use swfdec_abc::model::{mn_kind, ns_kind, trait_kind, ClassInfo, Multiname, Namespace, NsSet, Trait};
+    let mut abc = Abc::default();
+    abc.pool.strings.extend(["field", "Vector", "__AS3__.vec", "Number"].map(String::from));
+    for name in [0, 3] {
+        abc.pool.namespaces.push(Namespace { kind: ns_kind::PACKAGE, name });
+    }
+    abc.pool.ns_sets.extend([NsSet { ns: vec![2] }, NsSet { ns: vec![1] }]);
+    for (kind, name, ns, ns_set) in [
+        (mn_kind::QNAME, 1, 1, 0),
+        (mn_kind::MULTINAME, 2, 0, 1),
+        (mn_kind::QNAME, 4, 1, 0),
+        (mn_kind::MULTINAMEL, 0, 0, 2),
+    ] {
+        abc.pool.multinames.push(Multiname { kind, name, ns, ns_set, qname: 0, params: vec![] });
+    }
+    abc.pool.multinames.push(Multiname {
+        kind: mn_kind::TYPENAME, name: 0, ns: 0, ns_set: 0, qname: 2, params: vec![3],
+    });
+    abc.classes.push(ClassInfo {
+        cinit: 0,
+        traits: vec![Trait {
+            kind: trait_kind::SLOT, name: 1, metadata: vec![],
+            data: TraitData::Slot { slot_id: 1, type_index: 5, value_index: 0, value_kind: 0 },
+        }],
+    });
+    let mut code = decode_insns(&[
+        0xd0, 0x30, 0x5e, 1, 0x5d, 2, 0x66, 2, 0x60, 3, 0x53, 1, 0x24, 2, 0x42, 1,
+        0x2a, 0x24, 0, 0x2a, 0x61, 4, 0x2a, 0x24, 1, 0x24, 7, 0x61, 4, 0x61, 1, 0x47,
+    ]).unwrap();
+    assert_eq!(static_vector_literal(&abc, 0, &code),
+        Some(("field".into(), "new <Number>[0,7]".into())));
+    code[14].values[0] = 0;
+    assert_eq!(static_vector_literal(&abc, 0, &code), None);
+    code[14].values[0] = 1;
+    abc.pool.ns_sets[1].ns = vec![2];
+    assert_eq!(static_vector_literal(&abc, 0, &code), None);
+}
+
 fn class_initializer_target_name(
     abc: &Abc,
     traits: &[swfdec_abc::model::Trait],
@@ -1434,6 +1531,11 @@ impl<'a> Probe<'a> {
         let Ok(insns) = decode_insns(&body.code) else {
             return None;
         };
+        if body.exceptions.is_empty() {
+            if let Some(literal) = static_vector_literal(abc, class, &insns) {
+                return Some((vec![literal], String::new()));
+            }
+        }
         let context = graph::MethodContext {
             class_index: class as i32,
             script_index: script,

@@ -359,6 +359,40 @@ pub fn render_abc_sources(
         As3Engine::Legacy => render_abc_filtered(abc, player, filter),
         As3Engine::Fd => {
             let mut player = player.clone();
+            // Index public return types for calls on a freshly constructed
+            // instance from another DoABC. Never choose between duplicate owners.
+            if all_abcs.len() > 1 {
+                let mut seen = std::collections::HashSet::new();
+                let referenced: std::collections::HashSet<_> = abc.pool.strings.iter().map(String::as_str).collect();
+                let methods = std::sync::Arc::make_mut(&mut player.movie_returns);
+                for source in all_abcs {
+                    for inst in &source.instances {
+                        if !source.pool.multiname(inst.name)
+                            .and_then(|mn| source.pool.string(mn.name))
+                            .is_some_and(|n| referenced.contains(n)) { continue; }
+                        let name = type_name(source, inst.name);
+                        if !seen.insert(name.clone()) {
+                            methods.remove(&name);
+                            continue;
+                        }
+                        if std::ptr::eq(*source, abc) { continue; }
+                        for t in &inst.traits {
+                            let TraitData::Method { method_info, .. } = t.data else { continue };
+                            if t.kind & 7 != trait_kind::METHOD || !source.pool.multiname(t.name)
+                                .and_then(|mn| source.pool.namespace(mn.ns))
+                                .is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PACKAGE)
+                            {
+                                continue;
+                            }
+                            let Some(method) = source.methods.get(method_info as usize) else { continue };
+                            let ty = type_name(source, method.return_type);
+                            if matches!(ty.as_str(), "int" | "uint" | "Number" | "Boolean") {
+                                methods.entry(name.clone()).or_default().insert(simple_name(source, t.name), ty);
+                            }
+                        }
+                    }
+                }
+            }
             if abc.pool.multinames.iter().any(|m| m.kind == swfdec_abc::model::mn_kind::RTQNAME)
                 || abc.pool.namespaces.iter().any(|ns| ns.kind == swfdec_abc::model::ns_kind::NAMESPACE
                     && abc.pool.string(ns.name).is_some_and(|uri| uri.contains(':') && !uri.contains('/')))
@@ -1128,7 +1162,12 @@ fn render_trait(
                 // Trait.getModifiers honors ATTR_Override even when the
                 // superclass lives in a different DoABC block.
                 && ((fd_identifiers && t.kind & 0x20 != 0)
-                    || is_override(abc, instance_ix, &tname, base, player, fd_identifiers))
+                    // A method in a custom namespace does not override a
+                    // public/protected method just because their names match.
+                    || !(fd_identifiers && abc.pool.multiname(t.name)
+                        .and_then(|mn| abc.pool.namespace(mn.ns))
+                        .is_some_and(|ns| matches!(ns.kind, 0x08 | 0x19)))
+                        && is_override(abc, instance_ix, &tname, base, player, fd_identifiers))
             {
                 "override "
             } else {
@@ -1475,8 +1514,11 @@ fn class_uses_mx_internal_namespace(abc: &Abc, body_ixs: &[usize], trait_mns: &[
     })
 }
 
+type MovieReturns = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct PlayerTraits {
+    pub(crate) movie_returns: std::sync::Arc<MovieReturns>,
     // Interface definitions frequently live in a different DoABC from
     // their callers. Keep movie traits separate from playerglobal.
     pub(crate) movie_interfaces: std::sync::Arc<std::collections::HashMap<String, std::collections::HashSet<String>>>,
@@ -2756,6 +2798,7 @@ fn fd_preserves_shadowed_base_and_shortens_namespace_qualifiers() {
 #[test]
 fn fd_keeps_qualified_class_when_wildcard_exposes_same_short_name() {
     let player = PlayerTraits {
+        movie_returns: Default::default(),
         movie_interfaces: Default::default(),
         classes: std::sync::Arc::new(
             [("flash.events.VideoEvent".into(), PlayerClassTypes::default())]
