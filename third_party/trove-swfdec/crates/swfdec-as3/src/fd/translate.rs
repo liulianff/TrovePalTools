@@ -1074,6 +1074,25 @@ fn signature_coercion(value: &It, target: &str) -> It {
         prec::PRIMARY, Some(value.clone()))
 }
 
+fn needs_bound_call(ctx: &Ctx, obj: &It, mn: u32, args: &[It]) -> bool {
+    if ctx.is_static || !matches!(obj.borrow().k, K::This { .. }) { return false; }
+    let Some(inst) = ctx.abc.instances.get(ctx.class_index as usize) else { return false };
+    let Some(t) = inst.traits.iter().find(|t| t.name == mn && t.kind & 7 == trait_kind::METHOD)
+        else { return false };
+    let TraitData::Method { method_info, .. } = t.data else { return false };
+    let Some(method) = ctx.abc.methods.get(method_info as usize) else { return false };
+    args.len() < method.params.len().saturating_sub(method.options.len())
+        || args.iter().zip(&method.params).any(|(arg, &ty)| {
+            if crate::classgen::type_name(ctx.abc, ty) != "String" { return false; }
+            // A reference may be null. String(x) would change null into "null".
+            let source = behav::return_type(arg);
+            let source = source.borrow();
+            matches!(&source.k, K::Type { full_type_name, .. }
+                if full_type_name.to_raw().starts_with("flash.")
+                    && ctx.player_traits.constructor_params(&full_type_name.to_raw()).is_some())
+        })
+}
+
 fn coerce_call_arguments(ctx: &Ctx, obj: &It, mn: u32, args: &mut [It]) {
     if args.is_empty() { return; }
     let resolved = receiver_class(ctx, obj).or_else(|| {
@@ -2739,6 +2758,19 @@ pub fn translate_insn(
                         }
                     }
                 }
+            }
+            // Some ABCs invoke a bound method with an argument list that
+            // ASC rejects statically. Keep the original receiver and arguments
+            // (including missing ones) and leave coercion to the AVM2 callee.
+            if name == "callpropvoid" && needs_bound_call(ctx, &obj, mn_index, &args) {
+                let method = item::mk(K::GetProperty {
+                    object: Some(obj), prop: mn, ty: Some(behav::type_function()),
+                    call_ty: None, is_static: false, null_condition: false,
+                }, Some(src), ls, prec::PRIMARY, None);
+                let function = binop(item::BinOp::AsType, src, ls, method, behav::type_function());
+                stack.add_to_output(item::mk(K::Call { receiver: None, function, args },
+                    Some(src), ls, prec::PRIMARY, None));
+                return Ok(());
             }
             let mut args = args;
             coerce_call_arguments(ctx, &obj, mn_index, &mut args);

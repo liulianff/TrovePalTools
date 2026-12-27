@@ -285,6 +285,126 @@ fn file_private_function(
     (calls > 0).then(|| FilePrivateFunction { owner, qname: slot.name, method, name: name.into() })
 }
 
+enum PrivateInitializer {
+    Function(u32),
+    Integer(i64),
+}
+
+struct PrivateBinding {
+    owner: Option<usize>,
+    qname: u32,
+    name: String,
+    initializer: PrivateInitializer,
+}
+
+// ASC and the AIR compiler use different private namespace names and
+// initialization orders. Require the actual script slot and its assignment,
+// not just a package name that resembles a compiler-generated identifier.
+fn script_private_binding(
+    abc: &Abc,
+    script: &swfdec_abc::model::ScriptInfo,
+) -> Option<PrivateBinding> {
+    use swfdec_abc::model::{mn_kind, ns_kind};
+    if let Some(f) = file_private_function(abc, script) {
+        return Some(PrivateBinding {
+            owner: Some(f.owner), qname: f.qname, name: f.name,
+            initializer: PrivateInitializer::Function(f.method),
+        });
+    }
+    let classes = script_class_indices(abc, script);
+    let owner = primary_script_class(abc, &classes);
+    let owner_name = if let Some(index) = owner {
+        if classes.len() + 1 != script.traits.len() { return None; }
+        simple_name(abc, abc.instances[index].name)
+    } else {
+        let [public, _] = script.traits.as_slice() else { return None };
+        if public.kind & 7 != trait_kind::METHOD
+            || abc.pool.namespace(abc.pool.multiname(public.name)?.ns)?.kind != ns_kind::PACKAGE
+        { return None; }
+        simple_name(abc, public.name)
+    };
+    let slot = script.traits.iter().find(|t| matches!(t.data, TraitData::Slot { .. }))?;
+    let TraitData::Slot { type_index, value_index: 0, .. } = slot.data else { return None };
+    let mn = abc.pool.multiname(slot.name)?;
+    let ns = abc.pool.namespace(mn.ns)?;
+    if mn.kind != mn_kind::QNAME || ns.kind != ns_kind::PRIVATE { return None; }
+    for &index in &slot.metadata {
+        if abc.pool.string(abc.metadatas.get(index as usize)?.name)? != "__go_to_definition_help" {
+            return None;
+        }
+    }
+    let name = abc.pool.string(mn.name)?;
+    let uri = abc.pool.string(ns.name)?;
+    let air = uri.strip_prefix("FilePrivateNS:") == Some(&owner_name);
+    if !air && !uri.strip_prefix(&format!("{owner_name}.as$"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+        || owner_name == name { return None; }
+    if let Some(index) = owner {
+        if abc.instances[index].traits.iter().chain(&abc.classes.get(index)?.traits)
+            .any(|t| simple_name(abc, t.name) == name) { return None; }
+    }
+    let body = abc.bodies.get(body_ix_for(abc, script.init)?)?;
+    if !body.exceptions.is_empty() || !body.traits.is_empty() { return None; }
+    let mut code = crate::insn::decode_insns(&body.code).ok()?;
+    code.retain(|op| !matches!(op.name, "debugfile" | "debug" | "debugline"));
+    let mut ops = code.as_slice();
+    let [local, scope, tail @ ..] = ops else { return None };
+    if local.name != "getlocal0" || scope.name != "pushscope" { return None; }
+    ops = tail;
+    let mut initializer = None;
+    let mut pending = classes;
+    while let [first, ..] = ops {
+        if first.name == "returnvoid" && ops.len() == 1 { break; }
+        let end = ops.iter().position(|i| matches!(i.name, "initproperty" | "setproperty"))?;
+        let (segment, tail) = ops.split_at(end + 1);
+        ops = tail;
+        let (store, init) = segment.split_last()?;
+        let dest = *store.values.first()? as u32;
+        if dest != slot.name {
+            let pos = pending.iter().position(|&ix| abc.instances[ix].name == dest)?;
+            let ix = pending.remove(pos);
+            if !matches!(init, [.., new, pop] if new.name == "newclass"
+                && new.values == [ix as i64] && pop.name == "popscope")
+                || init.iter().any(|i| !matches!(i.name, "findpropstrict" | "getscopeobject"
+                    | "getlex" | "getproperty" | "pushscope" | "dup" | "newclass" | "popscope"))
+            { return None; }
+            continue;
+        }
+        if initializer.is_some() { return None; }
+        let target = |i: &crate::insn::Insn| {
+            let Some(m) = i.values.first().and_then(|&v| abc.pool.multiname(v as u32)) else { return false };
+            m.name == mn.name && (m.ns == mn.ns ||
+                abc.pool.ns_set(m.ns_set).is_some_and(|s| s.ns == [mn.ns]))
+        };
+        let value = match init {
+            [find, val] if find.name == "findpropstrict" && target(find) => val,
+            [global, val] if air && global.name == "getglobalscope" => val,
+            [val, find, swap] if air && find.name == "findproperty" && target(find)
+                && swap.name == "swap" => val,
+            _ => return None,
+        };
+        let n = *value.values.first()?;
+        initializer = Some(match (value.name, type_name(abc, type_index).as_str(), slot.kind & 7) {
+            ("pushbyte", "int", trait_kind::SLOT) => PrivateInitializer::Integer(n),
+            ("newfunction", "Function", trait_kind::CONST) | ("newfunction", "*", trait_kind::SLOT) => {
+                let method = u32::try_from(n).ok()?;
+                let info = abc.methods.get(method as usize)?;
+                // Zero-argument untyped closures use the stricter constructor proof above.
+                if type_index == 0 && info.params.is_empty() { return None; }
+                body_ix_for(abc, method)?;
+                PrivateInitializer::Function(method)
+            }
+            _ => return None,
+        });
+    }
+    if !pending.is_empty() || ops.len() != 1 { return None; }
+    Some(PrivateBinding { owner, qname: slot.name, name: name.into(), initializer: initializer? })
+}
+
 fn script_class_indices(abc: &Abc, script: &swfdec_abc::model::ScriptInfo) -> Vec<usize> {
     script.traits.iter().filter_map(|t| match t.data {
         TraitData::Class { class_info, .. } if (class_info as usize) < abc.instances.len()

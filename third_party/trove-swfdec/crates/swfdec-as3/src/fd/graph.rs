@@ -6261,6 +6261,7 @@ pub(crate) fn decompile_with_stack_report(
     restore_typed_try_null_epilogue(abc, body, insns, &mut items);
     restore_try_throw_epilogue(abc, body, insns, &mut items);
     restore_guarded_try_return(insns, &mut items);
+    move_terminal_local_return(abc, body, insns, &mut items);
     if insns.iter().any(|i| i.name == "pushwith") {
         restore_with_blocks(&mut items, insns);
     }
@@ -6316,6 +6317,29 @@ fn restore_with_blocks(items: &mut Vec<It>, code: &[crate::insn::Insn]) {
             }
         }
         pos += 1;
+    }
+}
+
+// ASC requires a visible return after a terminal try/catch. Move the
+// original local read only if no exception path can reach it and returning
+// Object cannot introduce a throwing conversion outside the protected range.
+fn move_terminal_local_return(
+    abc: &Abc, body: &swfdec_abc::model::MethodBody,
+    code: &[crate::insn::Insn], items: &mut Vec<It>,
+) {
+    let Some(method) = abc.methods.get(body.method as usize) else { return };
+    if body.exceptions.len() != 1 || crate::classgen::type_name(abc, method.return_type) != "Object"
+        || !matches!(code, [.., throw, ret] if throw.name == "throw" && ret.name == "returnvoid")
+        || has_unresolved_terminal_transfer(items) { return; }
+    let Some(last) = items.last().cloned() else { return };
+    let mut node = last.borrow_mut();
+    let K::Try { try_commands, catch_commands, finally_commands, .. } = &mut node.k else { return };
+    if !finally_commands.is_empty() || !matches!(catch_commands.as_slice(),
+        [handler] if handler.last().is_some_and(|x| matches!(x.borrow().k, K::Throw))) { return; }
+    let Some(ret) = try_commands.last() else { return };
+    if matches!(ret.borrow().k, K::ReturnValue) && ret.borrow().value.as_ref()
+        .is_some_and(|v| matches!(v.borrow().k, K::LocalReg { .. })) {
+        items.push(try_commands.pop().unwrap());
     }
 }
 
@@ -8740,6 +8764,27 @@ mod postprocess_tests {
         assert_eq!(normalize(&abc, &insns), "assignment_test");
         insns[5].values[0] = 6;
         assert_eq!(normalize(&abc, &insns), "setlocal");
+    }
+
+    #[test]
+    fn object_return_moves_only_past_a_throwing_handler() {
+        let (mut abc, body) = terminal_try_return_test();
+        abc.pool.strings[0] = "Object".into();
+        let code = crate::insn::decode_insns(&[0xd1, 0x48, 0x03, 0x47]).unwrap();
+        for (value, tail, expected) in [
+            (local(1), K::Throw, true),
+            (local(1), K::ReturnVoid, false),
+            (plain(K::Null), K::Throw, false),
+        ] {
+            let ret = item::mk(K::ReturnValue, Some(1), None, item::prec::NOPRECEDENCE, Some(value));
+            let mut items = vec![plain(K::Try {
+                try_commands: vec![ret.clone()],
+                catch_exceptions: vec![0], catch_names: vec!["e".into()], catch_types: vec!["*".into()],
+                catch_commands: vec![vec![plain(tail)]], finally_commands: vec![], fin_catch_name: None,
+            })];
+            move_terminal_local_return(&abc, &body, &code, &mut items);
+            assert_eq!(Rc::ptr_eq(items.last().unwrap(), &ret), expected);
+        }
     }
 
     #[test]

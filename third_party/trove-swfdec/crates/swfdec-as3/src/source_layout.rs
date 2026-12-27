@@ -111,8 +111,14 @@ impl Layout {
                     }
                 }
             }
-            if engine == As3Engine::Fd && file_private_function(abc, script).is_some() {
-                continue;
+            if engine == As3Engine::Fd {
+                if let Some(binding) = script_private_binding(abc, script) {
+                    if binding.owner.is_none() {
+                        let (pkg, name) = qname_parts(abc, script.traits[0].name);
+                        add(i, source_path(&pkg, &name), false);
+                    }
+                    continue;
+                }
             }
             if let Some(path) = script_source_path(abc, script) {
                 add(i, path, false);
@@ -233,6 +239,54 @@ mod tests {
             Some(&|out| out == path));
         assert_eq!(render("p/C.as").files, export.files);
         assert!(render("FilePrivateNS_003aC/hidden.as").files.is_empty());
+    }
+
+    #[test]
+    fn private_integer_initializer_follows_the_class_in_both_compilers() {
+        use swfdec_abc::model::*;
+        for (namespace, code) in [
+            ("FilePrivateNS:C", vec![0x24, 5, 0x5e, 3, 0x2b, 0x61, 3, 0x47]),
+            ("C.as$12", vec![0x5d, 3, 0x24, 5, 0x61, 3, 0x47]),
+        ] {
+            let mut abc = private_function_fixture();
+            abc.pool.strings[3] = namespace.into();
+            abc.pool.strings[5] = "int".into();
+            abc.scripts[0].traits[1].data = TraitData::Slot {
+                slot_id: 2, type_index: 4, value_index: 0, value_kind: 0,
+            };
+            abc.bodies[0].code.splice(13.., code);
+            abc.bodies[1].code = vec![0xd0, 0x30, 0xd0, 0x49, 0, 0x47];
+            let export = fd_class::render_abc_fd(&abc, &PlayerTraits::new());
+            assert_eq!(source_paths(&abc, As3Engine::Fd), ["p/C.as"]);
+            assert_eq!(export.files.len(), 1);
+            assert!(export.files[0].1.contains("var hidden:int = 5;"));
+            abc.bodies[0].code.splice(13..13, [0x20, 0x29]);
+            assert_eq!(source_paths(&abc, As3Engine::Fd).len(), 2);
+        }
+    }
+
+    #[test]
+    fn package_function_owns_a_private_function_without_changing_its_path() {
+        use swfdec_abc::model::*;
+        let mut abc = private_function_fixture();
+        abc.pool.strings[3] = "C.as$42".into();
+        abc.pool.strings.push("Function".into());
+        let mut ty = abc.pool.multinames[3].clone();
+        ty.name = 7;
+        abc.pool.multinames.push(ty);
+        let traits = &mut abc.scripts[0].traits;
+        traits[0].kind = trait_kind::METHOD;
+        traits[0].data = TraitData::Method { disp_id: 1, method_info: 1 };
+        traits[1].kind = trait_kind::CONST;
+        traits[1].data = TraitData::Slot { slot_id: 1, type_index: 5, value_index: 0, value_kind: 0 };
+        abc.bodies[0].code = vec![0xd0, 0x30, 0x5d, 3, 0x40, 3, 0x68, 3, 0x47];
+        abc.bodies[1].code = vec![0xd0, 0x30, 0x47];
+        let export = fd_class::render_abc_fd(&abc, &PlayerTraits::new());
+        assert_eq!(source_paths(&abc, As3Engine::Fd), ["p/C.as"]);
+        assert_eq!(export.files[0].0, "p/C.as");
+        assert!(export.files[0].1.contains("function hidden():void"));
+        abc.pool.strings[3] = "Other.as$42".into();
+        assert!(script_private_binding(&abc, &abc.scripts[0]).is_none());
     }
 
     #[test]

@@ -891,6 +891,26 @@ impl<'a> Probe<'a> {
         }
     }
 
+    fn private_declaration(
+        &mut self, binding: &PrivateBinding, script: usize, path: &str, classes: &HashSet<String>,
+    ) -> String {
+        let helper = match binding.initializer {
+            PrivateInitializer::Integer(n) => format!("var {}:int = {n};", binding.name),
+            PrivateInitializer::Function(method) => {
+                let body = self.body(body_ix_for(self.abc, method).unwrap(), None,
+                    script as i32, true, path);
+                let (params, returns) = method_signature(self.abc, method, true);
+                let mut helper = format!("function {}({params}):{returns}\n{{\n", binding.name);
+                for line in body.lines() {
+                    writeln!(helper, "{}", line.strip_prefix("      ").unwrap_or(line)).unwrap();
+                }
+                helper.push_str("}\n");
+                helper
+            }
+        };
+        fold_imports(&helper, "", "", classes, &HashSet::new(), &HashSet::new(), false)
+    }
+
     fn owner_script(&self, class: usize) -> i32 {
         self.abc
             .scripts
@@ -931,6 +951,9 @@ impl<'a> Probe<'a> {
             let mut tree =
                 graph::decompile_with_stack_report(self.abc, body, ix, &insns, path, &context, &mut spill_peak)
                     .map_err(|e| format!("graph: {e}"))?;
+            if class.is_some_and(|ix| self.abc.instances[ix].iinit == body.method) {
+                guard_constructor_tail(&mut tree);
+            }
             if let Some(peak) = spill_peak {
                 writeln!(self.diagnostics, "STACK {path} body={ix} declared={} computed={peak} lowered to locals", body.max_stack).unwrap();
             }
@@ -1745,6 +1768,7 @@ impl<'a> Probe<'a> {
             }
             folded.insert(name, source);
         }
+        guard_constructor_tail(&mut remainder);
         let source =
             self.render_initializer_remainder(body_index, class, script, false, path, &remainder)?;
         Some((folded, source))
@@ -1941,6 +1965,44 @@ pub fn render_abc_fd_with_static_context_and_movie_metadata(
     )
 }
 
+// ASC rejects an explicit super after a return. Keep the skip path
+// free of constructor calls, as in the original AVM2.
+fn guard_constructor_tail(tree: &mut Vec<crate::fd::item::It>) {
+    let [guard, next, ..] = tree.as_slice() else { return };
+    if !matches!(next.borrow().k, K::ConstructSuper { .. }) { return; }
+    let guard = guard.clone();
+    let mut node = guard.borrow_mut();
+    let K::If { expression, on_true, on_false, .. } = &mut node.k else { return };
+    if !on_false.is_empty() || on_true.len() != 1
+        || !matches!(on_true[0].borrow().k, K::ReturnVoid) { return; }
+    *expression = graph::invert_item(expression);
+    let end = tree.len() - usize::from(matches!(tree.last().unwrap().borrow().k, K::ScriptEnd));
+    *on_true = tree.drain(1..end).collect();
+}
+
+#[test]
+fn constructor_guard_keeps_super_and_the_tail_together() {
+    use crate::fd::item;
+    let node = |kind| item::mk(kind, None, None, item::prec::PRIMARY, None);
+    for exit in [K::Throw, K::ReturnVoid] {
+        let transform = matches!(exit, K::ReturnVoid);
+        let guard = node(K::If {
+            expression: node(K::False), on_true: vec![node(exit)], on_false: vec![],
+            decision_part: 0, on_true_part: 0, on_false_part: 0,
+        });
+        let call = node(K::ConstructSuper { object: node(K::Null), args: vec![] });
+        let mut tree = vec![guard, call.clone(), node(K::ReturnVoid), node(K::ScriptEnd)];
+        guard_constructor_tail(&mut tree);
+        assert_eq!(tree.len(), if transform { 2 } else { 4 });
+        if transform {
+            let first = tree[0].borrow();
+            let K::If { on_true, .. } = &first.k else { panic!() };
+            assert_eq!(on_true.len(), 2);
+            assert!(std::rc::Rc::ptr_eq(&on_true[0], &call));
+        }
+    }
+}
+
 /// FFDec's ScriptPack writes one sorted import block for the traits after
 /// the package. Keep imports inside the primary package independent.
 fn append_private_class_sources(source: &mut String, helpers: &[String]) {
@@ -2089,14 +2151,14 @@ pub(super) fn render_abc_fd_filtered(
     probe.diagnostics.push_str(&layout.diagnostics);
     let mut files = std::collections::BTreeMap::new();
     for (script_index, script) in abc.scripts.iter().enumerate() {
-        let file_function = file_private_function(abc, script);
+        let file_function = script_private_binding(abc, script);
         let classes = script_class_indices(abc, script);
         let is_public = |ix| public_script_class(abc, ix);
         let first = primary_script_class(abc, &classes);
         for primary in classes.iter().copied().filter(|&ix| Some(ix) == first || is_public(ix)) {
             let relative = layout.classes[&primary].clone();
             if filter.is_some_and(|keep| !keep(&relative)) { continue; }
-            let local_function = file_function.as_ref().filter(|f| f.owner == primary);
+            let local_function = file_function.as_ref().filter(|f| f.owner == Some(primary));
             probe.file_private_getlex = local_function.map(|f| (f.qname as i32, f.name.clone()));
             let mut source = probe.class(primary, &relative, &all_classes, player, true);
             probe.file_private_getlex = None;
@@ -2110,16 +2172,7 @@ pub(super) fn render_abc_fd_filtered(
                     .map(|helper| probe.class(helper, &relative, &all_classes, player, false))
                     .collect();
                 if let Some(f) = local_function {
-                    let body = probe.body(body_ix_for(abc, f.method).unwrap(), None,
-                        script_index as i32, true, &relative);
-                    let (params, returns) = method_signature(abc, f.method, true);
-                    let mut helper = format!("function {}({params}):{returns}\n{{\n", f.name);
-                    for line in body.lines() {
-                        writeln!(helper, "{}", line.strip_prefix("      ").unwrap_or(line)).unwrap();
-                    }
-                    helper.push_str("}\n");
-                    helpers.push(fold_imports(&helper, "", "", &all_classes,
-                        &HashSet::new(), &HashSet::new(), false));
+                    helpers.push(probe.private_declaration(f, script_index, &relative, &all_classes));
                 }
                 append_private_class_sources(&mut source, &helpers);
             }
@@ -2132,18 +2185,31 @@ pub(super) fn render_abc_fd_filtered(
             }
         }
 
-        if file_function.is_some() { continue; }
+        if file_function.as_ref().is_some_and(|f| f.owner.is_some()) { continue; }
         if filter.is_some_and(|keep| !layout.scripts.get(&script_index).is_some_and(|p| keep(p))) {
             continue;
         }
-        let script_folded = body_ix_for(abc, script.init)
-            .and_then(|ix| probe.fold_script_initializers(script_index, ix, "<script>"));
+        // A package-level function can own a file-local function too.
+        // Render just the package trait inside its original namespace.
+        let package_only;
+        let script_folded = if file_function.is_some() {
+            Some(HashMap::new())
+        } else {
+            body_ix_for(abc, script.init)
+                .and_then(|ix| probe.fold_script_initializers(script_index, ix, "<script>"))
+        };
+        let script = if file_function.is_some() {
+            package_only = swfdec_abc::model::ScriptInfo {
+                init: script.init, traits: vec![script.traits[0].clone()],
+            };
+            &package_only
+        } else { script };
         if let Some(ix) = body_ix_for(abc, script.init) {
             if script_folded.is_none() {
                 probe.unplaced_init(ix, None, script_index as i32, "<script>", "script");
             }
         }
-        if let Some((relative, source)) = render_script_traits(
+        if let Some((relative, mut source)) = render_script_traits(
             abc,
             script,
             player,
@@ -2157,6 +2223,10 @@ pub(super) fn render_abc_fd_filtered(
             },
         ) {
             let relative = layout.scripts.get(&script_index).cloned().unwrap_or(relative);
+            if let Some(f) = &file_function {
+                let helper = probe.private_declaration(f, script_index, &relative, &all_classes);
+                append_private_class_sources(&mut source, &[helper]);
+            }
             if files.insert(relative.clone(), source).is_some() {
                 writeln!(
                     probe.diagnostics,

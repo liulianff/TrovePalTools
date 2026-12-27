@@ -1044,7 +1044,7 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
                     getlex_static_owners: ctx.getlex_static_owners.clone(),
                     getlex_visible_static_owners: ctx.getlex_visible_static_owners.clone(),
                     namespace_aliases: ctx.namespace_aliases.clone(),
-                    file_private_getlex: None,
+                    file_private_getlex: ctx.file_private_getlex.clone(),
                     private_qnames: ctx.private_qnames.clone(),
                     mx_internal_qnames: ctx.mx_internal_qnames.clone(),
                     functions: ctx.functions.clone(),
@@ -1178,7 +1178,9 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
                 ));
             }
             w.append(":");
-            if let Some(ty) = ty {
+            // The verifier's global receiver type has no AS3 declaration.
+            if let Some(ty) = ty.as_ref().filter(|t| !(ctx.this_class.is_none()
+                && super::behav::type_equals(t, &super::behav::type_named("global")))) {
                 append_to(w, ty, ctx)?;
             } else {
                 w.append("*");
