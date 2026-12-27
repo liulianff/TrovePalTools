@@ -238,7 +238,7 @@ pub fn java_hash(a: &It) -> i32 {
             .wrapping_add(str_hash(modifier)),
         K::XML { parts } => 3i32.wrapping_mul(59).wrapping_add(list_hash(parts)),
         K::LocalReg { reg, .. } => 3i32.wrapping_mul(67).wrapping_add(*reg),
-        K::NameSpace { ns_index } => 3i32.wrapping_mul(31).wrapping_add(*ns_index),
+        K::NameSpace { ns_index, .. } => 3i32.wrapping_mul(31).wrapping_add(*ns_index),
         K::FullMultiname {
             mn,
             name,
@@ -583,7 +583,7 @@ pub fn value_equals(a: &It, b: &It) -> bool {
         ) => p1 == p2 && m1 == m2,
         (K::XML { parts: x }, K::XML { parts: y }) => list_eq(x, y),
         (K::LocalReg { reg: x, .. }, K::LocalReg { reg: y, .. }) => x == y,
-        (K::NameSpace { ns_index: x }, K::NameSpace { ns_index: y }) => x == y,
+        (K::NameSpace { ns_index: x, .. }, K::NameSpace { ns_index: y, .. }) => x == y,
         (
             K::FullMultiname {
                 mn: m1,

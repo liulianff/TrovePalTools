@@ -29,6 +29,10 @@ use super::translate::{to_source_output, Ctx};
 
 #[path = "finally.rs"]
 mod finally;
+#[path = "xml_filter.rs"]
+mod xml_filter;
+#[path = "stack_spill.rs"]
+mod stack_spill;
 use finally::Handler;
 
 /// `StopPartKind` (Graph.java).
@@ -676,6 +680,17 @@ pub fn print_graph(
                 if on_true.is_empty() && !on_false.is_empty() {
                     expr = invert_item(&expr);
                     std::mem::swap(&mut on_true, &mut on_false);
+                }
+                // A call in the second operand can save its receiver before
+                // pushing the result. Fold that alias while the store and
+                // the pushed expression are still in the same branch.
+                if let [pop, assignment, push] = on_true.as_slice() {
+                    if matches!(pop.borrow().k, K::Pop { .. })
+                        && matches!(assignment.borrow().k, K::SetLocal { .. })
+                        && matches!(push.borrow().k, K::Push { .. })
+                    {
+                        fold_dynamic_call_receivers(&mut on_true, env.insns);
+                    }
                 }
                 let short_circuit =
                     compose_short_circuit(&expr, &on_true, &on_false, stack, &cur, part.1 as usize);
@@ -1507,7 +1522,14 @@ fn fold_dynamic_call_receivers(items: &mut Vec<It>, insns: &[crate::insn::Insn])
         } else {
             after_call
         };
-        if kill.name != "kill" || kill.values.first().copied() != Some(i64::from(reg)) {
+        if local_write(insns.get(set_pos)?) != Some(reg)
+            || insns.get(call_pos)?.name != "call"
+            || kill.name != "kill"
+            || kill.values.first().copied() != Some(i64::from(reg))
+            || insns.iter().any(|ins| ins.targets.iter().any(|&target| {
+                insns[set_pos - 1].offset < target && target <= kill.offset
+            }))
+        {
             return None;
         }
         let function = function.borrow();
@@ -1536,11 +1558,36 @@ fn fold_dynamic_call_receivers(items: &mut Vec<It>, insns: &[crate::insn::Insn])
             || function.src != Some(set_pos + 2)
             || local_read(load_receiver) != Some(reg)
             || (key.name != "pushstring" && local_read(key).is_none_or(|key_reg| key_reg == reg))
-            || argument_loads.len() != args.len()
-            || argument_loads
-                .iter()
-                .any(|load| local_read(load).is_none_or(|arg_reg| arg_reg == reg))
         {
+            return None;
+        }
+        let mut load_index = 0;
+        for arg in args {
+            let load = argument_loads.get(load_index)?;
+            let first_pos = set_pos + 4 + load_index;
+            let arg = arg.borrow();
+            if let Some(arg_reg) = local_read(load) {
+                if arg_reg == reg || arg.src != Some(first_pos)
+                    || !matches!(arg.k, K::LocalReg { reg: found, .. } if found == arg_reg)
+                {
+                    return None;
+                }
+                load_index += 1;
+            } else if load.name == "getscopeobject" {
+                let slot_load = argument_loads.get(load_index + 1)?;
+                if slot_load.name != "getslot" || arg.src != Some(first_pos + 1)
+                    || !matches!(&arg.k, K::GetSlot { scope: Some(scope), slot_index, .. }
+                        if is_activation_receiver(scope)
+                            && slot_load.values.first().copied() == Some(i64::from(*slot_index)))
+                {
+                    return None;
+                }
+                load_index += 2;
+            } else {
+                return None;
+            }
+        }
+        if load_index != argument_loads.len() {
             return None;
         }
         let access = item::mk(
@@ -1633,6 +1680,24 @@ fn fold_dynamic_call_receivers(items: &mut Vec<It>, insns: &[crate::insn::Insn])
     }
     let mut i = 0;
     while i + 1 < items.len() {
+        let pushed = {
+            let statement = items[i + 1].borrow();
+            if matches!(statement.k, K::Push { .. }) {
+                statement.value.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(pushed) = pushed {
+            let wrapped = matches!(pushed.borrow().k, K::Coerce { .. } | K::Convert { .. });
+            let candidate = if wrapped { pushed.borrow().value.clone() } else { Some(pushed.clone()) };
+            if let Some(call) = candidate.and_then(|call| fold(&items[i], &call, insns)) {
+                let owner = if wrapped { pushed } else { items[i + 1].clone() };
+                owner.borrow_mut().value = Some(call);
+                items.remove(i);
+                continue;
+            }
+        }
         if let Some(owner) = local_call_owner(&items[i + 1]) {
             let expression = owner.borrow().value.clone();
             if let Some(expression) = expression {
@@ -2752,6 +2817,9 @@ fn check_try(
             catch_stops.push(after);
             catch_stop_kinds.push(StopPartKind::Other);
         }
+        // AVM2 resets the method-local scope chain on an exception edge.
+        // The handler prologue reconstructs it, including its newcatch scope.
+        let saved_scopes = std::mem::take(&mut env.ctx.local_scope_stack);
         print_graph(
             env,
             visited,
@@ -2767,6 +2835,7 @@ fn check_try(
             path,
             recursion_level + 1,
         )?;
+        env.ctx.local_scope_stack = saved_scopes;
         catch_stack.finish_block(&catch_output, true);
         let mut catch_body = catch_output.borrow().clone();
         let exception_temp_pos = usize::from(
@@ -6129,6 +6198,18 @@ pub(crate) fn decompile_body_with_context(
     path: &str,
     context: &MethodContext,
 ) -> Result<Vec<It>, String> {
+    decompile_with_stack_report(abc, body, body_index, insns, path, context, &mut None)
+}
+
+pub(crate) fn decompile_with_stack_report(
+    abc: &swfdec_abc::Abc,
+    body: &swfdec_abc::model::MethodBody,
+    body_index: usize,
+    insns: &[crate::insn::Insn],
+    path: &str,
+    context: &MethodContext,
+    spill_peak: &mut Option<usize>,
+) -> Result<Vec<It>, String> {
     let first = decompile_body_pass(abc, body, body_index, insns, path, context, None)?;
     let second = decompile_body_pass(
         abc,
@@ -6140,6 +6221,19 @@ pub(crate) fn decompile_body_with_context(
         Some(&first.second_pass_data),
     )?;
     let mut items = second.items;
+    let lowered;
+    let insns = if contains_unresolved_pop(&items) {
+        if let Some((code,peak)) = stack_spill::lower(abc, body, insns) {
+            lowered = code;
+            let pass = decompile_body_pass(abc,body,body_index,&lowered,path,context,None)?;
+            let retry = decompile_body_pass(abc,body,body_index,&lowered,path,context,Some(&pass.second_pass_data))?;
+            if !contains_unresolved_pop(&retry.items) {
+                *spill_peak=Some(peak);
+                items = retry.items;
+                lowered.as_slice()
+            } else {insns}
+        } else {insns}
+    } else {insns};
     if body.exceptions.iter().any(|e| e.type_index == 0 && e.name_index == 0) {
         finally::fold_return_spills(&mut items, insns);
     }
@@ -6165,7 +6259,85 @@ pub(crate) fn decompile_body_with_context(
     remove_unused_temporary_declarations(&mut items);
     inject_root_local_declarations(abc, body, insns, &mut items, &enumeration_iterators);
     restore_typed_try_null_epilogue(abc, body, insns, &mut items);
+    restore_try_throw_epilogue(abc, body, insns, &mut items);
+    if insns.iter().any(|i| i.name == "pushwith") {
+        restore_with_blocks(&mut items, insns);
+    }
     Ok(items)
+}
+
+// Pair the actual scope objects after XML filters and temporary locals
+// have been folded. Never move statements across unmatched scope edges.
+fn restore_with_blocks(items: &mut Vec<It>, code: &[crate::insn::Insn]) {
+    for it in items.iter() {
+        process_nested_lists(it, &mut |nested| restore_with_blocks(nested, code));
+    }
+    let mut starts = Vec::new();
+    let mut pos = 0;
+    while pos < items.len() {
+        let end = match &items[pos].borrow().k {
+            K::With { scope, items } if items.is_empty() => {
+                starts.push((pos, scope.clone()));
+                None
+            }
+            K::WithEnd { scope } => Some(scope.clone()),
+            _ => None,
+        };
+        if let Some(end) = end {
+            if let Some((start, scope)) = starts.pop() {
+                if Rc::ptr_eq(&end, &scope) {
+                    let mut commands: Vec<_> = items.drain(start + 1..=pos).collect();
+                    commands.pop();
+                    // A handler reinstalls the same saved with object before
+                    // newcatch. Its lexical with is already outside the try.
+                    for cmd in &commands {
+                        if let K::Try { catch_commands, .. } = &mut cmd.borrow_mut().k {
+                            for body in catch_commands {
+                                let restored = body.first().is_some_and(|first| {
+                                    let b = first.borrow();
+                                    let K::With { scope: other, items } = &b.k else { return false };
+                                    items.is_empty() && item::local_reg(other).is_some()
+                                        && item::local_reg(other) == item::local_reg(&scope)
+                                        && b.src.and_then(|ip| code.get(ip + 1))
+                                            .is_some_and(|i| i.name == "newcatch")
+                                });
+                                if restored {
+                                    body.remove(0);
+                                }
+                            }
+                        }
+                    }
+                    if let K::With { items: body, .. } = &mut items[start].borrow_mut().k {
+                        *body = commands;
+                    }
+                    pos = start;
+                }
+            }
+        }
+        pos += 1;
+    }
+}
+
+/// Preserve an actual throw following the compiler's catch cleanup.
+/// Do not manufacture a return or guess the exception type or message.
+fn restore_try_throw_epilogue(abc:&Abc, body:&swfdec_abc::model::MethodBody,
+    code:&[crate::insn::Insn], items:&mut Vec<It>) {
+    let [.., terminal, scope, kill, find, string, ctor, throw]=code else {return;};
+    if terminal.name!="throw" || scope.name!="popscope" || kill.name!="kill"
+        || find.name!="findpropstrict" || string.name!="pushstring"
+        || ctor.name!="constructprop" || ctor.values!=[find.values[0],1] || throw.name!="throw"
+        || body.exceptions.is_empty() || has_unresolved_terminal_transfer(items)
+        || !items.last().is_some_and(|it| matches!(&it.borrow().k, K::Try {..}))
+        || !commands_return_or_throw(items) {return;}
+    let Some(message)=abc.pool.string(string.values[0] as u32) else {return;};
+    let index=find.values[0] as u32;
+    if !abc.pool.multiname(index).is_some_and(|mn|mn.kind==swfdec_abc::model::mn_kind::QNAME){return;}
+    let n=code.len();
+    let object=super::behav::type_of_chain(Names::new(abc).get_name_with_ns(index,false));
+    let arg=item::mk(K::Str {value:message.to_owned(),number_value:None},
+        Some(n-3),None,item::prec::PRIMARY,None);
+    let value=item::mk(K::Construct {object,args:vec![arg]},Some(n-2),None,item::prec::PRIMARY,None);
+    items.push(item::mk(K::Throw,Some(n-1),None,item::prec::NOPRECEDENCE,Some(value)));
 }
 
 /// Adobe ASC can reject a typed method ending in a try/catch even when both
@@ -6277,7 +6449,6 @@ fn typed_try_null_epilogue(
         .rposition(|ins| !matches!(ins.name, "popscope" | "kill" | "debugline" | "debugfile" | "debug" | "nop"))?;
     let cleanup = prefix.get(terminal + 1..)?;
     if prefix[terminal].name != "returnvalue"
-        || prefix.get(terminal.checked_sub(1)?)?.name != "pushnull"
         || !cleanup.iter().any(|ins| ins.name == "popscope")
         || !cleanup.iter().any(|ins| ins.name == "kill")
     {
@@ -7686,6 +7857,135 @@ fn is_unbounded_local_type(ty: &It) -> bool {
         || super::behav::type_equals(ty, &super::behav::type_unknown())
 }
 
+/// Restore ASC prefix property updates before splitting short circuit
+/// expressions. Both scratch registers must be killed and the same fixed
+/// property must be read and written through the saved receiver.
+fn normalize_prefix_updates(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>) {
+    fn local(i: &crate::insn::Insn, prefix: &str) -> Option<i64> {
+        match i.name.strip_prefix(prefix)? {
+            "" => i.values.first().copied(),
+            n => n.parse().ok(),
+        }
+    }
+    let mut edits = Vec::new();
+    for (ip, w) in code.windows(12).enumerate() {
+        if w[0].name != "getlocal0"
+            || w[1].name != "dup"
+            || w[3].name != "getproperty"
+            || !matches!(w[4].name, "decrement_i" | "increment_i")
+            || w[5].name != "dup"
+            || w[9].name != "setproperty"
+            || w[9].values != w[3].values
+            || w[10].name != "kill"
+            || w[11].name != "kill"
+        {
+            continue;
+        }
+        let (Some(base), Some(value)) = (local(&w[2], "setlocal"), local(&w[6], "setlocal")) else {
+            continue;
+        };
+        if value == base
+            || value == 0
+            || base == 0
+            || local(&w[7], "getlocal") != Some(base)
+            || local(&w[8], "getlocal") != Some(value)
+            || w[10].values != [value]
+            || w[11].values != [base]
+        {
+            continue;
+        }
+        let Some(mn) = abc.pool.multiname(w[3].values[0] as u32) else {
+            continue;
+        };
+        if mn.kind != swfdec_abc::model::mn_kind::QNAME {
+            continue;
+        }
+        edits.push(ip);
+    }
+    if edits.is_empty() {
+        return;
+    }
+    let entries: HashSet<_> = code
+        .iter()
+        .flat_map(|i| i.targets.iter().copied())
+        .collect();
+    for ip in edits {
+        if code[ip + 1..ip + 12]
+            .iter()
+            .any(|i| entries.contains(&i.offset))
+        {
+            continue;
+        }
+        let c = code.to_mut();
+        for j in [1, 2, 5, 6, 7, 8, 9, 10, 11] {
+            c[ip + j].name = "nop";
+            c[ip + j].op = 2;
+            c[ip + j].values.clear();
+        }
+        c[ip + 4].name = if c[ip + 4].name == "decrement_i" {
+            "prefix_decrement"
+        } else {
+            "prefix_increment"
+        };
+    }
+}
+
+/// A dynamic method call can cache its local receiver in a scratch
+/// register only to read it immediately as the call's this argument.
+/// Reload the caller local instead of referring to the killed scratch register.
+fn normalize_call_receivers(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>) {
+    let mut sites = Vec::new();
+    for (ip, w) in code.windows(8).enumerate() {
+        if w[1].name != "dup"
+            || !w[0].name.starts_with("getlocal")
+            || w[2].name != "setlocal"
+            || w[3].name != "pushstring"
+            || w[4].name != "getproperty"
+            || w[5].name != "getlocal"
+            || w[6].name != "call"
+            || w[6].values != [0]
+            || w[7].name != "kill"
+            || w[2].values != w[5].values
+            || w[2].values != w[7].values
+            || w[0].values == w[2].values
+            || w[2].values.first().is_none_or(|r| *r <= 3)
+        {
+            continue;
+        }
+        if abc
+            .pool
+            .multiname(w[4].values[0] as u32)
+            .is_some_and(|mn| mn.kind == swfdec_abc::model::mn_kind::MULTINAMEL)
+        {
+            sites.push(ip);
+        }
+    }
+    if sites.is_empty() {
+        return;
+    }
+    let entries: HashSet<_> = code
+        .iter()
+        .flat_map(|i| i.targets.iter().copied())
+        .collect();
+    for ip in sites {
+        if code[ip + 1..=ip + 7]
+            .iter()
+            .any(|i| entries.contains(&i.offset))
+        {
+            continue;
+        }
+        let c = code.to_mut();
+        for pos in [ip + 1, ip + 2] {
+            c[pos].name = "nop";
+            c[pos].op = 2;
+            c[pos].values.clear();
+        }
+        c[ip + 5].name = c[ip].name;
+        c[ip + 5].op = c[ip].op;
+        c[ip + 5].values = c[ip].values.clone();
+    }
+}
+
 /// ASC emits "pushtrue; iftrue header" for some while(true) latches.
 /// Preserve byte offsets for debug/exception tables. If any other edge
 /// enters the test directly the pushed literal cannot prove the branch.
@@ -7723,6 +8023,11 @@ fn decompile_body_pass(
     second_pass: Option<&SecondPassData>,
 ) -> Result<GraphPassResult, String> {
     let (mut prepared, handlers) = finally::prepare(insns, &body.exceptions)?;
+    if body.exceptions.is_empty() {
+        normalize_call_receivers(abc, &mut prepared);
+        normalize_prefix_updates(abc, &mut prepared);
+    }
+    xml_filter::normalize(abc, &mut prepared, &body.exceptions);
     normalize_literal_latches(&mut prepared, &body.exceptions);
     let insns = prepared.as_ref();
     let index: std::collections::HashMap<usize, usize> = insns
@@ -7780,6 +8085,19 @@ fn decompile_body_pass(
         switch_breaks,
         second_pass.is_some(),
     );
+    // The shared cleanup block also dominates the back edge when a
+    // try/finally ends a loop. It belongs to the exception region, not
+    // the loop update. Extracting it as a pre-continue would leave only
+    // a synthetic continue in finally and lose cleanup on throw.
+    for lp in &mut loops {
+        if let Some((start, end)) = lp.pre_continue {
+            if handlers.iter().any(|h| matches!(h, Handler::Finally { entry, .. }
+                if (start..=end).contains(&(*entry as i64))))
+            {
+                lp.pre_continue = None;
+            }
+        }
+    }
     let mut names = Names::new(abc);
     for t in &abc
         .scripts
@@ -7967,6 +8285,128 @@ mod postprocess_tests {
     }
 
     #[test]
+    fn stack_spills_follow_edges_and_reject_mismatched_depths() {
+        let (abc, mut body) = terminal_try_return_test();
+        body.exceptions.clear();
+        // Save a constant below a predicate. Both arms consume that value.
+        let code =
+            crate::insn::decode_insns(&[0x24, 7, 0xd1, 0x12, 3, 0, 0, 0x24, 1, 0xa0, 0x48]).unwrap();
+        let (lowered, peak) = stack_spill::lower(&abc, &body, &code).unwrap();
+        assert_eq!(peak, 2);
+        let join = lowered
+            .iter()
+            .find(|i| i.name == "iffalse")
+            .unwrap()
+            .target()
+            .unwrap();
+        assert_eq!(lowered[join].name, "getlocal");
+        assert_eq!(lowered[join].values, [2]);
+        // A path that carries an additional value cannot share this join.
+        let mismatch =
+            crate::insn::decode_insns(&[0x24, 7, 0xd1, 0x12, 2, 0, 0, 0x24, 1, 0x48]).unwrap();
+        assert!(stack_spill::lower(&abc, &body, &mismatch).is_none());
+        let underflow = crate::insn::decode_insns(&[0x29, 0x47]).unwrap();
+        assert!(stack_spill::lower(&abc, &body, &underflow).is_none());
+    }
+
+    #[test]
+    fn xml_filter_checks_receiver_and_index_and_rejects_external_edges() {
+        let (mut abc, _) = terminal_try_return_test();
+        abc.pool.strings[0] = "XMLList".into();
+        abc.pool.strings.push(String::new());
+        abc.pool.multinames.push(swfdec_abc::model::Multiname {
+            kind: 0x1b,
+            name: 0,
+            ns: 0,
+            ns_set: 0,
+            qname: 0,
+            params: vec![],
+        });
+        // XMLList builder, nextvalue, pushwith, predicate, indexed write and latch.
+        let mut code = crate::insn::decode_insns(&[
+            0xd1, 0x78, 0xd6, 0x24, 0, 0xd7, 0x60, 1, 0x2c, 2, 0x42, 1, 0x63, 4, 0x10, 0, 0, 0, 0x09,
+            0xd2, 0xd3, 0x23, 0x2a, 0x63, 5, 0x1c, 0x60, 1, 0x24, 7, 0x14, 0, 0, 0, 0x62, 4, 0xd3,
+            0x62, 5, 0x61, 2, 0x1d, 0x32, 2, 3, 0x11, 0, 0, 0, 0x62, 4, 0x48,
+        ])
+        .unwrap();
+        for (from, to) in [
+            ("jump", "hasnext2"),
+            ("ifne", "popscope"),
+            ("iftrue", "label"),
+        ] {
+            let offset = code.iter().find(|i| i.name == to).unwrap().offset;
+            code.iter_mut().find(|i| i.name == from).unwrap().targets = vec![offset];
+        }
+        let mut view = std::borrow::Cow::Borrowed(code.as_slice());
+        xml_filter::normalize(&abc, &mut view, &[]);
+        assert!(view.iter().any(|i| i.name == "xml_filter_eq"));
+        assert_eq!(view[0].name, "getlocal1");
+        let target = code.iter().find(|i| i.name == "nextvalue").unwrap().offset;
+        code[0].targets.push(target);
+        let mut view = std::borrow::Cow::Borrowed(code.as_slice());
+        xml_filter::normalize(&abc, &mut view, &[]);
+        assert!(view.iter().any(|i| i.name == "checkfilter"));
+        code[0].targets.clear();
+        code.iter_mut()
+            .find(|i| i.name == "hasnext2")
+            .unwrap()
+            .values
+            .swap(0, 1);
+        let mut view = std::borrow::Cow::Borrowed(code.as_slice());
+        xml_filter::normalize(&abc, &mut view, &[]);
+        assert!(view.iter().any(|i| i.name == "checkfilter"));
+    }
+
+    #[test]
+    fn discarded_xml_filter_is_evaluated_as_a_statement() {
+        let (mut abc, _) = terminal_try_return_test();
+        abc.pool.strings[0] = "XMLList".into();
+        abc.pool.strings.push(String::new());
+        abc.pool.multinames.push(swfdec_abc::model::Multiname {
+            kind: 0x1b,
+            name: 0,
+            ns: 0,
+            ns_set: 0,
+            qname: 0,
+            params: vec![],
+        });
+        // ASC discards the result with kill instead of getlocal followed by kill.
+        let mut code = crate::insn::decode_insns(&[
+            0x24, 0, 0xd7, 0xd1, 0x78, 0x82, 0xd6, 0x60, 1, 0x2c, 2, 0x42, 1, 0x63, 4, 0x10, 0, 0, 0,
+            0x09, 0xd2, 0xd3, 0x23, 0x2a, 0x63, 5, 0x2a, 0x63, 6, 0x1c, 0x60, 1, 0x24, 7, 0x14, 0, 0,
+            0, 0x62, 4, 0xd3, 0x62, 5, 0x61, 2, 0x1d, 0x08, 6, 0x08, 5, 0x32, 2, 3, 0x11, 0, 0, 0,
+            0x08, 2, 0x08, 3, 0x08, 4, 0x47,
+        ])
+        .unwrap();
+        for (from, to) in [
+            ("jump", "hasnext2"),
+            ("ifne", "popscope"),
+            ("iftrue", "label"),
+        ] {
+            let offset = code.iter().find(|i| i.name == to).unwrap().offset;
+            code.iter_mut().find(|i| i.name == from).unwrap().targets = vec![offset];
+        }
+        let mut view = std::borrow::Cow::Borrowed(code.as_slice());
+        xml_filter::normalize(&abc, &mut view, &[]);
+        let ops: Vec<_> = view
+            .iter()
+            .map(|i| i.name)
+            .filter(|n| *n != "nop")
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                "getlocal1",
+                "getlex",
+                "pushbyte",
+                "xml_filter_eq",
+                "pop",
+                "returnvoid"
+            ]
+        );
+    }
+
+    #[test]
     fn shared_return_suffix_does_not_drop_the_other_incoming_path() {
         let (mut abc, mut body) = terminal_try_return_test();
         body.exceptions.clear();
@@ -8025,6 +8465,77 @@ mod postprocess_tests {
         for token in ["switch(", "case 1:", "case 2:", "return 10;", "return 20;", "return null;"] {
             assert_eq!(text.matches(token).count(), 1, "{text}");
         }
+    }
+
+    #[test]
+    fn lexical_class_call_keeps_package_before_import_folding() {
+        use swfdec_abc::model::{mn_kind, ns_kind, ClassInfo, ConstantPool, InstanceInfo, Multiname, Namespace};
+        let (mut abc, mut body) = terminal_try_return_test();
+        abc.pool = ConstantPool {
+            strings: vec!["sample.events".into(), "Event".into()],
+            namespaces: vec![Namespace { kind: ns_kind::PACKAGE, name: 1 }],
+            multinames: vec![Multiname {
+                kind: mn_kind::QNAME, name: 2, ns: 1, ns_set: 0, qname: 0, params: vec![],
+            }],
+            ..ConstantPool::default()
+        };
+        abc.instances.push(InstanceInfo {
+            name: 1, super_index: 0, flags: 0, protected_ns: 0,
+            interfaces: vec![], iinit: 1, traits: vec![],
+        });
+        abc.classes.push(ClassInfo { cinit: 1, traits: vec![] });
+        abc.methods[0].params = vec![0];
+        abc.methods[0].return_type = 0;
+        body.exceptions.clear();
+        body.local_count = 2;
+        body.max_stack = 2;
+        // findpropstrict Event; getlocal1; callproperty Event, 1; returnvalue.
+        body.code = vec![0x5d, 1, 0xd1, 0x46, 1, 1, 0x48];
+        abc.bodies.push(body.clone());
+        let insns = crate::insn::decode_insns(&body.code).unwrap();
+        let tree = decompile_body(&abc, &body, 0, &insns, "cast QName").unwrap();
+        let text = crate::fd::render::body_to_source(&tree, &Default::default()).unwrap();
+        assert!(text.contains("return sample.events.Event(_loc1_);"), "{text}");
+        // Selecting the same QName on an explicit instance is not a cast.
+        body.code = vec![0xd1, 0xd1, 0x46, 1, 1, 0x48];
+        abc.bodies[0] = body.clone();
+        let insns = crate::insn::decode_insns(&body.code).unwrap();
+        let tree = decompile_body(&abc, &body, 0, &insns, "receiver call").unwrap();
+        let text = crate::fd::render::body_to_source(&tree, &Default::default()).unwrap();
+        assert!(text.contains("return _loc1_.Event(_loc1_);"), "{text}");
+    }
+
+    #[test]
+    fn short_circuit_dynamic_call_keeps_receiver_in_right_branch() {
+        use swfdec_abc::model::{mn_kind, ns_kind, ConstantPool, Multiname, Namespace, NsSet};
+        let (mut abc, mut body) = terminal_try_return_test();
+        abc.pool = ConstantPool {
+            strings: vec!["holder".into(), "operate".into()],
+            namespaces: vec![Namespace { kind: ns_kind::PACKAGE, name: 0 }],
+            ns_sets: vec![NsSet { ns: vec![1] }],
+            multinames: vec![
+                Multiname { kind: mn_kind::QNAME, name: 1, ns: 1, ns_set: 0, qname: 0, params: vec![] },
+                Multiname { kind: mn_kind::MULTINAMEL, name: 0, ns: 0, ns_set: 1, qname: 0, params: vec![] },
+            ],
+            ..ConstantPool::default()
+        };
+        abc.methods[0].params = vec![0, 0];
+        abc.methods[0].return_type = 0;
+        body.exceptions.clear();
+        body.local_count = 4;
+        body.max_stack = 4;
+        // r1 && Boolean(r2.holder["operate"]()) with a one-use AVM2 alias.
+        body.code = vec![
+            0xd1, 0x2a, 0x12, 16, 0, 0, 0x29, 0xd2, 0x66, 1, 0x2a,
+            0xd7, 0x2c, 2, 0x66, 2, 0xd3, 0x41, 0, 0x08, 3, 0x76, 0x48,
+        ];
+        abc.bodies.push(body.clone());
+        let insns = crate::insn::decode_insns(&body.code).unwrap();
+        let tree = decompile_body(&abc, &body, 0, &insns, "call predicate").unwrap();
+        let text = crate::fd::render::body_to_source(&tree, &Default::default()).unwrap();
+        assert!(text.contains(r#"&& Boolean(_loc2_.holder["operate"]())"#), "{text}");
+        assert_eq!(text.matches("holder").count(), 1, "{text}");
+        assert!(!text.contains("_loc3_"), "{text}");
     }
 
     #[test]

@@ -318,12 +318,115 @@ fn trivial_local_value(item: &crate::fd::item::It) -> bool {
     }
 }
 
+/// ASC may instantiate a literal XML value by root QName, then use a
+/// lexical findproperty and initproperty to bind this class's private const.
+fn builtin_xml_const_initializer(
+    abc: &Abc,
+    traits: &[swfdec_abc::model::Trait],
+    command: &crate::fd::item::It,
+    insns: &[Insn],
+) -> Option<(usize, u32, crate::fd::item::It)> {
+    use swfdec_abc::model::{mn_kind, ns_kind};
+    let is_builtin_xml = |mn: u32| {
+        abc.pool.multiname(mn).is_some_and(|m| {
+            m.kind == mn_kind::QNAME && abc.pool.string(m.name) == Some("XML")
+                && abc.pool.namespace(m.ns).is_some_and(|ns| {
+                    ns.kind == ns_kind::PACKAGE && abc.pool.string(ns.name) == Some("")
+                })
+        })
+    };
+    let exact_name = |property: &crate::fd::item::It| match &property.borrow().k {
+        K::FullMultiname { mn, name: None, ns: None, .. } => u32::try_from(*mn).ok(),
+        _ => None,
+    };
+    let node = command.borrow();
+    let K::InitProperty { object: Some(receiver), prop, compound_operator: None, .. } = &node.k
+    else { return None };
+    let name = exact_name(prop)?;
+    let K::FindProperty { prop: owner } = &receiver.borrow().k else { return None };
+    if exact_name(owner) != Some(name)
+        || !abc.pool.multiname(name).is_some_and(|m| {
+            m.kind == mn_kind::QNAME
+                && abc.pool.namespace(m.ns).is_some_and(|ns| ns.kind == ns_kind::PRIVATE)
+        })
+    {
+        return None;
+    }
+    let field = traits.iter().position(|trait_| {
+        trait_.name == name && trait_.kind & 0x07 == trait_kind::CONST
+            && matches!(trait_.data, TraitData::Slot { type_index, value_index: 0, .. }
+                if is_builtin_xml(type_index))
+    })?;
+    if traits.iter().any(|trait_| is_builtin_xml(trait_.name))
+        || abc.instances.iter().any(|instance| is_builtin_xml(instance.name))
+        || abc.scripts.iter().any(|script| {
+            script.traits.iter().any(|trait_| is_builtin_xml(trait_.name))
+        })
+    {
+        return None;
+    }
+    let value = node.value.as_ref()?;
+    let constructor = value.borrow();
+    let K::Construct { object, args } = &constructor.k else { return None };
+    let [literal] = args.as_slice() else { return None };
+    if !matches!(literal.borrow().k, K::Str { .. }) {
+        return None;
+    }
+    let lexical_class = object.borrow();
+    let K::GetLex { property_name, .. } = lexical_class.k else { return None };
+    let class_name = u32::try_from(property_name).ok()?;
+    if !is_builtin_xml(class_name) {
+        return None;
+    }
+    let first = lexical_class.src?;
+    // A class declaration cannot reproduce a changed default XML
+    // namespace or a dynamic lexical scope established by the constructor.
+    // Require an ordinary this scope followed only by literal local setup.
+    let prefix = insns.get(..first)?.iter().filter(|insn| {
+        !matches!(insn.name, "debug" | "debugfile" | "debugline" | "nop")
+    }).collect::<Vec<_>>();
+    let [get_this, push_scope, locals @ ..] = prefix.as_slice() else { return None };
+    if get_this.name != "getlocal0" || push_scope.name != "pushscope"
+        || locals.len() % 2 != 0
+        || locals.chunks_exact(2).any(|pair| {
+            let [literal, local] = pair else { return true };
+            !matches!(literal.name, "pushbyte" | "pushshort" | "pushint" | "pushuint"
+                | "pushdouble" | "pushstring" | "pushnull" | "pushundefined" | "pushtrue"
+                | "pushfalse" | "pushnan")
+                || !(matches!(local.name, "setlocal1" | "setlocal2" | "setlocal3")
+                    || (local.name == "setlocal" && local.values.first().is_some_and(|&r| r > 0)))
+        })
+    {
+        return None;
+    }
+    let [get_class, get_str, construct, find_receiver, swap, initialize] =
+        insns.get(first..first.checked_add(6)?)? else { return None };
+    if get_class.name != "getlex" || get_class.values != [i64::from(class_name)]
+        || get_str.name != "pushstring" || literal.borrow().src != Some(first + 1)
+        || construct.name != "construct" || construct.values != [1]
+        || constructor.src != Some(first + 2)
+        || find_receiver.name != "findproperty" || find_receiver.values != [i64::from(name)]
+        || receiver.borrow().src != Some(first + 3) || swap.name != "swap"
+        || initialize.name != "initproperty" || initialize.values != [i64::from(name)]
+        || node.src != Some(first + 5)
+        || insns.iter().any(|insn| insn.targets.iter().any(|target| {
+            get_class.offset <= *target && *target <= initialize.offset
+        }))
+    {
+        return None;
+    }
+    Some((field, name, value.clone()))
+}
+
 /// Some constructors encode initproperty for an immutable own field
 /// after setting up literal locals, but before calling super. AS3 source
 /// must initialize the const at its declaration, not by assignment.
 fn leading_constructor_const_initializers(
+    abc: &Abc,
+    body: &MethodBody,
     traits: &[swfdec_abc::model::Trait],
     commands: &[&crate::fd::item::It],
+    insns: &[Insn],
 ) -> Option<Vec<(usize, u32, crate::fd::item::It)>> {
     let harmless_local = |command: &crate::fd::item::It| {
         let node = command.borrow();
@@ -418,7 +521,11 @@ fn leading_constructor_const_initializers(
         }, node.src, node.ls, node.precedence, None))
     }
 
-    let (field, name, value) = own_field_init(traits, commands[index])?;
+    let xml = body.exceptions.is_empty()
+        .then(|| builtin_xml_const_initializer(abc, traits, commands[index], insns))
+        .flatten();
+    let builtin_xml = xml.is_some();
+    let (field, name, value) = own_field_init(traits, commands[index]).or(xml)?;
     let mut lowered = Vec::new();
     let (const_index, const_field, const_name, const_value) =
         if traits[field].kind & 0x07 == trait_kind::CONST {
@@ -444,7 +551,7 @@ fn leading_constructor_const_initializers(
         .is_some_and(|next| matches!(&next.borrow().k, K::ConstructSuper { .. })) {
         return None;
     }
-    let constructed = match &const_value.borrow().k {
+    let constructed = builtin_xml || match &const_value.borrow().k {
         K::ConstructProp { args, .. } => args.iter().all(literal_argument),
         _ => false,
     };
@@ -453,6 +560,66 @@ fn leading_constructor_const_initializers(
     }
     lowered.push((const_index, const_name, const_value));
     Some(lowered)
+}
+
+#[test]
+fn leading_xml_const_keeps_literal_before_super_and_rejects_non_builtin_class() {
+    use swfdec_abc::model::{
+        mn_kind, ns_kind, ClassInfo, ConstantPool, InstanceInfo, MethodInfo, Multiname, Namespace, Trait,
+    };
+    let qname = |name, ns| Multiname {
+        kind: mn_kind::QNAME, name, ns, ns_set: 0, qname: 0, params: vec![],
+    };
+    let mut abc = Abc {
+        pool: ConstantPool {
+            strings: ["scriptXml", "XML", "Example", "<data/>", "other"]
+                .map(str::to_owned).into(),
+            namespaces: vec![
+                Namespace { kind: ns_kind::PRIVATE, name: 0 },
+                Namespace { kind: ns_kind::PACKAGE, name: 0 },
+            ],
+            multinames: vec![qname(1, 1), qname(2, 2), qname(3, 2)],
+            ..ConstantPool::default()
+        },
+        instances: vec![InstanceInfo {
+            name: 3, super_index: 0, flags: 0, protected_ns: 0,
+            interfaces: vec![], iinit: 0,
+            traits: vec![Trait {
+                name: 1, kind: trait_kind::CONST, metadata: vec![],
+                data: TraitData::Slot { slot_id: 1, type_index: 2, value_index: 0, value_kind: 0 },
+            }],
+        }],
+        classes: vec![ClassInfo { cinit: 0, traits: vec![] }],
+        methods: vec![MethodInfo {
+            params: vec![], return_type: 0, name: 0, flags: 0,
+            options: vec![], param_names: vec![],
+        }],
+        bodies: vec![MethodBody {
+            method: 0, max_stack: 2, local_count: 2, init_scope_depth: 0, max_scope_depth: 1,
+            // The result of constructing XML is assigned to the private field
+            // through the lexical receiver; the literal local may be optimized out.
+            code: vec![0xd0, 0x30, 0x24, 0, 0xd5, 0x60, 2, 0x2c, 4, 0x42, 1,
+                       0x5e, 1, 0x2b, 0x68, 1, 0xd0, 0x49, 0, 0x47],
+            exceptions: vec![], traits: vec![],
+        }],
+        ..Abc::default()
+    };
+    let render = |abc: &Abc| {
+        Probe::new(abc, Default::default(), Default::default())
+            .fold_instance_initializers(0, -1, 0, "synthetic").unwrap()
+    };
+    let (fields, body) = render(&abc);
+    assert_eq!(fields.get("scriptXml").map(String::as_str), Some(r#"new XML("<data/>")"#));
+    assert!(!body.contains("scriptXml") && body.contains("super();"), "{body}");
+    // Same spelling in a different namespace is not the built-in constructor.
+    abc.pool.namespaces.push(Namespace { kind: ns_kind::PACKAGE, name: 5 });
+    abc.pool.multinames[1].ns = 3;
+    assert!(!render(&abc).0.contains_key("scriptXml"));
+    abc.pool.multinames[1].ns = 2;
+    // Do not hoist an initializer originally run after super().
+    abc.bodies[0].code = vec![0xd0, 0x30, 0xd0, 0x49, 0, 0x60, 2, 0x2c, 4,
+                               0x42, 1, 0x5e, 1, 0x2b, 0x68, 1, 0x47];
+    assert!(!render(&abc).0.contains_key("scriptXml"));
 }
 
 fn assigned_script_trait_name(
@@ -553,6 +720,7 @@ struct Probe<'a> {
     slot_names: std::sync::Arc<HashMap<i32, String>>,
     mx_internal_qnames: std::sync::Arc<HashSet<i32>>,
     namespace_aliases: crate::classgen::NamespaceAliases,
+    file_private_getlex: Option<(i32, String)>,
     external_static_const_traits: std::sync::Arc<crate::classgen::StaticConstTraits>,
     static_getlex_owners: std::sync::Arc<crate::classgen::StaticGetLexOwners>,
     movie_metadata: Option<crate::classgen::SwfMovieMetadata>,
@@ -609,6 +777,7 @@ impl<'a> Probe<'a> {
             slot_names: std::sync::Arc::new(slot_names),
             mx_internal_qnames: std::sync::Arc::new(mx_internal_qnames),
             namespace_aliases,
+            file_private_getlex: None,
             external_static_const_traits: std::sync::Arc::new(external_static_const_traits),
             static_getlex_owners: std::sync::Arc::new(static_getlex_owners),
             movie_metadata,
@@ -652,9 +821,13 @@ impl<'a> Probe<'a> {
                 external_static_const_traits: self.external_static_const_traits.clone(),
                 player_traits: self.player_traits.clone(),
             };
+            let mut spill_peak = None;
             let mut tree =
-                graph::decompile_body_with_context(self.abc, body, ix, &insns, path, &context)
+                graph::decompile_with_stack_report(self.abc, body, ix, &insns, path, &context, &mut spill_peak)
                     .map_err(|e| format!("graph: {e}"))?;
+            if let Some(peak) = spill_peak {
+                writeln!(self.diagnostics, "STACK {path} body={ix} declared={} computed={peak} lowered to locals", body.max_stack).unwrap();
+            }
             if std::env::var_os("FD_TRACE_DECLARATIONS").is_some() {
                 let declarations: Vec<_> = tree
                     .iter()
@@ -688,6 +861,7 @@ impl<'a> Probe<'a> {
                     .map(|index| visible_static_owners(self.abc, index))
                     .unwrap_or_default(),
                 namespace_aliases: self.namespace_aliases.clone(),
+                file_private_getlex: self.file_private_getlex.clone(),
                 mx_internal_qnames: class
                     .map(|_| self.mx_internal_qnames.clone())
                     .unwrap_or_default(),
@@ -1346,7 +1520,7 @@ impl<'a> Probe<'a> {
             namespace_aliases: self.namespace_aliases.clone(),
             ..render::RenderCtx::default()
         };
-        let folded_consts = leading_constructor_const_initializers(traits, &commands)
+        let folded_consts = leading_constructor_const_initializers(abc, body, traits, &commands, &insns)
             .and_then(|entries| {
                 entries.into_iter().map(|(index, name, value)| {
                     let source = self.render_initializer_value(&value, &value_ctx)?;
@@ -1784,22 +1958,38 @@ pub(super) fn render_abc_fd_filtered(
     probe.diagnostics.push_str(&layout.diagnostics);
     let mut files = std::collections::BTreeMap::new();
     for (script_index, script) in abc.scripts.iter().enumerate() {
+        let file_function = file_private_function(abc, script);
         let classes = script_class_indices(abc, script);
         let is_public = |ix| public_script_class(abc, ix);
         let first = primary_script_class(abc, &classes);
         for primary in classes.iter().copied().filter(|&ix| Some(ix) == first || is_public(ix)) {
             let relative = layout.classes[&primary].clone();
             if filter.is_some_and(|keep| !keep(&relative)) { continue; }
+            let local_function = file_function.as_ref().filter(|f| f.owner == primary);
+            probe.file_private_getlex = local_function.map(|f| (f.qname as i32, f.name.clone()));
             let mut source = probe.class(primary, &relative, &all_classes, player, true);
+            probe.file_private_getlex = None;
             // Private helper classes belong after their script's package
             // block, not in stand-alone export files.
             if Some(primary) == first {
-                let helpers: Vec<_> = classes
+                let mut helpers: Vec<_> = classes
                     .iter()
                     .copied()
                     .filter(|&ix| ix != primary && !is_public(ix))
                     .map(|helper| probe.class(helper, &relative, &all_classes, player, false))
                     .collect();
+                if let Some(f) = local_function {
+                    let body = probe.body(body_ix_for(abc, f.method).unwrap(), None,
+                        script_index as i32, true, &relative);
+                    let (params, returns) = method_signature(abc, f.method, true);
+                    let mut helper = format!("function {}({params}):{returns}\n{{\n", f.name);
+                    for line in body.lines() {
+                        writeln!(helper, "{}", line.strip_prefix("      ").unwrap_or(line)).unwrap();
+                    }
+                    helper.push_str("}\n");
+                    helpers.push(fold_imports(&helper, "", "", &all_classes,
+                        &HashSet::new(), &HashSet::new(), false));
+                }
                 append_private_class_sources(&mut source, &helpers);
             }
             if files.insert(relative.clone(), source).is_some() {
@@ -1811,6 +2001,7 @@ pub(super) fn render_abc_fd_filtered(
             }
         }
 
+        if file_function.is_some() { continue; }
         if filter.is_some_and(|keep| !layout.scripts.get(&script_index).is_some_and(|p| keep(p))) {
             continue;
         }

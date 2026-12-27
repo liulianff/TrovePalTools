@@ -185,6 +185,106 @@ fn script_source_path(abc: &Abc, script: &swfdec_abc::model::ScriptInfo) -> Opti
     Some(source_path(&pkg, &name))
 }
 
+// Match the compiler's single attached file-private function initializer. It
+// is not a package, a public script global, or a class member. Restrict the
+// rewrite to a private QName whose slot and sole assignment belong to this
+// script and whose lexical call is in its single public class constructor.
+struct FilePrivateFunction {
+    owner: usize,
+    qname: u32,
+    method: u32,
+    name: String,
+}
+
+fn file_private_function(
+    abc: &Abc,
+    script: &swfdec_abc::model::ScriptInfo,
+) -> Option<FilePrivateFunction> {
+    use swfdec_abc::{disasm::{opcode_def, Operand}, model::{mn_kind, ns_kind}};
+    if script.traits.len() != 2 { return None; }
+    let class = script.traits.iter().find(|t| matches!(t.data, TraitData::Class { .. }))?;
+    let TraitData::Class { class_info, .. } = class.data else { return None; };
+    let owner = class_info as usize;
+    let inst = abc.instances.get(owner)?;
+    if class.name != inst.name || !public_script_class(abc, owner)
+        || qname_parts(abc, inst.super_index) != (String::new(), "Object".to_owned())
+        || !abc.methods.get(inst.iinit as usize)?.params.is_empty()
+        || abc.bodies.get(body_ix_for(abc, inst.iinit)?)?.local_count != 1
+        || !inst.traits.is_empty() || !abc.classes.get(owner)?.traits.is_empty()
+    { return None; }
+    let slot = script.traits.iter().find(|t| t.kind & 7 == trait_kind::SLOT)?;
+    if !matches!(slot.data, TraitData::Slot { type_index: 0, value_index: 0, .. })
+        || !slot.metadata.is_empty() { return None; }
+    let qname = abc.pool.multiname(slot.name)?;
+    let ns = abc.pool.namespace(qname.ns)?;
+    let (_, owner_name) = qname_parts(abc, inst.name);
+    let name = abc.pool.string(qname.name)?;
+    if qname.kind != mn_kind::QNAME || ns.kind != ns_kind::PRIVATE
+        || abc.pool.string(ns.name)?.strip_prefix("FilePrivateNS:") != Some(owner_name.as_str())
+        || !name.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
+        || matches!(name, "constructor" | "hasOwnProperty" | "isPrototypeOf" |
+            "propertyIsEnumerable" | "setPropertyIsEnumerable" | "toLocaleString" | "toString" | "valueOf")
+    { return None; }
+    let init = abc.bodies.get(body_ix_for(abc, script.init)?)?;
+    if !init.exceptions.is_empty() || !init.traits.is_empty() { return None; }
+    let decode = |code: &[u8]| crate::insn::decode_insns(code).ok().map(|mut insns| {
+        insns.retain(|i| !matches!(i.name, "debug" | "debugline" | "debugfile"));
+        insns
+    });
+    let instructions = decode(&init.code)?;
+    let names: Vec<_> = instructions.iter().map(|i| i.name).collect();
+    if names != ["getlocal0", "pushscope", "getscopeobject", "getlex", "dup", "pushscope",
+        "newclass", "popscope", "initproperty", "getglobalscope", "newfunction", "setproperty",
+        "returnvoid"] || instructions[2].values != [0]
+        || instructions[3].values != [i64::from(inst.super_index)]
+        || instructions[6].values != [i64::from(class_info)]
+        || instructions[8].values != [i64::from(class.name)]
+        || instructions[11].values != [i64::from(slot.name)] { return None; }
+    let method = u32::try_from(*instructions[10].values.first()?).ok()?;
+    let info = abc.methods.get(method as usize)?;
+    let body = abc.bodies.get(body_ix_for(abc, method)?)?;
+    let helper = decode(&body.code)?;
+    let [local_zero, push_scope, rest @ ..] = helper.as_slice() else { return None; };
+    if info.flags != 0 || !info.params.is_empty() || type_name(abc, info.return_type) != "void"
+        || local_zero.name != "getlocal0" || push_scope.name != "pushscope"
+        || rest.iter().any(|i| matches!(i.name,
+            "getouterscope" | "getscopeobject" | "getlocal0" | "newfunction" | "newactivation")
+            || i.name == "getlocal" && i.values == [0])
+        || !body.traits.is_empty() || !body.exceptions.is_empty() { return None; }
+    // Reject any other private symbol with the same spelling/namespace
+    // and any bytecode use besides the exact lexical zero-argument call.
+    if abc.pool.multinames.iter().enumerate().any(|(i, mn)|
+        i as u32 + 1 != slot.name && (mn.name == qname.name || mn.name == 0)
+            && (mn.ns == qname.ns || abc.pool.ns_set(mn.ns_set)
+                .is_some_and(|set| set.ns.contains(&qname.ns)))) { return None; }
+    let mut calls = 0;
+    for other in &abc.bodies {
+        if other.method == script.init { continue; }
+        let insns = decode(&other.code)?;
+        if other.method == inst.iinit {
+            // There are no source locals or other lexical scopes capable of
+            // shadowing a file-local spelling in this exact constructor.
+            let ctor: Vec<_> = insns.iter().map(|i| i.name).collect();
+            let prefix = ["getlocal0", "pushscope", "getlocal0", "constructsuper",
+                "getlex", "getglobalscope", "call"];
+            if !matches!(ctor.strip_prefix(&prefix), Some(["returnvoid"] | ["pop", "returnvoid"]))
+                || insns[3].values != [0] { return None; }
+        }
+        for (i, ins) in insns.iter().enumerate() {
+            if ins.name == "newfunction" && ins.values == [i64::from(method)] { return None; }
+            if !opcode_def(ins.op)?.operands.iter().zip(&ins.values).any(|(kind, value)|
+                *kind == Operand::Multiname && *value == i64::from(slot.name)) { continue; }
+            let sequence = insns.get(i..i + 4)?;
+            if other.method != inst.iinit || ins.name != "getlex"
+                || sequence[1].name != "getglobalscope" || sequence[2].name != "call"
+                || sequence[2].values != [0] || !matches!(sequence[3].name,"pop" | "returnvoid") { return None; }
+            calls += 1;
+        }
+    }
+    (calls > 0).then(|| FilePrivateFunction { owner, qname: slot.name, method, name: name.into() })
+}
+
 fn script_class_indices(abc: &Abc, script: &swfdec_abc::model::ScriptInfo) -> Vec<usize> {
     script.traits.iter().filter_map(|t| match t.data {
         TraitData::Class { class_info, .. } if (class_info as usize) < abc.instances.len()
@@ -470,6 +570,13 @@ fn type_name_bounded(abc: &Abc, mn_index: u32, depth: usize, budget: &mut usize)
                 swfdec_abc::model::mn_kind::QNAME | swfdec_abc::model::mn_kind::QNAMEA
             ) {
                 if let Some(ns) = abc.pool.namespace(mn.ns) {
+                    // The URI of a private helper identifies its defining
+                    // script, not an importable package.
+                    if ns.kind == swfdec_abc::model::ns_kind::PRIVATE
+                        && abc.instances.iter().any(|instance| instance.name == mn_index)
+                    {
+                        return name;
+                    }
                     let pkg = abc.pool.string(ns.name).unwrap_or("");
                     if !pkg.is_empty() {
                         return format!("{pkg}.{name}");
@@ -560,6 +667,9 @@ fn access_modifier(abc: &Abc, mn_index: u32) -> &'static str {
     // modifier with a file-level `use namespace`
     if matches!(ns.kind, 0x08 | 0x19) {
         if let Some(uri) = abc.pool.string(ns.name) {
+            if uri == "http://www.adobe.com/2006/actionscript/flash/proxy" {
+                return "flash_proxy ";
+            }
             if uri.contains("mx/internal") {
                 return "mx_internal ";
             }
@@ -981,7 +1091,10 @@ fn render_trait(
                 && !abc.pool.multiname(t.name)
                     .and_then(|mn| abc.pool.namespace(mn.ns))
                     .is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PRIVATE)
-                && is_override(abc, instance_ix, &tname, base, player, fd_identifiers)
+                // Trait.getModifiers honors ATTR_Override even when the
+                // superclass lives in a different DoABC block.
+                && ((fd_identifiers && t.kind & 0x20 != 0)
+                    || is_override(abc, instance_ix, &tname, base, player, fd_identifiers))
             {
                 "override "
             } else {
@@ -2124,7 +2237,7 @@ fn render_class_with(
     let has_mx = body.contains("mx_internal ")
         || class_uses_mx_internal_namespace(abc, &body_ixs, &trait_mns);
     // the namespace lives in this package (mx.core) — no import there
-    let needs_mx_import = has_mx && pkg != "mx.core";
+    let needs_mx_import = (has_mx || body.contains("mx_internal::")) && pkg != "mx.core";
     let mut import_deps = explicit_deps;
     if !legacy_initializers {
         // Inferred local types may come from playerglobal rather than an
@@ -2141,12 +2254,28 @@ fn render_class_with(
             }
         }
     }
+    if !legacy_initializers {
+        add_wildcard_import_collisions(
+            &body, all_classes, &wildcards, &mut import_deps, player,
+        );
+    }
+    let has_proxy = trait_mns.iter().any(|&mn| access_modifier(abc,mn)=="flash_proxy ");
+    if has_proxy {
+        import_deps.insert("flash.utils.flash_proxy".into());
+    }
     if needs_mx_import {
         import_deps.insert("mx.core.mx_internal".into());
     }
     let source = fold_imports(
         &body, &pkg, &name, all_classes, &wildcards, &import_deps, !legacy_initializers,
     );
+    let source = if has_proxy {
+        let mut s = source;
+        if let Some(pos) = s.find("   [").or_else(||s.find("   public ")) {
+            s.insert_str(pos, "   use namespace flash_proxy;\n\n");
+        }
+        s
+    } else { source };
     let source = if has_mx {
         let mut s2 = replace_namespace_qualifier(&source, "mx_internal");
         let insert_at = s2.match_indices("public ").find_map(|(pos, _)| {
@@ -2221,6 +2350,47 @@ fn replace_namespace_qualifier(text: &str, namespace: &str) -> String {
 /// `Event.ENTER_FRAME`). ALL-CAPS segments (`ENTER_FRAME`) are constants,
 /// not classes; chains rooted in `this` are left alone. The `import` block
 /// is emitted inside `package {}`, sorted, before the class body.
+// Multiname namespace sets also bring classes into scope via wildcard
+// imports. Keep an originally qualified reference when one of those
+// packages advertises a competing class with the same unqualified name.
+fn add_wildcard_import_collisions(
+    body: &str,
+    all_classes: &std::collections::HashSet<String>,
+    wildcards: &std::collections::HashSet<String>,
+    explicit_deps: &mut std::collections::HashSet<String>,
+    player: &PlayerTraits,
+) {
+    if wildcards.is_empty() {
+        return;
+    }
+    let mut qualified_classes = explicit_deps.clone();
+    for chain in qualified_names(body) {
+        let mut prefix = chain.as_str();
+        while let Some((pkg, bare)) = prefix.rsplit_once('.') {
+            if class_like(bare)
+                && (all_classes.contains(prefix) || player.classes.contains_key(prefix))
+            {
+                qualified_classes.insert(prefix.to_owned());
+                break;
+            }
+            prefix = pkg;
+        }
+    }
+    for qualified in qualified_classes {
+        let Some((package, bare)) = qualified.rsplit_once('.') else { continue };
+        if !class_like(bare) {
+            continue;
+        }
+        for wildcard in wildcards.iter().filter(|w| w.as_str() != package) {
+            let competing = format!("{wildcard}.{bare}");
+            if player.classes.contains_key(&competing) || all_classes.contains(&competing) {
+                explicit_deps.insert(competing);
+                explicit_deps.insert(qualified.clone());
+            }
+        }
+    }
+}
+
 fn fold_imports(
     body: &str,
     own_pkg: &str,
@@ -2497,6 +2667,30 @@ fn fd_preserves_shadowed_base_and_shortens_namespace_qualifiers() {
     let source = fold_imports(input, "", "Widget", &deps, &empty, &deps, true);
     assert!(source.contains("class Widget extends pkg.Widget"));
     assert!(source.contains("this.custom::x = \"this.ns.custom::x\";"));
+}
+
+#[test]
+fn fd_keeps_qualified_class_when_wildcard_exposes_same_short_name() {
+    let player = PlayerTraits {
+        classes: std::sync::Arc::new(
+            [("flash.events.VideoEvent".into(), PlayerClassTypes::default())]
+                .into_iter().collect(),
+        ),
+    };
+    let known = ["fl.video.VideoEvent".into(), "fl.video.OtherEvent".into()]
+        .into_iter().collect();
+    let wildcard = ["flash.events".into()].into_iter().collect();
+    let input = "var x:fl.video.VideoEvent; var y:fl.video.OtherEvent; trace(\"fl.video.VideoEvent\");";
+    let mut imports = std::collections::HashSet::new();
+    add_wildcard_import_collisions(input, &known, &wildcard, &mut imports, &player);
+    let source = fold_imports(input, "fl.video", "VideoPlayer", &known, &wildcard, &imports, true);
+    assert!(source.contains("var x:fl.video.VideoEvent;"));
+    assert!(source.contains("var y:OtherEvent;"));
+    assert!(source.contains("import flash.events.*;"));
+    assert!(!source.contains("import flash.events.VideoEvent;"));
+    let source = fold_imports(input, "fl.video", "VideoPlayer", &known, &wildcard,
+                              &std::collections::HashSet::new(), true);
+    assert!(source.contains("var x:VideoEvent;"));
 }
 
 #[test]

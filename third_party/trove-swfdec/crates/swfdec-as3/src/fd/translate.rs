@@ -112,6 +112,25 @@ impl<'a> Ctx<'a> {
         self.names.get_name(index, None, true, true)
     }
 
+    // A file-private class is declared after the package in the same
+    // compilation unit. Its private namespace URI is not a package path.
+    fn is_script_helper(&self, index: u32) -> bool {
+        if self.class_index < 0 || !self.abc.pool.multiname(index)
+            .and_then(|mn| self.abc.pool.namespace(mn.ns))
+            .is_some_and(|ns| ns.kind == ns_kind::PRIVATE)
+        {
+            return false;
+        }
+        self.abc.scripts.iter().any(|script| {
+            script.traits.iter().any(|t| {
+                t.name == index && matches!(t.data, TraitData::Class { .. })
+            }) && script.traits.iter().any(|t| {
+                matches!(t.data, TraitData::Class { class_info, .. }
+                    if class_info == self.class_index as u32)
+            })
+        })
+    }
+
     /// `AbcIndexing.multinameToType`: the multiname as a type item.
     fn multiname_to_type(&self, index: u32) -> It {
         let is_vector_typename = self
@@ -132,6 +151,9 @@ impl<'a> Ctx<'a> {
             // Player traits use the same formatter. Keep namespaces inside
             // generic arguments so a Vector type can be compared across ABCs.
             return behav::type_named(&crate::classgen::type_name(self.abc, index));
+        }
+        if self.is_script_helper(index) {
+            return behav::type_named(&self.names.get_name(index, None, true, false));
         }
         let q = self.names.get_name_with_ns(index, false);
         behav::type_of_chain(q)
@@ -208,6 +230,9 @@ fn invert(src: usize, v: &It) -> It {
 }
 
 fn binop(op: super::item::BinOp, src: usize, ls: Option<usize>, l: It, r: It) -> It {
+    let (l,r) = if matches!(op, item::BinOp::Divide | item::BinOp::Modulo) {
+        (signature_coercion(&l,"Number"),signature_coercion(&r,"Number"))
+    } else { (l,r) };
     let cl = op.coerce_left().map(|s| s.to_string());
     let cr = op.coerce_right().map(|s| s.to_string());
     item::mk(
@@ -866,6 +891,18 @@ fn vector_element_type(obj: &It) -> Option<It> {
 // AS3 requires an explicit cast between unrelated concrete primitive types.
 // Keep null/undefined and dynamic expressions intact, especially coerce_s.
 fn signature_coercion(value: &It, target: &str) -> It {
+    // A conditional can have mixed primitive and nullable branches. Coerce
+    // only the selected value, preserving null and dynamic arms unchanged.
+    if matches!(target, "String" | "Number" | "int" | "uint") {
+        let node = value.borrow();
+        if let K::Ternary { expression, on_true, on_false } = &node.k {
+            let yes = signature_coercion(on_true,target);
+            let no = signature_coercion(on_false,target);
+            if Rc::ptr_eq(on_true,&yes) && Rc::ptr_eq(on_false,&no) {return value.clone();}
+            return item::mk(K::Ternary {expression:expression.clone(), on_true:yes, on_false:no},
+                node.src,node.ls,node.precedence,node.value.clone());
+        }
+    }
     let ty = behav::return_type(value);
     let source = match &ty.borrow().k {
         K::Type { full_type_name, .. } => full_type_name.to_raw(),
@@ -1057,6 +1094,7 @@ fn target_type_for(mnemonic: &str, ctx: &Ctx, mn_index: u32) -> It {
         "coerce_i" | "convert_i" => behav::type_int(),
         "coerce_u" | "convert_u" => behav::type_uint(),
         "coerce_d" | "convert_d" => behav::type_number(),
+        "convert_f" => behav::type_named("float"),
         "coerce_s" | "convert_s" => behav::type_string(),
         "coerce" => ctx.multiname_to_type(mn_index),
         // coerce_a / convert_o: the Any type
@@ -2063,8 +2101,8 @@ pub fn translate_insn(
         }
         "popscope" => {
             if let Some(scope) = ctx.local_scope_stack.pop() {
-                if matches!(&scope.borrow().k, K::WithObject { .. }) {
-                    let inner = value_of(&scope);
+                if let K::WithObject { scope: inner } = &scope.borrow().k {
+                    let inner = inner.clone();
                     stack.add_to_output(item::mk(
                         K::WithEnd { scope: inner },
                         Some(src),
@@ -2136,20 +2174,37 @@ pub fn translate_insn(
         "getlex" => {
             let mn_index = ops[0] as u32;
             let (is_static, mut ty) = resolve_lex_type(ctx, mn_index);
-            let raw = captured_slot_name(ctx, mn_index).unwrap_or_else(|| {
+            let caught = ctx.local_scope_stack.iter().rev().find_map(|it| {
+                let scope = item::through_duplicate(it);
+                let b = scope.borrow();
+                let K::Exception {exception, name, ..} = &b.k else {return None;};
+                let entry=ctx.body.exceptions.get(*exception as usize)?;
+                (entry.name_index==mn_index).then(||name.clone())
+            });
+            let captured = caught.or_else(||captured_slot_name(ctx, mn_index));
+            if let Some(name) = captured {
+                // A lexical activation slot shadows static traits in other classes.
+                let local = item::mk(K::FullMultiname {
+                    mn: mn_index as i32, name: None, ns: None,
+                    property: false, resolved: Some(name),
+                }, Some(src), ls, prec::PRIMARY, None);
+                stack.push(local);
+                return Ok(());
+            }
+            let raw = {
                 // A private namespace URI is not an AS3 expression. Only
-                // shorten a binding owned by the current class itself.
-                let private = ctx.abc.pool.multiname(mn_index)
+                // shorten bindings owned by the class or its script.
+                let non_public = ctx.abc.pool.multiname(mn_index)
                     .and_then(|mn| ctx.abc.pool.namespace(mn.ns))
-                    .is_some_and(|ns| ns.kind == ns_kind::PRIVATE);
-                if private && ctx.class_index >= 0 && ctx.abc.classes.get(ctx.class_index as usize)
+                    .is_some_and(|ns| matches!(ns.kind, ns_kind::PRIVATE | ns_kind::PACKAGE_INTERNAL | ns_kind::NAMESPACE | ns_kind::EXPLICIT));
+                if ctx.is_script_helper(mn_index) || non_public && ctx.class_index >= 0 && ctx.abc.classes.get(ctx.class_index as usize)
                     .is_some_and(|class| class.traits.iter().any(|t| t.name == mn_index))
                 {
                     ctx.names.get_name(mn_index, None, true, false)
                 } else {
                     ctx.names.get_name_with_ns(mn_index, false).to_raw()
                 }
-            });
+            };
             let builtin_return_type = ty
                 .is_none()
                 .then(|| global_builtin_call_type(&raw))
@@ -2173,6 +2228,55 @@ pub fn translate_insn(
                 prec::PRIMARY,
                 None,
             ));
+        }
+        "prefix_decrement" | "prefix_increment" => {
+            let op = if name=="prefix_decrement" {item::UnOp::PreDecrement} else {item::UnOp::PreIncrement};
+            let value=stack.pop();
+            stack.push(item::mk(K::UnaryOp {op,ty:Some(behav::type_int())},
+                Some(src),ls,prec::UNARY,Some(value)));
+        }
+        "getdescendants" => {
+            let multiname = resolve_multiname(ctx, true, stack, output, ops[0] as u32, src);
+            let object = stack.pop();
+            stack.push(item::mk(K::GetDescendants {
+                object, multiname, opened_namespaces: Vec::new(), name_str: None,
+            }, Some(src), ls, prec::PRIMARY, None));
+        }
+        // Internal operation emitted only for a verified XMLList filter loop.
+        "xml_filter_result" | "xml_filter_eq" | "xml_filter_ne" | "xml_filter_and"
+        | "xml_filter_inc" | "xml_filter_assign" => {
+            let expression = if name == "xml_filter_result" {
+                stack.pop()
+            } else if name == "xml_filter_inc" {
+                let result = stack.pop();
+                let inc = item::mk(K::UnaryOp { op: item::UnOp::PreIncrement, ty: None },
+                    Some(src), ls, prec::UNARY, Some(stack.pop()));
+                item::mk(K::CommaExpression { commands: vec![inc, result] },
+                    Some(src), ls, prec::COMMA, None)
+            } else if name == "xml_filter_assign" {
+                let value = stack.pop();
+                let receiver = stack.pop();
+                let K::FindProperty { prop } = &receiver.borrow().k else {
+                    return Err("missing XML assignment receiver".into());
+                };
+                item::mk(K::SetProperty {
+                    object: None, prop: prop.clone(), declaration: None,
+                    compound_value: None, compound_operator: None,
+                    ty: None, call_ty: None, is_static: false,
+                }, Some(src), ls, prec::ASSIGNMENT, Some(value))
+            } else {
+                let right = stack.pop();
+                let left = stack.pop();
+                let op = match name {
+                    "xml_filter_eq" => item::BinOp::Eq,
+                    "xml_filter_and" => item::BinOp::And,
+                    _ => item::BinOp::Neq,
+                };
+                binop(op, src, ls, left, right)
+            };
+            let collection = stack.pop();
+            stack.push(item::mk(K::Filter { collection, expression },
+                Some(src), ls, prec::PRIMARY, None));
         }
         "getproperty" => {
             let mn_index = ops[0] as u32;
@@ -2369,6 +2473,29 @@ pub fn translate_insn(
                     obj = value_of(&obj);
                 }
             }
+            // Retain the ABC's namespace for a lexical call to a known
+            // class (an AS3 cast). File-level import folding may shorten it
+            // later, but only after ruling out competing wildcard classes.
+            if name == "callproperty" {
+                let found = item::through_duplicate(&obj);
+                let lexical_class = matches!(&found.borrow().k,
+                    K::FindProperty { prop } if matches!(&prop.borrow().k,
+                        K::FullMultiname { mn, name: None, ns: None, .. } if *mn == mn_index as i32));
+                if lexical_class && ctx.abc.pool.multiname(mn_index).is_some_and(|qname|
+                    qname.kind == mn_kind::QNAME &&
+                        ctx.abc.pool.namespace(qname.ns).is_some_and(|ns| ns.kind == ns_kind::PACKAGE)
+                ) {
+                    let qualified = ctx.names.get_name_with_ns(mn_index, false).to_raw();
+                    if qualified.contains('.') && ctx.abc.instances.iter().any(|instance|
+                        instance.name == mn_index
+                            || ctx.names.get_name_with_ns(instance.name, false).to_raw() == qualified
+                    ) {
+                        if let K::FullMultiname { resolved, .. } = &mut mn.borrow_mut().k {
+                            *resolved = Some(qualified);
+                        }
+                    }
+                }
+            }
             let mut args = args;
             coerce_call_arguments(ctx, &obj, mn_index, &mut args);
             let (_, ty, call_ty) = resolve_property_type(ctx, &obj, mn_index);
@@ -2502,11 +2629,20 @@ pub fn translate_insn(
                 None,
             ));
         }
+        "literal_package_constructor" => {
+            let mn = ctx.abc.pool.multiname(ops[0] as u32).ok_or("missing constructor multiname")?;
+            let ns = ctx.names.simple_ns_name(mn).ok_or("missing constructor package")?;
+            let name = ctx.abc.pool.string(ops[1] as u32).ok_or("missing constructor name")?;
+            let object = behav::type_of_chain(ns.add(name,""));
+            stack.push(item::mk(K::Construct {object, args:Vec::new()},Some(src),ls,prec::PRIMARY,None));
+        }
         "constructprop" => {
             let mn_index = ops[0] as u32;
             let args = pop_args(stack, ops[1] as usize);
             let obj = stack.pop();
-            let ty = ctx.multiname_to_type(mn_index);
+            let ty = if matches!(obj.borrow().k, K::This { .. }) {
+                resolve_multiname(ctx, true, stack, output, mn_index, src)
+            } else { ctx.multiname_to_type(mn_index) };
             let mut args = args;
             let class = ctx.names.get_name_with_ns(mn_index, false).to_raw();
             if let Some(params) = ctx.player_traits.constructor_params(&class) {
@@ -2770,7 +2906,7 @@ pub fn translate_insn(
             let p = prec_of(&v);
             stack.push(item::mk(K::Coerce { ty }, Some(src), ls, p, Some(v)));
         }
-        "convert_i" | "convert_d" | "convert_b" | "convert_s" | "convert_u" | "convert_o" => {
+        "convert_f" | "convert_i" | "convert_d" | "convert_b" | "convert_s" | "convert_u" | "convert_o" => {
             let v = stack.pop();
             let ty = target_type_for(name, ctx, 0);
             let p = prec_of(&v);
@@ -3188,6 +3324,11 @@ pub fn translate_insn(
                 None,
             ));
         }
+        "pushfloat" => {
+            let v = ctx.abc.pool.float(ops[0] as u32)
+                .ok_or_else(|| format!("invalid float index {}", ops[0]))?;
+            stack.push(item::mk(K::Float(v), Some(src), ls, prec::PRIMARY, None));
+        }
         "pushdouble" => {
             let v = ctx.abc.pool.double(ops[0] as u32).unwrap_or(f64::NAN);
             stack.push(item::mk(K::Double(v), Some(src), ls, prec::PRIMARY, None));
@@ -3208,6 +3349,8 @@ pub fn translate_insn(
         "pushnamespace" => stack.push(item::mk(
             K::NameSpace {
                 ns_index: ops[0] as i32,
+                uri: ctx.abc.pool.namespace(ops[0] as u32)
+                    .and_then(|ns| ctx.abc.pool.string(ns.name)).map(str::to_owned),
             },
             Some(src),
             ls,

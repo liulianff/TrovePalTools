@@ -332,6 +332,7 @@ pub enum K {
     /// `NameSpaceAVM2Item`.
     NameSpace {
         ns_index: i32,
+        uri: Option<String>,
     },
     /// `FullMultinameAVM2Item`.
     FullMultiname {

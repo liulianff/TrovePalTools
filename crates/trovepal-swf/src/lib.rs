@@ -813,8 +813,23 @@ impl Document {
                 format!("{stem} ({i})")
             });
             if !dest.exists() {
-                fs::rename(root, &dest).map_err(err)?;
-                return Ok(dest);
+                // Windows can briefly hold open handles on newly written
+                // directories. Retry only the atomic publication step.
+                for attempt in 0..=5 {
+                    match fs::rename(root, &dest) {
+                        Ok(()) => return Ok(dest),
+                        Err(e) if cfg!(windows)
+                            && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+                            && attempt < 5 && root.is_dir() && !dest.exists() =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => break,
+                        Err(e) => return Err(format!(
+                            "Cannot publish {} to {}: {e}", root.display(), dest.display()
+                        )),
+                    }
+                }
             }
         }
         Err("Too many existing exports".into())

@@ -111,6 +111,9 @@ impl Layout {
                     }
                 }
             }
+            if engine == As3Engine::Fd && file_private_function(abc, script).is_some() {
+                continue;
+            }
             if let Some(path) = script_source_path(abc, script) {
                 add(i, path, false);
             }
@@ -167,6 +170,110 @@ pub(super) fn resolve_movie_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn private_function_fixture() -> Abc {
+        use swfdec_abc::model::*;
+        let method = |ret| MethodInfo {
+            params: vec![], return_type: ret, name: 0, flags: 0,
+            options: vec![], param_names: vec![],
+        };
+        let body = |method, code| MethodBody {
+            method, code, max_stack: 3, local_count: 1, init_scope_depth: 0,
+            max_scope_depth: 2, exceptions: vec![], traits: vec![],
+        };
+        let qname = |name, ns| Multiname {
+            name, ns, kind: mn_kind::QNAME, ns_set: 0, qname: 0, params: vec![],
+        };
+        let trait_ = |name, kind, data| Trait { name, kind, data, metadata: vec![] };
+        Abc {
+            pool: ConstantPool {
+                strings: ["p", "C", "Object", "FilePrivateNS:C", "hidden", "void"]
+                    .into_iter().map(str::to_owned).collect(),
+                namespaces: vec![
+                    Namespace { kind: ns_kind::PACKAGE, name: 1 },
+                    Namespace { kind: ns_kind::PACKAGE, name: 0 },
+                    Namespace { kind: ns_kind::PRIVATE, name: 4 },
+                ],
+                multinames: vec![qname(2, 1), qname(3, 2), qname(5, 3), qname(6, 2)],
+                ..Default::default()
+            },
+            instances: vec![InstanceInfo { name: 1, super_index: 2, flags: 1,
+                protected_ns: 0, interfaces: vec![], iinit: 1, traits: vec![] }],
+            classes: vec![ClassInfo { cinit: 2, traits: vec![] }],
+            scripts: vec![ScriptInfo { init: 0, traits: vec![
+                trait_(1, trait_kind::CLASS, TraitData::Class { slot_id: 1, class_info: 0 }),
+                trait_(3, trait_kind::SLOT, TraitData::Slot { slot_id: 2, type_index: 0,
+                    value_index: 0, value_kind: 0 }),
+            ] }],
+            methods: vec![method(0), method(0), method(0), method(4)],
+            bodies: vec![
+                body(0, vec![0xd0, 0x30, 0x65, 0, 0x60, 2, 0x2a, 0x30, 0x58, 0,
+                    0x1d, 0x68, 1, 0x64, 0x40, 3, 0x61, 3, 0x47]),
+                body(1, vec![0xd0, 0x30, 0xd0, 0x49, 0, 0x60, 3, 0x64, 0x41, 0, 0x47]),
+                body(2, vec![0xd0, 0x30, 0x47]),
+                body(3, vec![0xd0, 0x30, 0x47]),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn file_private_function_stays_with_owned_class() {
+        let abc = private_function_fixture();
+        assert!(file_private_function(&abc, &abc.scripts[0]).is_some());
+        assert_eq!(source_paths(&abc, As3Engine::Fd), ["p/C.as"]);
+        let export = fd_class::render_abc_fd(&abc, &PlayerTraits::new());
+        assert_eq!(export.files.len(), 1);
+        let (_, source) = &export.files[0];
+        assert!(source.contains("hidden();"), "{source}");
+        assert!(source.contains("function hidden():void"), "{source}");
+        assert!(!source.contains("FilePrivateNS:"));
+        assert!(export.diagnostics.is_empty(), "{}", export.diagnostics);
+        let render = |path: &str| fd_class::render_abc_fd_filtered(&abc, &PlayerTraits::new(),
+            &Default::default(), &Default::default(), None, &Default::default(),
+            Some(&|out| out == path));
+        assert_eq!(render("p/C.as").files, export.files);
+        assert!(render("FilePrivateNS_003aC/hidden.as").files.is_empty());
+    }
+
+    #[test]
+    fn file_private_function_rejects_ambiguous_bindings() {
+        use swfdec_abc::model::{mn_kind, ns_kind, Multiname, NsSet, Trait, TraitData};
+        let rejects = |abc: Abc| {
+            assert!(file_private_function(&abc, &abc.scripts[0]).is_none());
+            assert_eq!(source_paths(&abc, As3Engine::Fd).len(), 2);
+        };
+        let fixture = private_function_fixture();
+        let mut public = fixture.clone();
+        public.pool.namespaces[2].kind = ns_kind::PACKAGE;
+        rejects(public);
+        let mut capture = fixture.clone();
+        capture.bodies[3].code.splice(2..2, [0x67, 0, 0x29]);
+        rejects(capture);
+        let mut reassigned = fixture.clone();
+        reassigned.bodies[0].code.splice(18..18, [0x64, 0x20, 0x61, 3]);
+        rejects(reassigned);
+        let mut other_context = fixture.clone();
+        let mut foreign = fixture.bodies[1].clone();
+        foreign.method = 4;
+        other_context.bodies.push(foreign);
+        rejects(other_context);
+        let mut ambiguous = fixture.clone();
+        ambiguous.pool.ns_sets.push(NsSet { ns: vec![3, 1] });
+        ambiguous.pool.multinames.push(Multiname { kind: mn_kind::MULTINAME, name: 5,
+            ns: 0, ns_set: 1, qname: 0, params: vec![] });
+        rejects(ambiguous);
+        let mut local = fixture.clone();
+        local.bodies[1].local_count = 2;
+        rejects(local);
+        let mut param = fixture.clone();
+        param.methods[1].params.push(4);
+        rejects(param);
+        let mut shadow = fixture;
+        shadow.instances[0].traits.push(Trait { name: 3, kind: trait_kind::METHOD,
+            data: TraitData::Method { disp_id: 0, method_info: 3 }, metadata: vec![] });
+        rejects(shadow);
+    }
+
     #[test]
     fn conflicts_reserve_generated_names_and_keep_case() {
         let mut paths = Paths::default();

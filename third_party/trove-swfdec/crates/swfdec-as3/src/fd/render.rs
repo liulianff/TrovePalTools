@@ -48,6 +48,7 @@ pub struct RenderCtx {
     /// Fixed Adobe Flex QName indices whose lexical writes may explicitly use
     /// the mx_internal namespace imported by the class shell.
     pub mx_internal_qnames: std::sync::Arc<std::collections::HashSet<i32>>,
+    pub file_private_getlex: Option<(i32, String)>,
     /// Decompiled bodies for anonymous `newfunction` items, keyed by ABC method index.
     pub functions: std::collections::HashMap<i32, FunctionRender>,
     /// `abc != null` marker for the implicit-coerce rules.
@@ -75,6 +76,7 @@ impl Default for RenderCtx {
             getlex_visible_static_owners: std::collections::HashSet::new(),
             namespace_aliases: std::collections::HashMap::new(),
             mx_internal_qnames: Default::default(),
+            file_private_getlex: None,
             functions: std::collections::HashMap::new(),
             is_as3: true,
         }
@@ -274,7 +276,11 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
             w.append(&ecma::number_to_string(*v));
         }
         K::Float(v) => {
-            w.append(&ecma::number_to_string(*v as f64));
+            if v.is_finite() {
+                w.append(&format!("{v}f"));
+            } else {
+                w.append(&format!("float({})", ecma::number_to_string(*v as f64)));
+            }
         }
         K::Float4(v) => {
             w.append(&format!(
@@ -630,8 +636,18 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
                 w.append("§§multiname");
             }
         }
-        K::NameSpace { .. } => {
-            w.append("§§namespace");
+        K::NameSpace { uri, .. } => {
+            if let Some(uri) = uri {
+                if let Some(alias) = ctx.namespace_aliases.get(uri) {
+                    w.append(alias);
+                } else {
+                    w.append("new Namespace(\"");
+                    w.append(&escape_action_script_string(uri));
+                    w.append("\")");
+                }
+            } else {
+                w.append("§§namespace");
+            }
         }
         K::FindProperty { prop } => {
             append_to(w, prop, ctx)?;
@@ -642,7 +658,18 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
         K::Exception { name, .. } => {
             w.append(name);
         }
-        K::GetLex { raw, .. } => {
+        K::GetLex { property_name, raw, .. } => {
+            if let Some((qname, name)) = &ctx.file_private_getlex {
+                if property_name == qname {
+                    w.append(name);
+                    return Ok(());
+                }
+            }
+            // The file-level import binds the namespace, not its package.
+            if raw == "mx.core.mx_internal" && !ctx.mx_internal_qnames.is_empty() {
+                w.append("mx_internal");
+                return Ok(());
+            }
             let qualified = ctx
                 .getlex_static_owners
                 .get(raw)
@@ -760,7 +787,10 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
         K::GetDescendants {
             object, multiname, ..
         } => {
+            let parens = object.borrow().precedence > item::prec::PRIMARY;
+            if parens { w.append("("); }
             append_to(w, object, ctx)?;
+            if parens { w.append(")"); }
             w.append("..");
             append_to(w, multiname, ctx)?;
         }
@@ -898,6 +928,7 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
             w.append(")");
         }
         K::Construct { object, args } => {
+            if append_xml_literal(w, object, args, ctx)? { return Ok(()); }
             w.append("new ");
             append_to(w, object, ctx)?;
             w.space_before_call_parenthesis(args.len());
@@ -912,6 +943,7 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
             is_static,
             ..
         } => {
+            if append_xml_literal(w, prop, args, ctx)? { return Ok(()); }
             w.append("new ");
             format_property(w, Some(object), prop, ctx, *is_static)?;
             w.space_before_call_parenthesis(args.len());
@@ -993,6 +1025,7 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
                     getlex_static_owners: ctx.getlex_static_owners.clone(),
                     getlex_visible_static_owners: ctx.getlex_visible_static_owners.clone(),
                     namespace_aliases: ctx.namespace_aliases.clone(),
+                    file_private_getlex: None,
                     mx_internal_qnames: ctx.mx_internal_qnames.clone(),
                     functions: ctx.functions.clone(),
                     is_as3: ctx.is_as3,
@@ -1047,7 +1080,14 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
         }
         K::Convert { ty } => {
             if let Some(v) = k.value.clone() {
-                if display_primitive_coerce(&v, ty) {
+                let display = if super::behav::type_equals(ty, &super::behav::type_string()) {
+                    // convert_s stringifies null and undefined, unlike coerce_s.
+                    // A statically String value can still be null.
+                    !matches!(&v.borrow().k, K::Str { .. })
+                } else {
+                    display_primitive_coerce(&v, ty)
+                };
+                if display {
                     append_to(w, ty, ctx)?;
                     w.append("(");
                     append_to(w, &v, ctx)?;
@@ -1354,6 +1394,12 @@ fn display_primitive_coerce(value: &It, ty: &It) -> bool {
 pub(crate) fn set_type_coerce_value(value: &It, target: &It) -> It {
     let inner = {
         let value_borrow = value.borrow();
+        if matches!(&value_borrow.k, K::Convert { ty }
+            if super::behav::type_equals(ty, &super::behav::type_string()))
+        {
+            // Typed stores do not imply convert_s for an unbounded operand.
+            return value.clone();
+        }
         if !matches!(value_borrow.k, K::Coerce { .. } | K::Convert { .. }) {
             return value.clone();
         }
@@ -1427,6 +1473,63 @@ fn is_dimension_property_read(value: &It) -> bool {
             ..
         } if matches!(name.rsplit('.').next(), Some("width" | "height"))
     )
+}
+
+// ConstructIns.walkXML + XMLAVM2Item.appendTo. Keep ordinary string
+// constructors intact unless escape instructions identify interpolation.
+fn append_xml_literal(
+    w: &mut Writer, target: &It, args: &[It], ctx: &RenderCtx,
+) -> Result<bool, RenderError> {
+    let [arg] = args else { return Ok(false) };
+    let is_xml = |it: &It| matches!(&it.borrow().k,
+        K::FullMultiname { resolved: Some(name), name: None, ns: None, .. } if name == "XML");
+    let constructor = match &target.borrow().k {
+        K::GetLex { raw, .. } => raw == "XML",
+        K::GetProperty { object: Some(obj), prop, .. } =>
+            matches!(obj.borrow().k, K::FindProperty { .. }) && is_xml(prop),
+        _ => is_xml(target),
+    };
+    if !constructor { return Ok(false); }
+    let mut pending = vec![arg.clone()];
+    let mut pieces = Vec::new();
+    let mut interpolated = false;
+    while let Some(it) = pending.pop() {
+        let node = it.borrow();
+        match &node.k {
+            K::BinaryOp { op: BinOp::Add, left, right, .. } => {
+                pending.push(right.clone());
+                pending.push(left.clone());
+            }
+            K::EscapeXElem | K::EscapeXAttr => {
+                if node.value.is_none() { return Ok(false); }
+                interpolated = true;
+                pieces.push(it.clone());
+            }
+            _ => pieces.push(it.clone()),
+        }
+    }
+    if !interpolated || !matches!(&pieces[0].borrow().k, K::Str { value, .. } if value.starts_with('<')) {
+        return Ok(false);
+    }
+    let attr = |i| pieces.get(i).is_some_and(|it: &It| matches!(it.borrow().k, K::EscapeXAttr));
+    for (i, part) in pieces.iter().enumerate() {
+        let node = part.borrow();
+        if let K::Str { value, .. } = &node.k {
+            let mut text = value.as_str();
+            if i>0 && attr(i-1) { text = text.strip_prefix('"').unwrap_or(text); }
+            if attr(i+1) { text = text.strip_suffix('"').unwrap_or(text); }
+            w.append(text);
+        } else {
+            let value = match node.k {
+                K::EscapeXElem | K::EscapeXAttr => node.value.as_ref().unwrap(),
+                _ => part,
+            };
+            w.append("{");
+            append_to(w, value, ctx)?;
+            w.append("}");
+        }
+    }
+    Ok(true)
 }
 
 fn append_args(w: &mut Writer, args: &[It], ctx: &RenderCtx) -> Result<(), RenderError> {
@@ -1885,7 +1988,12 @@ fn append_statement_with_following(
                 append_to(w, &expr, ctx)?;
             }
             w.append(")");
-            append_block_with_following(w, &if_branch, ctx, following, loop_carried_reads)?;
+            // AS3 var declarations are function scoped. A register first
+            // assigned in the true arm can be reused in the false arm even
+            // when the two assignments have disjoint bytecode lifetimes.
+            let mut sibling_reads = loop_carried_reads.to_vec();
+            sibling_reads.extend(else_branch.iter().cloned());
+            append_block_with_following(w, &if_branch, ctx, following, &sibling_reads)?;
             if !else_branch.is_empty() {
                 let else_if =
                     else_branch.len() == 1 && matches!(&else_branch[0].borrow().k, K::If { .. });
@@ -2961,6 +3069,52 @@ mod try_render_tests {
         assert_eq!(
             body_to_source(&[explicit], &ctx).unwrap(),
             "   Object(_loc1_);\r\n"
+        );
+    }
+
+    #[test]
+    fn explicit_string_conversion_preserves_unknown_and_nullable_values() {
+        let make = |kind, value| item::mk(kind, None, None, item::prec::PRIMARY, value);
+        let ty = super::super::behav::type_string();
+        let ctx = RenderCtx::default();
+        let local = |ty| {
+            make(
+                K::LocalReg {
+                    reg: 1,
+                    computed_value: None,
+                    ty: Some(ty),
+                    computed_result: None,
+                    is_ct: false,
+                },
+                None,
+            )
+        };
+        let convert = |value| make(K::Convert { ty: ty.clone() }, Some(value));
+
+        for source in [super::super::behav::type_object(), ty.clone()] {
+            assert_eq!(
+                body_to_source(&[convert(local(source))], &ctx).unwrap(),
+                "   String(_loc1_);\r\n"
+            );
+        }
+
+        let unbounded = convert(local(make(K::UnboundedType, None)));
+        assert!(Rc::ptr_eq(&set_type_coerce_value(&unbounded, &ty), &unbounded));
+        assert_eq!(
+            body_to_source(&[unbounded], &ctx).unwrap(),
+            "   String(_loc1_);\r\n"
+        );
+
+        let null = make(K::Null, None);
+        let explicit = convert(null.clone());
+        let implicit = make(K::Coerce { ty: ty.clone() }, Some(null));
+        assert_eq!(body_to_source(&[explicit], &ctx).unwrap(), "   String(null);\r\n");
+        assert_eq!(body_to_source(&[implicit], &ctx).unwrap(), "   null;\r\n");
+
+        let literal = make(K::Str { value: "hello".into(), number_value: None }, None);
+        assert_eq!(
+            body_to_source(&[convert(literal)], &ctx).unwrap(),
+            "   \"hello\";\r\n"
         );
     }
 
