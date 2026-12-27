@@ -619,6 +619,9 @@ fn qname_parts(abc: &Abc, mn_index: u32) -> (String, String) {
     (pkg, name)
 }
 
+#[path = "flex_states.rs"]
+mod flex_states;
+
 fn render_class_metadata(abc: &Abc, instance_ix: usize) -> Vec<String> {
     let metadata = abc
         .scripts
@@ -1995,7 +1998,15 @@ fn render_class_with(
         body.push_str(&annotation);
         body.push('\n');
     }
-    body.push_str(&render_class_metadata(abc, instance_ix).concat());
+    let metadata = render_class_metadata(abc, instance_ix);
+    if metadata.iter().any(|m| m.starts_with("   [HostComponent("))
+        && !metadata.iter().any(|m| m.starts_with("   [States(") || m == "   [States]\n")
+    {
+        if let Some(states) = flex_states::annotation(abc, inst.iinit) {
+            body.push_str(&states);
+        }
+    }
+    body.push_str(&metadata.concat());
     body.push_str(&format!(
         "   {visibility}{final_kw}{dynamic_kw}{kind_word} {name}{extends}{impls}\n   {{\n      \n"
     ));
@@ -2275,31 +2286,12 @@ fn render_class_with(
     if needs_mx_import {
         import_deps.insert("mx.core.mx_internal".into());
     }
+    prepend_class_namespaces(&mut body, has_proxy, has_mx);
     let source = fold_imports(
         &body, &pkg, &name, all_classes, &wildcards, &import_deps, !legacy_initializers,
     );
-    let source = if has_proxy {
-        let mut s = source;
-        if let Some(pos) = s.find("   [").or_else(||s.find("   public ")) {
-            s.insert_str(pos, "   use namespace flash_proxy;\n\n");
-        }
-        s
-    } else { source };
     let source = if has_mx {
-        let mut s2 = replace_namespace_qualifier(&source, "mx_internal");
-        let insert_at = s2.match_indices("public ").find_map(|(pos, _)| {
-            let line_start = s2[..pos].rfind('\n').map_or(0, |newline| newline + 1);
-            (&s2[line_start..pos] == "   ").then_some(line_start)
-        });
-        if let Some(pos) = insert_at {
-            s2.insert_str(
-                pos,
-                "   use namespace mx_internal;
-   
-",
-            );
-        }
-        s2
+        replace_namespace_qualifier(&source, "mx_internal")
     } else {
         source
     };
@@ -2319,6 +2311,31 @@ fn render_class_with(
     out.push_str(&source);
     out.push_str("}\n\n");
     Ok(out)
+}
+
+// FFDec Trait emits namespace directives before TraitClass writes SWF
+// and trait metadata. Keep the entire annotation block next to its owner,
+// regardless of visibility or the presence of metadata on later members.
+fn prepend_class_namespaces(body: &mut String, proxy: bool, mx: bool) {
+    let directives = match (proxy, mx) {
+        (false, false) => return,
+        (true, false) => "   use namespace flash_proxy;\n   \n",
+        (false, true) => "   use namespace mx_internal;\n   \n",
+        (true, true) => "   use namespace flash_proxy;\n   use namespace mx_internal;\n   \n",
+    };
+    body.insert_str(0, directives);
+}
+
+#[test]
+fn namespaces_precede_all_class_metadata_and_leave_member_metadata_in_place() {
+    let class = "   [SWF(width=\"100\")]\n   [Style(name=\"color\")]\n   internal class C\n   {\n      [Bindable]\n      public var x:int;\n   }";
+    for (proxy, mx) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut body = class.to_owned();
+        prepend_class_namespaces(&mut body, proxy, mx);
+        let prefix = body.strip_suffix(class).unwrap();
+        assert_eq!(prefix.matches("use namespace mx_internal;").count(), mx as usize);
+        assert_eq!(prefix.matches("use namespace flash_proxy;").count(), proxy as usize);
+    }
 }
 
 /// Once `use namespace mx_internal` is emitted, references whose qualifier

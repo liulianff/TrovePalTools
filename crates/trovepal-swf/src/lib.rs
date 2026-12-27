@@ -795,8 +795,12 @@ impl Document {
             };
             let mut seen = HashSet::new();
             let split = matches!(output, Output::ByDoAbc);
+            let mut packages = doabc::PackageDirs::default();
             let diagnostics = self.render(one, split, |tag, path, text| {
                 safe(path)?;
+                if matches!(output, Output::ByDoAbc | Output::All) {
+                    packages.collect(tag, &text);
+                }
                 let relative = if split {
                     format!("{}/{path}", doabc::source_root(tag))
                 } else {
@@ -815,8 +819,9 @@ impl Document {
             if seen.len() != one.map_or(self.files.len(), |_| 1) {
                 return Err("Incomplete AS3 export".into());
             }
+            let dirs = packages.create(root, &self.abcs, split)?;
             if split {
-                self.write_doabc_manifest(root)?;
+                self.write_doabc_manifest(root, &dirs)?;
             }
             if !diagnostics.is_empty() {
                 fs::write(root.join("as3-fd-diagnostics.txt"), diagnostics).map_err(err)?

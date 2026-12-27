@@ -1,14 +1,95 @@
 use super::{code, err, read_cstr, Document, Engine, Result};
 use serde_json::json;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+use swfdec_abc::Abc;
+use swfdec_as3::classgen::{multiname_import_kind, ImportKind};
 
 pub(super) fn source_root(tag: usize) -> String {
     // Names may be empty, repeated or unsafe as filesystem components.
     format!("doabc/{tag:06}/src")
 }
 
+// Compc resolves wildcard imports against package directories on the source
+// path. A namespace set can mention a package without referencing any class
+// in it. Keep the import and its lookup semantics without inventing a class.
+#[derive(Default)]
+pub(super) struct PackageDirs(BTreeMap<usize, BTreeSet<String>>);
+
+impl PackageDirs {
+    pub(super) fn collect(&mut self, tag: usize, text: &str) {
+        for line in text
+            .lines()
+            .skip(2)
+            .map(str::trim)
+            .take_while(|l| l.starts_with("import "))
+        {
+            if let Some(pkg) = line
+                .strip_prefix("import ")
+                .and_then(|s| s.strip_suffix(".*;"))
+            {
+                // Player packages are supplied by playerglobal.
+                if pkg == "flash" || pkg.starts_with("flash.") || pkg.starts_with("__AS3__.") {
+                    continue;
+                }
+                if pkg.split('.').all(|s| {
+                    !s.is_empty()
+                        && s.chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                }) {
+                    self.0.entry(tag).or_default().insert(pkg.into());
+                }
+            }
+        }
+    }
+
+    pub(super) fn create(
+        mut self,
+        project: &Path,
+        abcs: &[(usize, Abc)],
+        split: bool,
+    ) -> Result<BTreeMap<usize, Vec<String>>> {
+        let mut dirs = BTreeMap::new();
+        for (tag, abc) in abcs {
+            let Some(mut imports) = self.0.remove(tag) else {
+                continue;
+            };
+            let mut wildcard = BTreeSet::new();
+            for index in 1..=abc.pool.multinames.len() {
+                match multiname_import_kind(abc, index as u32) {
+                    ImportKind::Explicit(pkg, _) => {
+                        imports.remove(&pkg);
+                    }
+                    ImportKind::Wildcards(pkgs) => wildcard.extend(pkgs),
+                }
+            }
+            let root = if split {
+                project.join(source_root(*tag))
+            } else {
+                project.to_owned()
+            };
+            for pkg in imports.intersection(&wildcard) {
+                let path = pkg.replace('.', "/");
+                if super::safe(&path).is_err() || root.join(&path).is_dir() {
+                    continue;
+                }
+                fs::create_dir_all(root.join(&path)).map_err(err)?;
+                dirs.entry(*tag).or_insert_with(Vec::new).push(path);
+            }
+        }
+        Ok(dirs)
+    }
+}
+
 impl Document {
-    pub(super) fn write_doabc_manifest(&self, project: &Path) -> Result<()> {
+    pub(super) fn write_doabc_manifest(
+        &self,
+        project: &Path,
+        dirs: &BTreeMap<usize, Vec<String>>,
+    ) -> Result<()> {
         let mut by_tag = BTreeMap::new();
         let mut owners = BTreeMap::new();
         for file in &self.files {
@@ -63,6 +144,7 @@ impl Document {
                 "name": name,
                 "sourceRoot": root,
                 "files": files,
+                "packageDirs": dirs.get(index).map(Vec::as_slice).unwrap_or_default(),
                 "originalPaths": original_paths,
             }));
         }
