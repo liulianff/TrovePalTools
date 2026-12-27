@@ -52,7 +52,7 @@ const MF_SEPARATOR: u32 = 0x0800;
 const LR_DEFAULTCOLOR: u32 = 0x0000;
 
 /// 托盘图标内嵌字节（与安装器同一个 ico）。
-const TRAY_ICON: &[u8] = include_bytes!("../assets/tray.ico");
+const TRAY_ICON: &[u8] = include_bytes!("../../assets/tray.ico");
 
 /// 托盘菜单 / 点击产生的事件。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

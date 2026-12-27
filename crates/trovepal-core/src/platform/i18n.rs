@@ -20,8 +20,8 @@ use serde::Serialize;
 use crate::appdata;
 
 /// 内嵌语言包(与 1.0.2 的 go:embed 内容一致)
-const EMBEDDED_ZH_HANS: &str = include_str!("../locales/zh-Hans.json");
-const EMBEDDED_EN: &str = include_str!("../locales/en.json");
+const EMBEDDED_ZH_HANS: &str = include_str!("../../locales/zh-Hans.json");
+const EMBEDDED_EN: &str = include_str!("../../locales/en.json");
 
 /// 兜底基础语言(始终内嵌,不依赖磁盘文件)
 pub const BASE_LANG: &str = "zh-Hans";

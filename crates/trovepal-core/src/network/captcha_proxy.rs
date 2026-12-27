@@ -1,7 +1,7 @@
 //! 网站 Google reCAPTCHA 加速：本地 CA + `127.0.0.1:443` HTTPS 反代。
 //!
 //! 背景：`trovesaurus.com` / Glyph 账号页硬编码 `https://www.google.com/recaptcha/api.js`，
-//! 国内直连超时；hosts 指到国内 Google 边缘会 404。可行方案与 S302 一致——
+//! 国内直连超时；hosts 指到国内 Google 边缘会 404。
 //! 本地根证书 + 本地 TLS 终止 + 把 `/recaptcha/*` 用 SNI/Host=`www.recaptcha.net`
 //! 转发到国内 Google 节点。
 //!
