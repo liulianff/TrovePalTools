@@ -5,7 +5,7 @@
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, Div, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    ClipboardItem, Context, Div, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
 use trovepal_core::i18n;
@@ -75,6 +75,7 @@ impl AppShell {
                     .gap(px(12.))
                     .child(self.launch_card(&p, cx))
                     .child(self.service_card(&p, cx))
+                    .child(self.launch_diag_card(&p, cx))
                     .child(self.accounts_card(&p, cx)),
             ))
             .child(div().h(px(8.)));
@@ -83,6 +84,425 @@ impl AppShell {
             .size_full()
             .child(body)
             .child(crate::pages::page_scrollbar(&self.page_scroll, "launch-sb"))
+    }
+
+    /// 启动与反作弊（XIGNCODE3）一键自检卡片（无需安装 Procmon64.exe）。
+    fn launch_diag_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        use trovepal_core::launch_diag::LaunchCheckStatus;
+
+        let report = self.launch_diag_report.as_ref();
+        let etw = self.launch_etw_result.as_ref();
+        let verify = self.launch_verify_result.as_ref();
+        let copy_parts: Vec<String> = [
+            report.map(|r| r.to_report_text()),
+            etw.map(|e| e.to_report_text()),
+            verify.map(|v| v.to_report_text()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let copy_text = (!copy_parts.is_empty()).then(|| copy_parts.join("\n"));
+        let has_any = copy_text.is_some();
+        let header_actions = h_flex()
+            .items_center()
+            .gap(px(6.))
+            .child(if self.launch_etw_busy {
+                widgets::button("launch-etw-stop")
+                    .small()
+                    .danger()
+                    .icon("trash")
+                    .label("停止抓拍")
+                    .render(p)
+                    .on_click(cx.listener(|this, _, _, cx| this.launch_etw_stop(cx)))
+            } else {
+                widgets::button("launch-etw-run")
+                    .small()
+                    .icon("spark")
+                    .label("实时抓拍启动过程")
+                    .render(p)
+                    .on_click(cx.listener(|this, _, _, cx| this.launch_etw_capture_bg(cx)))
+            })
+            .child(
+                widgets::button("launch-diag-run")
+                    .small()
+                    .primary()
+                    .icon("refresh")
+                    .label(if self.launch_diag_busy {
+                        "检测中..."
+                    } else if report.is_some() {
+                        "重新检测"
+                    } else {
+                        "一键检测"
+                    })
+                    .busy(self.launch_diag_busy)
+                    .disabled(self.launch_diag_busy)
+                    .render(p)
+                    .on_click(cx.listener(|this, _, _, cx| this.launch_diag_run_bg(cx))),
+            )
+            .when_some(copy_text, |el, txt| {
+                el.child(widgets::icon_button(
+                    p,
+                    "launch-diag-copy",
+                    "copy",
+                    "复制全部报告",
+                    false,
+                    move |this, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt.clone()));
+                        this.push_toast("已复制全部自检报告", crate::overlay::Tone::Success, cx);
+                    },
+                    cx,
+                ))
+            })
+            .when(has_any && !self.launch_etw_busy && !self.launch_diag_busy, |el| {
+                el.child(widgets::icon_button(
+                    p,
+                    "launch-diag-clear",
+                    "trash",
+                    "清空自检与抓拍记录",
+                    false,
+                    |this, _, cx| this.launch_diag_clear(cx),
+                    cx,
+                ))
+            });
+
+        let mut body = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .py(px(8.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(p.ink3)
+                            .child("遇到点「游玩」没反应或反作弊报错时，先点「一键检测」；仍无法定位时，使用「实时抓拍启动过程」记录启动链路。"),
+                    )
+                    .child(header_actions),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if self.launch_etw_busy { p.sky } else { p.line })
+                    .bg(if self.launch_etw_busy {
+                        p.sky.opacity(0.08)
+                    } else {
+                        p.panel2
+                    })
+                    .text_size(px(11.))
+                    .text_color(if self.launch_etw_busy { p.sky } else { p.ink3 })
+                    .child(if self.launch_etw_busy {
+                        "正在记录中… 请现在切回 Glyph 点击「游玩」；游戏启动或失败退出后会自动停止，也可点右上角「停止抓拍」。"
+                    } else {
+                        "抓拍步骤：① 点「实时抓拍启动过程」并允许管理员授权 → ② 切回 Glyph 点「游玩」 → ③ 自动停止后点「复制报告」发给开发者排查。"
+                    }),
+            );
+
+        if let Some(rep) = report {
+            let mut list = v_flex().w_full().gap(px(6.));
+            for item in &rep.items {
+                let (badge_bg, badge_fg) = match item.status {
+                    LaunchCheckStatus::Ok => (p.good.opacity(0.12), p.good),
+                    LaunchCheckStatus::Warn => (p.warn.opacity(0.12), p.warn),
+                    LaunchCheckStatus::Fail => (p.bad.opacity(0.12), p.bad_text),
+                    LaunchCheckStatus::Info => (p.panel2, p.ink3),
+                };
+                list = list.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.panel2)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(badge_bg)
+                                        .text_size(px(10.))
+                                        .font_weight(widgets::W600)
+                                        .text_color(badge_fg)
+                                        .child(item.status.tag()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(widgets::W600)
+                                        .text_color(p.ink2)
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .text_color(p.ink3)
+                                        .child(item.detail.clone()),
+                                ),
+                        )
+                        .when_some(item.hint.clone(), |el, hint| {
+                            el.child(
+                                div()
+                                    .pl(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(if item.status == LaunchCheckStatus::Fail {
+                                        p.bad_text
+                                    } else {
+                                        p.warn
+                                    })
+                                    .child(format!("建议：{hint}")),
+                            )
+                        }),
+                );
+            }
+            body = body.child(list);
+        }
+
+        if let Some(etw) = etw {
+            let summary = match etw.error.as_deref() {
+                Some(err) => err.to_string(),
+                None => format!(
+                    "启动过程抓拍（{}，耗时 {}s，{}）：共 {} 条相关事件（系统总事件 {}）",
+                    etw.captured_at, etw.duration_secs, etw.stop_reason, etw.matched_events, etw.total_events
+                ),
+            };
+            let etw_copy = etw.to_report_text();
+            let line_count = etw.lines.len();
+            let expanded = self.launch_etw_expanded;
+
+            let mut box_el = v_flex()
+                .w_full()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(p.line)
+                .bg(p.panel2)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_weight(widgets::W600)
+                                .text_color(if etw.error.is_some() { p.warn } else { p.ink2 })
+                                .child(summary),
+                        )
+                        .when(line_count > 0, |el| {
+                            el.child(
+                                widgets::button("launch-etw-toggle")
+                                    .small()
+                                    .quiet()
+                                    .label(if expanded {
+                                        "收起".to_string()
+                                    } else {
+                                        format!("展开 ({line_count})")
+                                    })
+                                    .tip(if expanded {
+                                        "折叠抓拍明细"
+                                    } else {
+                                        "展开抓拍明细（支持鼠标划选复制）"
+                                    })
+                                    .render(p)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.launch_etw_expanded = !this.launch_etw_expanded;
+                                        if this.launch_etw_expanded && this.launch_etw_ta.is_none() {
+                                            this.ensure_launch_etw_ta(window, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(widgets::icon_button(
+                            p,
+                            "launch-etw-copy",
+                            "copy",
+                            "复制抓拍记录",
+                            false,
+                            move |this, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(etw_copy.clone()));
+                                this.push_toast("已复制抓拍记录", crate::overlay::Tone::Success, cx);
+                            },
+                            cx,
+                        )),
+                )
+                .when(!etw.conclusion.is_empty(), |el| {
+                    let is_ok = etw.conclusion.contains("成功启动");
+                    let conclusion_copy = format!("结论：{}", etw.conclusion);
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(10.))
+                            .px(px(9.))
+                            .py(px(6.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(if is_ok {
+                                p.good.opacity(0.28)
+                            } else {
+                                p.bad.opacity(0.28)
+                            })
+                            .bg(if is_ok {
+                                p.good.opacity(0.08)
+                            } else {
+                                p.bad.opacity(0.08)
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(widgets::W600)
+                                    .text_color(if is_ok { p.good } else { p.bad_text })
+                                    .child(conclusion_copy),
+                            )
+                            .when(!is_ok, |row| {
+                                row.child(
+                                    widgets::button("launch-verify-conclusion")
+                                        .small()
+                                        .icon("power")
+                                        .label(if self.launch_verify_busy {
+                                            "验证中..."
+                                        } else {
+                                            "验证能否直接启动"
+                                        })
+                                        .tip("尝试直接启动 Trove_x64.exe（观察 5 秒后自动关闭），验证游戏本体是否完好")
+                                        .busy(self.launch_verify_busy)
+                                        .disabled(self.launch_verify_busy)
+                                        .render(p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.launch_verify_conclusion_bg(cx)
+                                        })),
+                                )
+                            }),
+                    )
+                });
+            if expanded && !etw.lines.is_empty() {
+                let fit_h = (etw.lines.len() as f32 * 18.0 + 16.0).clamp(40.0, 220.0);
+                let viewer: gpui_kit::AnyElement = match &self.launch_etw_ta {
+                    Some(state) => div()
+                        .w_full()
+                        .h(px(fit_h))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.panel)
+                        .child(
+                            gpui_kit::component::input::Editor::new(state)
+                                .readonly(true)
+                                .appearance(false)
+                                .bordered(false)
+                                .text_size(px(11.))
+                                .h_full(),
+                        )
+                        .into_any_element(),
+                    None => {
+                        let mut rows = v_flex()
+                            .w_full()
+                            .gap(px(2.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.line)
+                            .bg(p.panel);
+                        for line in &etw.lines {
+                            rows = rows.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.ink3)
+                                    .child(line.clone()),
+                            );
+                        }
+                        rows.into_any_element()
+                    }
+                };
+                box_el = box_el.child(viewer);
+            }
+            body = body.child(box_el);
+        }
+
+        if let Some(ver) = verify {
+            let ver_copy = ver.to_report_text();
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap(px(4.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if ver.trove_can_start { p.good } else { p.warn })
+                    .bg(p.panel2)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(widgets::W600)
+                                    .text_color(if ver.trove_can_start { p.good } else { p.warn })
+                                    .child(format!(
+                                        "验证结果（{}）| Trove_x64.exe：{} | 近 24h 服务报错：{} 次 | 应用崩溃：{} 次",
+                                        ver.checked_at,
+                                        ver.trove_exit_info,
+                                        ver.service_errors.len(),
+                                        ver.app_crashes.len()
+                                    )),
+                            )
+                            .child(widgets::icon_button(
+                                p,
+                                "launch-verify-copy",
+                                "copy",
+                                "复制验证结果",
+                                false,
+                                move |this, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(ver_copy.clone()));
+                                    this.push_toast("已复制验证结果", crate::overlay::Tone::Success, cx);
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.ink2)
+                            .child(ver.summary.clone()),
+                    ),
+            );
+        }
+
+        self.settings_group(p, "infoCircle", "无法启动游戏自检".to_string(), body)
     }
 
     /// 账号注册与玩家社区入口（浏览器打开）。

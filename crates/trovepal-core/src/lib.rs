@@ -28,6 +28,7 @@ pub mod gamedir;
 pub mod hosts;
 pub mod i18n;
 pub mod launch;
+pub mod launch_diag;
 pub mod legacy_migrate;
 pub mod modcatalog;
 pub mod modconfig;

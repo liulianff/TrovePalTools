@@ -78,6 +78,10 @@ fn main() {
     if let Some(mode) = trovepal_core::captcha_proxy::parse_helper_args() {
         trovepal_core::captcha_proxy::run_helper(mode);
     }
+    // ETW 启动抓拍辅助进程：UAC 拉起后动态抓拍事件写入临时 JSON 即退出，不进入 GUI
+    if let Some((secs, out, stop)) = trovepal_core::launch_diag::parse_etw_helper_args() {
+        trovepal_core::launch_diag::run_etw_helper(secs, &out, stop.as_deref());
+    }
     // 自更新辅助进程：不带 GUI，等父进程退出后替换 exe 并重启
     if let Some(args) = trovepal_core::update_helper::parse_args() {
         trovepal_core::update_helper::run(&args);

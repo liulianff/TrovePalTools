@@ -389,6 +389,24 @@ pub struct AppShell {
     pub(crate) hosts_busy: bool,
     /// 本次会话最近一次探测结果（设置页/主页展示）
     pub(crate) hosts_last: Option<trovepal_core::hosts::Detection>,
+    /// 启动与反作弊自检在途
+    pub(crate) launch_diag_busy: bool,
+    /// 最近一次启动与反作弊自检报告
+    pub(crate) launch_diag_report: Option<trovepal_core::launch_diag::LaunchDiagReport>,
+    /// 动态 ETW 抓拍在途
+    pub(crate) launch_etw_busy: bool,
+    /// ETW 手动停止信号文件路径
+    pub(crate) launch_etw_stop_file: Option<std::path::PathBuf>,
+    /// 最近一次 ETW 抓拍结果
+    pub(crate) launch_etw_result: Option<trovepal_core::launch_diag::EtwCaptureResult>,
+    /// 抓拍明细是否展开
+    pub(crate) launch_etw_expanded: bool,
+    /// 抓拍明细只读文本框（支持鼠标划选与 Ctrl+C 复制）
+    pub(crate) launch_etw_ta: Option<Entity<gpui_kit::base::input::EditorState>>,
+    /// 验证结论在途
+    pub(crate) launch_verify_busy: bool,
+    /// 最近一次验证结论结果
+    pub(crate) launch_verify_result: Option<trovepal_core::launch_diag::VerifyConclusionResult>,
     /// 网站验证码反代：界面状态
     pub(crate) captcha_ui: CaptchaUi,
     /// 用户期望开启（UAC 等待期间保持“启动中”）
@@ -658,6 +676,15 @@ impl AppShell {
             hosts_status: Default::default(),
             hosts_busy: false,
             hosts_last: None,
+            launch_diag_busy: false,
+            launch_diag_report: None,
+            launch_etw_busy: false,
+            launch_etw_stop_file: None,
+            launch_etw_result: None,
+            launch_etw_expanded: false,
+            launch_etw_ta: None,
+            launch_verify_busy: false,
+            launch_verify_result: None,
             captcha_ui: CaptchaUi::Stopped,
             captcha_want_on: false,
             captcha_busy: false,
@@ -764,6 +791,37 @@ impl AppShell {
         // 截图/自测用：TROVEPAL_OPEN_DIAG=1 直接打开错误日志查看器
         if std::env::var("TROVEPAL_OPEN_DIAG").as_deref() == Ok("1") {
             this.open_diag_log(window, cx);
+        }
+
+        // UI 预览用：TROVEPAL_DEMO_LAUNCH_DIAG=1 切到启动页并填入模拟的 0xE0191020 失败结论
+        if std::env::var("TROVEPAL_DEMO_LAUNCH_DIAG").as_deref() == Ok("1") {
+            this.page = Page::Launch;
+            this.launch_etw_result = Some(trovepal_core::launch_diag::EtwCaptureResult {
+                captured_at: "2026-12-27 22:55:00".to_string(),
+                duration_secs: 10,
+                stop_reason: "检测到加载器/反作弊服务已退出，自动停止".to_string(),
+                conclusion: r"C:\Program Files\Common Files\Wellbia.com\xldr_trove_gl.exe 服务以 0xE0191020（Event ID 7023）异常停止，退出后无法拉起游戏 Trove_x64.exe 程序，请验证该问题。".to_string(),
+                total_events: 1842,
+                matched_events: 4,
+                error: None,
+                lines: vec![
+                    "[22:54:51.120] 启动 xldr_Trove_GL_loader_x64.exe".to_string(),
+                    "[22:54:53.405] 启动 xldr_trove_gl.exe（系统服务）".to_string(),
+                    "[22:54:56.812] 退出 xldr_trove_gl.exe（系统服务）".to_string(),
+                    "[22:55:00.198] 退出 xldr_Trove_GL_loader_x64.exe".to_string(),
+                ],
+            });
+            this.launch_verify_result = Some(trovepal_core::launch_diag::VerifyConclusionResult {
+                checked_at: "2026-12-27 22:55:12".to_string(),
+                trove_can_start: true,
+                trove_exit_info: "成功存活超过 5 秒（已自动关闭测试进程）".to_string(),
+                xldr_svc_exists: true,
+                service_errors: vec!["0xE0191020 (3759738912)".to_string(); 6],
+                app_crashes: Vec::new(),
+                summary: "结论成立：Trove_x64.exe 本体可正常启动，而近 24 小时系统日志出现 6 次 xldr_trove_gl 服务报错（0xE0191020 (3759738912) ×6）。问题出在反作弊服务未能拉起游戏，建议将本报告提交给 Gamigo / Trove 客服排查。".to_string(),
+            });
+            this.launch_etw_expanded = true;
+            this.ensure_launch_etw_ta(window, cx);
         }
 
         let new_t0 = std::time::Instant::now();
@@ -3496,6 +3554,173 @@ impl AppShell {
     }
 
     /// 只启动 Glyph，不做任何加速。
+    pub(crate) fn launch_diag_run_bg(&mut self, cx: &mut Context<Self>) {
+        if self.launch_diag_busy {
+            return;
+        }
+        self.launch_diag_busy = true;
+        cx.notify();
+        let svc = Arc::clone(&self.service);
+        let task = cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = svc.game_dir().unwrap_or_default();
+                    trovepal_core::launch_diag::run(&dir)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.launch_diag_busy = false;
+                let msg = if report.has_fail() {
+                    "启动自检发现异常项，请查看下方提示"
+                } else if report.has_warn() {
+                    "启动自检完成，存在可疑警告项"
+                } else {
+                    "启动自检完成，未发现明显异常"
+                };
+                let tone = if report.has_fail() {
+                    crate::overlay::Tone::Danger
+                } else if report.has_warn() {
+                    crate::overlay::Tone::Warn
+                } else {
+                    crate::overlay::Tone::Success
+                };
+                this.launch_diag_report = Some(report);
+                this.push_toast(msg, tone, cx);
+                cx.notify();
+            });
+        });
+        task.detach();
+    }
+
+    pub(crate) fn launch_diag_clear(&mut self, cx: &mut Context<Self>) {
+        self.launch_diag_report = None;
+        self.launch_etw_result = None;
+        self.launch_etw_ta = None;
+        self.launch_etw_expanded = false;
+        self.launch_verify_result = None;
+        self.push_toast("已清空自检与抓拍记录", crate::overlay::Tone::Info, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_launch_etw_ta(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(etw) = &self.launch_etw_result else {
+            self.launch_etw_ta = None;
+            return;
+        };
+        if etw.lines.is_empty() {
+            self.launch_etw_ta = None;
+            return;
+        }
+        let text = etw.lines.join("\n");
+        let state = cx.new(|cx| {
+            let mut st = gpui_kit::base::input::EditorState::new(window, cx).default_value(text);
+            st.set_readonly(true, cx);
+            st.set_soft_wrap(true, window, cx);
+            st
+        });
+        self.launch_etw_ta = Some(state);
+    }
+
+    pub(crate) fn launch_verify_conclusion_bg(&mut self, cx: &mut Context<Self>) {
+        if self.launch_verify_busy {
+            return;
+        }
+        self.launch_verify_busy = true;
+        self.push_toast(
+            "正在验证结论：尝试直接启动 Trove_x64.exe（观察 5 秒后自动关闭）",
+            crate::overlay::Tone::Info,
+            cx,
+        );
+        cx.notify();
+        let svc = Arc::clone(&self.service);
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = svc.game_dir().unwrap_or_default();
+                    trovepal_core::launch_diag::verify_conclusion(&dir)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.launch_verify_busy = false;
+                let tone = if res.trove_can_start {
+                    crate::overlay::Tone::Success
+                } else {
+                    crate::overlay::Tone::Warn
+                };
+                this.push_toast(res.summary.clone(), tone, cx);
+                this.launch_verify_result = Some(res);
+                cx.notify();
+            });
+        });
+        task.detach();
+    }
+
+    pub(crate) fn launch_etw_stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(sf) = &self.launch_etw_stop_file {
+            let _ = std::fs::write(sf, b"stop");
+            self.push_toast("正在停止抓拍并整理结果...", crate::overlay::Tone::Info, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn launch_etw_capture_bg(&mut self, cx: &mut Context<Self>) {
+        if self.launch_etw_busy {
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let stop_file = std::env::temp_dir().join(format!(
+            "trovepal-etw-stop-{}-{stamp}.flag",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&stop_file);
+        self.launch_etw_stop_file = Some(stop_file.clone());
+        self.launch_etw_busy = true;
+        self.push_toast(
+            "正在准备抓拍：允许管理员授权后，请立刻切回 Glyph 点「游玩」（最长 60s）",
+            crate::overlay::Tone::Info,
+            cx,
+        );
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let sf = stop_file.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { trovepal_core::launch_diag::capture_xigncode_etw(60, Some(&sf)) })
+                .await;
+            let _ = std::fs::remove_file(&stop_file);
+            let _ = this.update(cx, |this, cx| {
+                this.launch_etw_busy = false;
+                this.launch_etw_stop_file = None;
+                if let Some(err) = res.error.as_deref() {
+                    this.push_toast(err.to_string(), crate::overlay::Tone::Warn, cx);
+                } else {
+                    this.push_toast(
+                        format!(
+                            "抓拍完成（{}s）：记录到 {} 条相关事件",
+                            res.duration_secs, res.matched_events
+                        ),
+                        crate::overlay::Tone::Success,
+                        cx,
+                    );
+                }
+                this.launch_etw_result = Some(res);
+                this.launch_etw_ta = None;
+                this.launch_etw_expanded = false;
+                cx.notify();
+            });
+        });
+        task.detach();
+    }
+
     pub(crate) fn launch_glyph_bg(&mut self, cx: &mut Context<Self>) {
         if self.game_running {
             self.push_toast(i18n::t("toast.gameRunning"), crate::overlay::Tone::Info, cx);

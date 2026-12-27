@@ -153,6 +153,11 @@ static DEFS: &[(&str, IconDef)] = &[
         r#"<path d="M4 7h16M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7M6.5 7l.8 12.1A2 2 0 0 0 9.3 21h5.4a2 2 0 0 0 2-1.9L17.5 7M10 11v6M14 11v6"/>"#
     ),
     def!(
+        "copy",
+        2.,
+        r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#
+    ),
+    def!(
         "clock",
         2.,
         r#"<circle cx="12" cy="12" r="9"/><path d="M12 7.2V12l3.2 2"/>"#
