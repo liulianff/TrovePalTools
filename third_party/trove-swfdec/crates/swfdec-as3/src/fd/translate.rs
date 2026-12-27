@@ -159,6 +159,17 @@ impl<'a> Ctx<'a> {
             }))
     }
 
+    fn interface_runtime_read(&self, receiver: &It, index: u32) -> bool {
+        let Some(mn) = self.abc.pool.multiname(index) else { return false };
+        if mn.kind != mn_kind::RTQNAME { return false; }
+        let K::LocalReg { reg, .. } = receiver.borrow().k else { return false };
+        let Some(ty) = self.abc.methods.get(self.method_index as usize)
+            .and_then(|m| m.params.get((reg - 1) as usize)) else { return false };
+        let name = self.names.get_name_with_ns(*ty, false).to_raw();
+        self.player_traits.movie_interfaces.get(&name)
+            .is_some_and(|members| !members.contains(&self.mn_name(index)))
+    }
+
     fn type_operand_name(&self, index: u32) -> String {
         if self.abc.pool.multiname(index).is_some_and(|m| m.kind == mn_kind::QNAME
             && self.abc.pool.namespace(m.ns).is_some_and(|ns| ns.kind == ns_kind::PACKAGE))
@@ -2313,6 +2324,26 @@ pub fn translate_insn(
                 None,
             ));
         }
+        "assignment_test" => {
+            let value = stack.pop();
+            let reg = ops[0] as i32;
+            ctx.local_regs.insert(reg, value.clone());
+            stack.push(item::mk(K::SetLocal {
+                reg, declaration: None, compound_value: None, compound_operator: None,
+                ty: Some(behav::return_type(&value)), hide_value: false,
+                caused_by_dup: false, directly_caused_by_dup: false,
+            }, Some(src), ls, prec::ASSIGNMENT, Some(value)));
+        }
+        "postfix_decrement" | "postfix_increment" => {
+            let object = stack.pop();
+            let ty = Some(behav::type_int());
+            let update = if name == "postfix_increment" {
+                K::PostIncrement { object, ty }
+            } else {
+                K::PostDecrement { object, ty }
+            };
+            stack.push(item::mk(update, Some(src), ls, prec::POSTFIX, None));
+        }
         "prefix_decrement" | "prefix_increment" => {
             let op = if name=="prefix_decrement" {item::UnOp::PreDecrement} else {item::UnOp::PreIncrement};
             let value=stack.pop();
@@ -2379,6 +2410,14 @@ pub fn translate_insn(
                 objinreg
             } else {
                 obj
+            };
+            // An RTQName can select a member supplied by an implementation
+            // but absent from the parameter's interface. Keep the runtime
+            // namespace lookup without asking ASC to bind it on the interface.
+            let rendered_object = if ctx.interface_runtime_read(&rendered_object, mn_index) {
+                binop(item::BinOp::AsType, src, ls, rendered_object, behav::type_named("Object"))
+            } else {
+                rendered_object
             };
             if matches!(rendered_object.borrow().k, K::This { .. })
                 && ctx.shadowed_protected_member(mn_index)
@@ -2577,7 +2616,18 @@ pub fn translate_insn(
                         ctx.abc.pool.namespace(qname.ns).is_some_and(|ns| ns.kind == ns_kind::PACKAGE)
                 ) {
                     let qualified = ctx.names.get_name_with_ns(mn_index, false).to_raw();
-                    if qualified.contains('.') && ctx.abc.instances.iter().any(|instance|
+                    let owner = ctx.class_index as usize;
+                    // A named local can hide a statically bound lexical call.
+                    // Require the exact method QName on the enclosing class.
+                    if ctx.local_reg_names.values().any(|local| local == &qualified)
+                        && ctx.abc.classes.get(owner).is_some_and(|class| class.traits.iter().any(|t|
+                            t.name == mn_index && t.kind & 7 == trait_kind::METHOD))
+                    {
+                        let class_name = ctx.mn_name(ctx.abc.instances[owner].name);
+                        if let K::FullMultiname { resolved, .. } = &mut mn.borrow_mut().k {
+                            *resolved = Some(format!("{class_name}.{qualified}"));
+                        }
+                    } else if qualified.contains('.') && ctx.abc.instances.iter().any(|instance|
                         instance.name == mn_index
                             || ctx.names.get_name_with_ns(instance.name, false).to_raw() == qualified
                     ) {
@@ -2733,6 +2783,16 @@ pub fn translate_insn(
             let obj = stack.pop();
             let ty = if matches!(obj.borrow().k, K::This { .. })
                 || ctx.is_private_slot_constructor(&obj, mn_index)
+                // Interface namespaces identify the declaring interface,
+                // not a package path to append to an explicit receiver.
+                || !matches!(obj.borrow().k, K::FindProperty { .. })
+                    && ctx.abc.pool.multiname(mn_index).is_some_and(|mn| {
+                        mn.kind == mn_kind::QNAME && ctx.abc.pool.namespace(mn.ns)
+                            .is_some_and(|ns| ns.kind == ns_kind::NAMESPACE
+                                && ctx.abc.pool.string(ns.name).is_some_and(|uri|
+                                    ctx.player_traits.movie_interfaces.get(&uri.replace(':', "."))
+                                        .is_some_and(|members| members.contains(&ctx.mn_name(mn_index)))))
+                    })
             {
                 resolve_multiname(ctx, true, stack, output, mn_index, src)
             } else { ctx.multiname_to_type(mn_index) };
@@ -4417,15 +4477,17 @@ mod return_coerce_tests {
     }
 
     #[test]
-    fn constructprop_distinguishes_private_static_slot_from_package_type() {
+    fn lexical_and_interface_properties_preserve_their_actual_receivers() {
         use swfdec_abc::model::{ClassInfo, InstanceInfo, Multiname, Namespace, Trait};
         let mut abc = Abc::default();
         abc.pool.strings.extend(["pkg:Owner".into(), "Factory".into(), "pkg".into(), "Owner".into()]);
         abc.pool.namespaces.extend([
             Namespace { kind: ns_kind::PRIVATE, name: 1 },
             Namespace { kind: ns_kind::PACKAGE, name: 3 },
+            Namespace { kind: ns_kind::NAMESPACE, name: 1 },
+            Namespace { kind: ns_kind::PACKAGE, name: 0 },
         ]);
-        for (name, ns) in [(4, 2), (2, 1), (2, 2)] {
+        for (name, ns) in [(4, 2), (2, 1), (2, 2), (2, 3), (2, 4)] {
             abc.pool.multinames.push(Multiname {
                 kind: mn_kind::QNAME, name, ns, ns_set: 0, qname: 0, params: vec![],
             });
@@ -4441,21 +4503,34 @@ mod return_coerce_tests {
                 name: 2,
                 data: TraitData::Slot { slot_id: 1, type_index: 0, value_index: 0, value_kind: 0 },
                 metadata: vec![],
+            }, Trait {
+                kind: trait_kind::METHOD, name: 5,
+                data: TraitData::Method { disp_id: 0, method_info: 1 }, metadata: vec![],
             }],
         });
-        // findpropstrict, constructprop (no arguments), returnvalue
-        for (index, expected) in [(2, "return new Factory();"), (3, "return new pkg.Factory();")] {
+        for (code, shadow, expected) in [
+            (vec![0x5d, 2, 0x4a, 2, 0, 0x48], false, "return new Factory();"),
+            (vec![0x5d, 3, 0x4a, 3, 0, 0x48], false, "return new pkg.Factory();"),
+            (vec![0xd1, 0x4a, 4, 0, 0x48], false, "return new _loc1_.Factory();"),
+            (vec![0x5d, 5, 0x46, 5, 0, 0x48], false, "return Factory();"),
+            (vec![0x5d, 5, 0x46, 5, 0, 0x48], true, "return Owner.Factory();"),
+            (vec![0xd1, 0x46, 5, 0, 0x48], true, "return _loc1_.Factory();"),
+        ] {
             let body = MethodBody {
-                method: 0, max_stack: 1, local_count: 1, init_scope_depth: 0,
+                method: 0, max_stack: 1, local_count: 3, init_scope_depth: 0,
                 max_scope_depth: 0, exceptions: vec![], traits: vec![],
-                code: vec![0x5d, index, 0x4a, index, 0, 0x48],
+                code,
             };
-            let locals = HashMap::new();
+            let mut locals = HashMap::new();
+            if shadow { locals.insert(2, "Factory".into()); }
             let insns = crate::insn::decode_insns(&body.code).unwrap();
             let temps = Rc::new(RefCell::new(0));
             let mut ctx = Ctx::new(
                 &abc, Names::new(&abc), &body, 0, 0, false, 0, -1, &locals, temps.clone(),
             );
+            let player = std::sync::Arc::make_mut(&mut ctx.player_traits);
+            std::sync::Arc::make_mut(&mut player.movie_interfaces)
+                .insert("pkg.Owner".into(), ["Factory".into()].into());
             let mut stack = Stack::new(temps);
             let output = Output::default();
             stack.set_connected_output(0, output.clone());

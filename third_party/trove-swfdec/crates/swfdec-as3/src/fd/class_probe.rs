@@ -75,6 +75,28 @@ fn bind_unnamed_activation(
     declarations
 }
 
+fn written_slot(item: &crate::fd::item::It) -> Option<i32> {
+    match &item.borrow().k {
+        K::SetSlot { slot_name, .. } => *slot_name,
+        _ => None,
+    }
+}
+fn visit_writes(
+    item: &crate::fd::item::It,
+    visited: &mut HashSet<usize>,
+    written: &mut HashSet<i32>,
+) {
+    if !visited.insert(std::rc::Rc::as_ptr(item) as usize) {
+        return;
+    }
+    if let Some(slot) = written_slot(item) {
+        written.insert(slot);
+    }
+    for child in behav::sub_items(item) {
+        visit_writes(&child, visited, written);
+    }
+}
+
 /// Mirror FFDec's first-slot-write declaration for straight-line assignments.
 /// Retain the existing uninitialized declaration for conditional/compound
 /// writes or assignments that the renderer did not print as a statement.
@@ -84,27 +106,6 @@ fn declare_activation_slots_at_first_write<'a>(
     context: &render::RenderCtx,
     types: &HashMap<&'a str, &str>,
 ) -> (String, HashSet<&'a str>) {
-    fn written_slot(item: &crate::fd::item::It) -> Option<i32> {
-        match &item.borrow().k {
-            K::SetSlot { slot_name, .. } => *slot_name,
-            _ => None,
-        }
-    }
-    fn visit_writes(
-        item: &crate::fd::item::It,
-        visited: &mut HashSet<usize>,
-        written: &mut HashSet<i32>,
-    ) {
-        if !visited.insert(std::rc::Rc::as_ptr(item) as usize) {
-            return;
-        }
-        if let Some(slot) = written_slot(item) {
-            written.insert(slot);
-        }
-        for child in behav::sub_items(item) {
-            visit_writes(&child, visited, written);
-        }
-    }
     if types.is_empty() {
         return (text.to_owned(), HashSet::new());
     }
@@ -882,6 +883,15 @@ impl<'a> Probe<'a> {
             );
             let activation_initializers =
                 self.fold_activation_initializers(body, &mut tree, &render_ctx);
+            // Captured constants can have a synthetic default write followed by
+            // conditional initialization. Preserve both writes as FFDec does.
+            let mut remaining_writes = HashSet::new();
+            if body.traits.iter().any(|t| t.kind & 7 == trait_kind::CONST) {
+                let mut visited = HashSet::new();
+                for command in &tree {
+                    visit_writes(command, &mut visited, &mut remaining_writes);
+                }
+            }
             // Activation traits are method-local declarations rather than
             // class fields. Preserve assignments where they occur in the tree.
             let activation_declarations: Vec<_> = body
@@ -893,7 +903,10 @@ impl<'a> Probe<'a> {
                     };
                     let name = render_ctx.slot_names.get(&(trait_.name as i32))?.clone();
                     let ty = type_name(self.abc, type_index);
-                    let keyword = if trait_.kind & 0x07 == trait_kind::CONST {
+                    let split_initializer = remaining_writes.contains(&(trait_.name as i32))
+                        && activation_initializers.iter().any(|(n, value)| n == &name
+                            && matches!(value.as_str(), "null" | "0" | "NaN" | "false" | "undefined"));
+                    let keyword = if trait_.kind & 0x07 == trait_kind::CONST && !split_initializer {
                         "const"
                     } else {
                         "var"
@@ -938,7 +951,13 @@ impl<'a> Probe<'a> {
                             .iter()
                             .find_map(|(candidate, source)| (candidate == name).then_some(source))
                             .expect("initializer declaration has a source");
-                        writeln!(out, "         {keyword} {name}:{ty} = {source};").unwrap();
+                        // The rest array is already declared by the method signature.
+                        // Its capture into a same-named slot needs no AS3 declaration.
+                        let captured_rest = name == "rest" && source == name
+                            && self.abc.methods.get(body.method as usize).is_some_and(|m| m.flags & 4 != 0);
+                        if !captured_rest {
+                            writeln!(out, "         {keyword} {name}:{ty} = {source};").unwrap();
+                        }
                     }
                 }
             }

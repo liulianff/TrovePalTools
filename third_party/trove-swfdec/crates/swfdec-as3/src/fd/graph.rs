@@ -6260,6 +6260,7 @@ pub(crate) fn decompile_with_stack_report(
     inject_root_local_declarations(abc, body, insns, &mut items, &enumeration_iterators);
     restore_typed_try_null_epilogue(abc, body, insns, &mut items);
     restore_try_throw_epilogue(abc, body, insns, &mut items);
+    restore_guarded_try_return(insns, &mut items);
     if insns.iter().any(|i| i.name == "pushwith") {
         restore_with_blocks(&mut items, insns);
     }
@@ -6318,26 +6319,72 @@ fn restore_with_blocks(items: &mut Vec<It>, code: &[crate::insn::Insn]) {
     }
 }
 
+// The graph can hoist the return after a catch into a guard clause.
+// Restore the original branch layout for ASC, which requires a terminal
+// return outside try/catch. Move the existing return, never synthesize one.
+fn restore_guarded_try_return(code: &[crate::insn::Insn], items: &mut [It]) {
+    let [.., guard, handler] = items else { return };
+    if !matches!(handler.borrow().k, K::Try { .. })
+        || !commands_return_or_throw(std::slice::from_ref(handler))
+        || has_unresolved_terminal_transfer(std::slice::from_ref(handler))
+    {
+        return;
+    }
+    let mut guard = guard.borrow_mut();
+    let K::If { expression, on_true, on_false, .. } = &mut guard.k else { return };
+    let [ret] = on_true.as_slice() else { return };
+    let Some((ret_ins, prefix)) = code.split_last() else { return };
+    let Some(literal) = prefix.iter().rev().find(|i| !matches!(i.name, "debugline" | "debugfile" | "debug")) else {
+        return;
+    };
+    if !on_false.is_empty() || !matches!(ret.borrow().k, K::ReturnValue)
+        || ret.borrow().src != Some(code.len() - 1) || ret_ins.name != "returnvalue"
+        || !code.iter().any(|i| matches!(i.name, "iffalse" | "iftrue")
+            && i.target() == Some(literal.offset))
+    {
+        return;
+    }
+    *expression = invert_item(expression);
+    std::mem::swap(&mut on_true[0], handler);
+}
+
 /// Preserve an actual throw following the compiler's catch cleanup.
 /// Do not manufacture a return or guess the exception type or message.
-fn restore_try_throw_epilogue(abc:&Abc, body:&swfdec_abc::model::MethodBody,
-    code:&[crate::insn::Insn], items:&mut Vec<It>) {
-    let [.., terminal, scope, kill, find, string, ctor, throw]=code else {return;};
-    if terminal.name!="throw" || scope.name!="popscope" || kill.name!="kill"
-        || find.name!="findpropstrict" || string.name!="pushstring"
-        || ctor.name!="constructprop" || ctor.values!=[find.values[0],1] || throw.name!="throw"
-        || body.exceptions.is_empty() || has_unresolved_terminal_transfer(items)
-        || !items.last().is_some_and(|it| matches!(&it.borrow().k, K::Try {..}))
-        || !commands_return_or_throw(items) {return;}
-    let Some(message)=abc.pool.string(string.values[0] as u32) else {return;};
-    let index=find.values[0] as u32;
-    if !abc.pool.multiname(index).is_some_and(|mn|mn.kind==swfdec_abc::model::mn_kind::QNAME){return;}
-    let n=code.len();
-    let object=super::behav::type_of_chain(Names::new(abc).get_name_with_ns(index,false));
-    let arg=item::mk(K::Str {value:message.to_owned(),number_value:None},
-        Some(n-3),None,item::prec::PRIMARY,None);
-    let value=item::mk(K::Construct {object,args:vec![arg]},Some(n-2),None,item::prec::PRIMARY,None);
-    items.push(item::mk(K::Throw,Some(n-1),None,item::prec::NOPRECEDENCE,Some(value)));
+fn restore_try_throw_epilogue(
+    abc: &Abc,
+    body: &swfdec_abc::model::MethodBody,
+    code: &[crate::insn::Insn],
+    items: &mut Vec<It>,
+) {
+    if body.exceptions.is_empty() || !items.last().is_some_and(|it| matches!(it.borrow().k, K::Try { .. }))
+        || has_unresolved_terminal_transfer(items) || !commands_return_or_throw(items)
+    {
+        return;
+    }
+    // Preserve instruction indices when skipping debug records in the cleanup.
+    let mut tail = code.iter().enumerate().rev()
+        .filter(|(_, i)| !matches!(i.name, "debugline" | "debugfile" | "debug"));
+    let Some((throw_src, throw)) = tail.next() else { return };
+    let Some((ctor_src, ctor)) = tail.next() else { return };
+    let Some((arg_src, string)) = tail.next() else { return };
+    let Some((_, find)) = tail.next() else { return };
+    if throw.name != "throw" || ctor.name != "constructprop" || string.name != "pushstring"
+        || find.name != "findpropstrict" || ctor.values != [find.values[0], 1]
+        || !tail.map(|(_, i)| i.name).take(3).eq(["kill", "popscope", "throw"])
+    {
+        return;
+    }
+    let Some(message) = abc.pool.string(string.values[0] as u32) else { return };
+    let index = find.values[0] as u32;
+    if !abc.pool.multiname(index).is_some_and(|mn| mn.kind == swfdec_abc::model::mn_kind::QNAME) {
+        return;
+    }
+    let object = super::behav::type_of_chain(Names::new(abc).get_name_with_ns(index, false));
+    let arg = item::mk(K::Str { value: message.to_owned(), number_value: None },
+        Some(arg_src), None, item::prec::PRIMARY, None);
+    let value = item::mk(K::Construct { object, args: vec![arg] },
+        Some(ctor_src), None, item::prec::PRIMARY, None);
+    items.push(item::mk(K::Throw, Some(throw_src), None, item::prec::NOPRECEDENCE, Some(value)));
 }
 
 /// Adobe ASC can reject a typed method ending in a try/catch even when both
@@ -7857,10 +7904,45 @@ fn is_unbounded_local_type(ty: &It) -> bool {
         || super::behav::type_equals(ty, &super::behav::type_unknown())
 }
 
-/// Restore ASC prefix property updates before splitting short circuit
+// ASC keeps an uncoerced copy of the RHS only for the null test.
+// Reference coercion preserves null and object identity, so the typed
+// assignment itself can supply the comparison, evaluated exactly once.
+fn normalize_assignment_tests(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>) {
+    let mut entries = None;
+    for ip in 0..code.len().saturating_sub(7) {
+        let w = &code[ip..];
+        if w[0].name != "dup" || w[1].name != "setlocal" || w[2].name != "coerce"
+            || w[3].name != "setlocal" || w[4].name != "getlocal" || w[5].name != "kill"
+            || w[6].name != "pushnull" || w[7].name != "equals"
+            || w[1].values != w[4].values || w[1].values != w[5].values
+            || w[1].values == w[3].values || w[1].values == [0] || w[3].values == [0]
+        {
+            continue;
+        }
+        let ty = w[2].values[0] as u32;
+        if !abc.pool.multiname(ty).is_some_and(|m| m.kind == swfdec_abc::model::mn_kind::QNAME
+            && abc.pool.namespace(m.ns).is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PACKAGE
+                && abc.pool.string(ns.name).is_some_and(|s| !s.is_empty())))
+        {
+            continue;
+        }
+        let targets = entries.get_or_insert_with(|| code.iter()
+            .flat_map(|ins| ins.targets.iter().copied()).collect::<HashSet<_>>());
+        if w[1..8].iter().any(|ins| targets.contains(&ins.offset)) { continue; }
+        let w = &mut code.to_mut()[ip..];
+        for pos in [0, 1, 4, 5] {
+            w[pos].name = "nop";
+            w[pos].op = 0x02;
+            w[pos].values.clear();
+        }
+        w[3].name = "assignment_test";
+    }
+}
+
+/// Restore ASC prefix and postfix property updates before splitting short circuit
 /// expressions. Both scratch registers must be killed and the same fixed
 /// property must be read and written through the saved receiver.
-fn normalize_prefix_updates(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>) {
+fn normalize_property_updates(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>) {
     fn local(i: &crate::insn::Insn, prefix: &str) -> Option<i64> {
         match i.name.strip_prefix(prefix)? {
             "" => i.values.first().copied(),
@@ -7872,8 +7954,8 @@ fn normalize_prefix_updates(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::i
         if w[0].name != "getlocal0"
             || w[1].name != "dup"
             || w[3].name != "getproperty"
-            || !matches!(w[4].name, "decrement_i" | "increment_i")
-            || w[5].name != "dup"
+            || !matches!((w[4].name, w[5].name),
+                ("decrement_i" | "increment_i", "dup") | ("dup", "decrement_i" | "increment_i"))
             || w[9].name != "setproperty"
             || w[9].values != w[3].values
             || w[10].name != "kill"
@@ -7917,16 +7999,19 @@ fn normalize_prefix_updates(abc: &Abc, code: &mut std::borrow::Cow<'_, [crate::i
             continue;
         }
         let c = code.to_mut();
+        // Dup before the update preserves the old value, after it the new one.
+        let update = match (c[ip + 4].name, c[ip + 5].name) {
+            ("dup", "increment_i") => "postfix_increment",
+            ("dup", "decrement_i") => "postfix_decrement",
+            ("increment_i", _) => "prefix_increment",
+            _ => "prefix_decrement",
+        };
         for j in [1, 2, 5, 6, 7, 8, 9, 10, 11] {
             c[ip + j].name = "nop";
             c[ip + j].op = 2;
             c[ip + j].values.clear();
         }
-        c[ip + 4].name = if c[ip + 4].name == "decrement_i" {
-            "prefix_decrement"
-        } else {
-            "prefix_increment"
-        };
+        c[ip + 4].name = update;
     }
 }
 
@@ -8099,7 +8184,8 @@ fn decompile_body_pass(
     if body.exceptions.is_empty() {
         normalize_namespace_calls(abc, &mut prepared);
         normalize_call_receivers(abc, &mut prepared);
-        normalize_prefix_updates(abc, &mut prepared);
+        normalize_property_updates(abc, &mut prepared);
+        normalize_assignment_tests(abc, &mut prepared);
     }
     xml_filter::normalize(abc, &mut prepared, &body.exceptions);
     normalize_literal_latches(&mut prepared, &body.exceptions);
@@ -8610,6 +8696,73 @@ mod postprocess_tests {
         assert!(text.contains(r#"&& Boolean(_loc2_.holder["operate"]())"#), "{text}");
         assert_eq!(text.matches("holder").count(), 1, "{text}");
         assert!(!text.contains("_loc3_"), "{text}");
+    }
+
+    #[test]
+    fn property_update_uses_dup_position_and_checks_both_registers() {
+        let (abc, _) = terminal_try_return_test();
+        for (ops, expected) in [([0x2a, 0xc0], "postfix_increment"), ([0xc1, 0x2a], "prefix_decrement")] {
+            let mut insns = crate::insn::decode_insns(&[
+                0xd0, 0x2a, 0x63, 6, 0x66, 1, ops[0], ops[1], 0x63, 7, 0x62, 6, 0x62, 7,
+                0x61, 1, 0x08, 7, 0x08, 6,
+            ]).unwrap();
+            let normalize = |input: &[crate::insn::Insn]| {
+                let mut code = std::borrow::Cow::Borrowed(input);
+                normalize_property_updates(&abc, &mut code);
+                code[4].name
+            };
+            assert_eq!(normalize(&insns), expected);
+            insns[7].values[0] = 5;
+            assert_eq!(normalize(&insns), insns[4].name);
+            insns[7].values[0] = 6;
+            let target = insns[3].offset;
+            insns[0].targets.push(target);
+            assert_eq!(normalize(&insns), insns[4].name);
+        }
+    }
+
+    #[test]
+    fn assignment_test_requires_a_killed_copy_and_a_reference_coercion() {
+        let (mut abc, _) = terminal_try_return_test();
+        let mut insns = crate::insn::decode_insns(&[
+            0x2a, 0x63, 9, 0x80, 1, 0x63, 6, 0x62, 9, 0x08, 9, 0x20, 0xab,
+        ]).unwrap();
+        let normalize = |abc: &Abc, input: &[crate::insn::Insn]| {
+            let mut code = std::borrow::Cow::Borrowed(input);
+            normalize_assignment_tests(abc, &mut code);
+            code[3].name
+        };
+        assert_eq!(normalize(&abc, &insns), "setlocal");
+        abc.pool.namespaces.push(swfdec_abc::model::Namespace {
+            kind: swfdec_abc::model::ns_kind::PACKAGE, name: 1,
+        });
+        abc.pool.multinames[0].ns = 1;
+        assert_eq!(normalize(&abc, &insns), "assignment_test");
+        insns[5].values[0] = 6;
+        assert_eq!(normalize(&abc, &insns), "setlocal");
+    }
+
+    #[test]
+    fn guarded_try_moves_only_the_original_tail_return() {
+        let code = crate::insn::decode_insns(&[
+            0x12, 2, 0, 0, 0x20, 0x48, 0x20, 0xf0, 1, 0x48,
+        ]).unwrap();
+        for src in [2, 5] {
+            let ret = item::mk(K::ReturnValue, Some(src), None, item::prec::NOPRECEDENCE,
+                Some(plain(K::Null)));
+            let guard = plain(K::If {
+                expression: plain(K::False), on_true: vec![ret.clone()], on_false: vec![],
+                decision_part: 0, on_true_part: 0, on_false_part: 0,
+            });
+            let handler = plain(K::Try {
+                try_commands: vec![plain(K::ReturnValue)],
+                catch_exceptions: vec![0], catch_names: vec!["e".into()], catch_types: vec!["*".into()],
+                catch_commands: vec![vec![plain(K::Throw)]], finally_commands: vec![], fin_catch_name: None,
+            });
+            let mut items = [guard, handler];
+            restore_guarded_try_return(&code, &mut items);
+            assert_eq!(Rc::ptr_eq(&items[1], &ret), src == 5);
+        }
     }
 
     #[test]

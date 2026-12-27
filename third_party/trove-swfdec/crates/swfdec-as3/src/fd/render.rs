@@ -934,7 +934,10 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
         K::Construct { object, args } => {
             if append_xml_literal(w, object, args, ctx)? { return Ok(()); }
             w.append("new ");
+            let grouped = object.borrow().precedence > item::prec::PRIMARY;
+            if grouped { w.append("("); }
             append_to(w, object, ctx)?;
+            if grouped { w.append(")"); }
             w.space_before_call_parenthesis(args.len());
             w.append("(");
             append_args(w, args, ctx)?;

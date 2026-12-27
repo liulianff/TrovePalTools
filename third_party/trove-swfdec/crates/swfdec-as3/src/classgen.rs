@@ -358,8 +358,23 @@ pub fn render_abc_sources(
     match engine {
         As3Engine::Legacy => render_abc_filtered(abc, player, filter),
         As3Engine::Fd => {
+            let mut player = player.clone();
+            if abc.pool.multinames.iter().any(|m| m.kind == swfdec_abc::model::mn_kind::RTQNAME)
+                || abc.pool.namespaces.iter().any(|ns| ns.kind == swfdec_abc::model::ns_kind::NAMESPACE
+                    && abc.pool.string(ns.name).is_some_and(|uri| uri.contains(':') && !uri.contains('/')))
+            {
+                let interfaces = std::sync::Arc::make_mut(&mut player.movie_interfaces);
+                for source in all_abcs {
+                    for inst in source.instances.iter().filter(|inst| inst.flags & 4 != 0) {
+                        let (pkg, name) = qname_parts(source, inst.name);
+                        let key = if pkg.is_empty() { name } else { format!("{pkg}.{name}") };
+                        interfaces.entry(key).or_default().extend(inst.traits.iter()
+                            .map(|t| simple_name(source, t.name)));
+                    }
+                }
+            }
             let export = fd_class::render_abc_fd_filtered(
-                abc, player, &static_const_traits(all_abcs.iter().copied()),
+                abc, &player, &static_const_traits(all_abcs.iter().copied()),
                 &static_getlex_owners(all_abcs.iter().copied()), metadata,
                 &namespace_aliases(all_abcs.iter().copied()), filter,
             );
@@ -714,7 +729,9 @@ pub(crate) fn literal_from_kind(abc: &Abc, kind: u8, index: u32) -> Option<Strin
         0x04 => format!("{}", abc.pool.uint(index)?),
         0x06 => {
             let v = abc.pool.double(index)?;
-            if v == v.trunc() && v.abs() < 1e15 {
+            if v.is_infinite() {
+                if v.is_sign_negative() { "-Infinity" } else { "Infinity" }.to_owned()
+            } else if v == v.trunc() && v.abs() < 1e15 {
                 format!("{}", v as i64)
             } else {
                 format!("{v}")
@@ -1460,6 +1477,9 @@ fn class_uses_mx_internal_namespace(abc: &Abc, body_ixs: &[usize], trait_mns: &[
 
 #[derive(Debug, Clone, Default)]
 pub struct PlayerTraits {
+    // Interface definitions frequently live in a different DoABC from
+    // their callers. Keep movie traits separate from playerglobal.
+    pub(crate) movie_interfaces: std::sync::Arc<std::collections::HashMap<String, std::collections::HashSet<String>>>,
     classes: std::sync::Arc<std::collections::HashMap<String, PlayerClassTypes>>,
 }
 
@@ -2736,6 +2756,7 @@ fn fd_preserves_shadowed_base_and_shortens_namespace_qualifiers() {
 #[test]
 fn fd_keeps_qualified_class_when_wildcard_exposes_same_short_name() {
     let player = PlayerTraits {
+        movie_interfaces: Default::default(),
         classes: std::sync::Arc::new(
             [("flash.events.VideoEvent".into(), PlayerClassTypes::default())]
                 .into_iter().collect(),
