@@ -1,4 +1,5 @@
 //! Headless SWF session. Indexing, preview and exports share the same root ABC set.
+mod doabc;
 mod svg;
 
 use std::sync::Arc;
@@ -9,7 +10,9 @@ use std::{
 };
 use swfdec_abc::Abc;
 pub use swfdec_as3::classgen::As3Engine as Engine;
-use swfdec_as3::classgen::{render_source_matching, source_paths, SwfMovieMetadata};
+use swfdec_as3::classgen::{
+    render_abc_sources, render_source_matching, source_paths, SwfMovieMetadata,
+};
 use swfdec_core::{
     buttons::decode_button_tag,
     fonts::{decode_font_tag, font23_name},
@@ -111,6 +114,8 @@ pub struct Document {
 pub enum Output {
     Source,
     All,
+    /// One independent AS3 root per timeline ABC, plus doabc.json.
+    ByDoAbc,
     Fla(bool),
     Xfl(bool),
 }
@@ -698,7 +703,8 @@ impl Document {
     fn render(
         &self,
         selected: Option<&Source>,
-        mut emit: impl FnMut(&str, String) -> Result<()>,
+        split: bool,
+        mut emit: impl FnMut(usize, &str, String) -> Result<()>,
     ) -> Result<String> {
         let player = swfdec_xfl::player_traits();
         let all = self.abcs.iter().map(|(_, a)| a).collect::<Vec<_>>();
@@ -708,7 +714,8 @@ impl Document {
                 continue;
             }
             let filter = |path: &str| selected.is_none_or(|s| s.path == path);
-            let result = render_source_matching(
+            let render = if split { render_abc_sources } else { render_source_matching };
+            let result = render(
                 abc,
                 &player,
                 self.engine,
@@ -725,14 +732,14 @@ impl Document {
                 } else {
                     text
                 };
-                emit(&path, text)?;
+                emit(*tag, &path, text)?;
             }
         }
         Ok(diagnostics)
     }
     pub fn preview(&self, file: &Source) -> Result<Preview> {
         let mut source = None;
-        let diagnostics = self.render(Some(file), |_, text| {
+        let diagnostics = self.render(Some(file), false, |_, _, text| {
             source = Some(text);
             Ok(())
         })?;
@@ -760,7 +767,7 @@ impl Document {
         let root = staging.as_path();
         fs::create_dir(root).map_err(err)?;
         let scripts = match output {
-            Output::Source | Output::All => true,
+            Output::Source | Output::All | Output::ByDoAbc => true,
             Output::Fla(include) | Output::Xfl(include) => {
                 // Write AS3 separately so every relative path is validated before the first write.
                 let opts = swfdec_xfl::ExportOptions {
@@ -787,10 +794,16 @@ impl Document {
                 None
             };
             let mut seen = HashSet::new();
-            let diagnostics = self.render(one, |path, text| {
+            let split = matches!(output, Output::ByDoAbc);
+            let diagnostics = self.render(one, split, |tag, path, text| {
                 safe(path)?;
-                let dest = root.join(path);
-                if !seen.insert(path.to_lowercase()) || dest.exists() {
+                let relative = if split {
+                    format!("{}/{path}", doabc::source_root(tag))
+                } else {
+                    path.to_owned()
+                };
+                let dest = root.join(&relative);
+                if !seen.insert(relative.to_lowercase()) || dest.exists() {
                     return Err(format!("Duplicate: {path}"));
                 }
                 fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
@@ -801,6 +814,9 @@ impl Document {
             }
             if seen.len() != one.map_or(self.files.len(), |_| 1) {
                 return Err("Incomplete AS3 export".into());
+            }
+            if split {
+                self.write_doabc_manifest(root)?;
             }
             if !diagnostics.is_empty() {
                 fs::write(root.join("as3-fd-diagnostics.txt"), diagnostics).map_err(err)?

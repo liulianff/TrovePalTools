@@ -8,6 +8,7 @@
   "swf.search": "Find package or class",
   "swf.one": "Export file",
   "swf.all": "Export all AS3",
+  "swf.byDoAbc": "Export by DoABC",
   "swf.fla": "Export FLA",
   "swf.xfl": "Export XFL",
   "swf.cat.shapes": "Shapes",

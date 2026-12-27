@@ -344,7 +344,18 @@ pub fn render_source_matching(
     abc: &Abc, player: &PlayerTraits, engine: As3Engine, all_abcs: &[&Abc],
     metadata: Option<&SwfMovieMetadata>, filter: Option<&dyn Fn(&str) -> bool>,
 ) -> As3ClassExport {
-    let mut result = match engine {
+    let mut result = render_abc_sources(abc, player, engine, all_abcs, metadata, filter);
+    source_layout::resolve_movie_paths(&mut result, abc, engine, all_abcs);
+    result
+}
+
+/// Render into an independent source root using the local names from
+/// source_paths. Other ABCs still supply constants, owners and namespaces.
+pub fn render_abc_sources(
+    abc: &Abc, player: &PlayerTraits, engine: As3Engine, all_abcs: &[&Abc],
+    metadata: Option<&SwfMovieMetadata>, filter: Option<&dyn Fn(&str) -> bool>,
+) -> As3ClassExport {
+    match engine {
         As3Engine::Legacy => render_abc_filtered(abc, player, filter),
         As3Engine::Fd => {
             let export = fd_class::render_abc_fd_filtered(
@@ -354,9 +365,7 @@ pub fn render_source_matching(
             );
             As3ClassExport { files: export.files, diagnostics: export.diagnostics }
         }
-    };
-    source_layout::resolve_movie_paths(&mut result, abc, engine, all_abcs);
-    result
+    }
 }
 
 fn namespace_aliases<'a>(abcs: impl IntoIterator<Item = &'a Abc>) -> NamespaceAliases {

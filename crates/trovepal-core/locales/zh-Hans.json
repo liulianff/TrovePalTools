@@ -8,6 +8,7 @@
   "swf.search": "搜索包名或类名",
   "swf.one": "导出当前文件",
   "swf.all": "导出全部源码",
+  "swf.byDoAbc": "按 DoABC 导出",
   "swf.fla": "导出 FLA",
   "swf.xfl": "导出 XFL",
   "swf.cat.shapes": "图形",

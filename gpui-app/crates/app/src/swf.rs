@@ -849,6 +849,7 @@ impl Render for Workspace {
                         self.selected.is_none() || self.loading,
                     ))
                     .child(export("all", t("swf.all"), Output::All, !has_files))
+                    .child(export("by-doabc", t("swf.byDoAbc"), Output::ByDoAbc, !has_files))
                     .child(div().w(px(1.)).h(px(16.)).bg(p.line))
                     .child(
                         h_flex()

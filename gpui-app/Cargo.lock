@@ -7414,6 +7414,7 @@ dependencies = [
 name = "trovepal-swf"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "swfdec-abc",
  "swfdec-as3",
  "swfdec-core",
