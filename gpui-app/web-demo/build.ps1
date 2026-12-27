@@ -6,8 +6,8 @@ try {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         $env:PATH = "$(Join-Path $env:USERPROFILE '.cargo/bin');$env:PATH"
     }
-    if ((rustc --version) -notmatch '^rustc 1\.99\.1 ') {
-        throw 'Use pinned Rust 1.99.1 for this demo.'
+    if ((rustc --version) -notmatch '^rustc 1\.100\.1 ') {
+        throw 'Use pinned Rust 1.100.1 for this demo.'
     }
     if ((wasm-bindgen --version) -ne 'wasm-bindgen 0.2.130') {
         throw 'Use pinned wasm-bindgen CLI 0.2.130 for this demo.'
@@ -18,7 +18,7 @@ try {
     $manifest = 'target/compact/Cargo.toml'
     $tree = cargo tree --manifest-path $manifest --locked --offline --target wasm32-unknown-unknown --edges normal --prefix none
     if ($LASTEXITCODE) { throw 'Could not resolve the compact WASM dependency graph' }
-    if ($tree -match '^(trovepal-core|winreg|gpui-pre-windows|gpui_platform_windows|exr|tiff|rustybuzz|image-webp|zune-jpeg|gif)\s') {
+    if ($tree -match '^(trovepal-core|winreg|gpui_platform_windows|exr|tiff|rustybuzz|image-webp|zune-jpeg|gif)\s') {
         throw 'Unexpected desktop or image dependency in the WASM build'
     }
     cargo build --manifest-path $manifest --target-dir target/compact-build --locked --offline --target wasm32-unknown-unknown --release
@@ -30,7 +30,7 @@ try {
         $file = Get-Item -LiteralPath (Join-Path 'pkg' $_)
         [ordered]@{ file = $file.Name; bytes = $file.Length; sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
     }
-    [ordered]@{ rust = '1.99.1'; wasmBindgen = '0.2.130'; files = @($files) } |
+    [ordered]@{ rust = '1.100.1'; wasmBindgen = '0.2.130'; files = @($files) } |
         ConvertTo-Json -Depth 4 | Set-Content -LiteralPath pkg/manifest.json -Encoding utf8
 } finally {
     $env:RUSTC_BOOTSTRAP = $previous

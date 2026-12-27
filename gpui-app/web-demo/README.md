@@ -4,7 +4,7 @@
 
 ## 本地运行
 
-先准备 Rust 1.99.1 和 wasm-bindgen-cli 0.2.130。在本目录打开 PowerShell：
+先准备 Rust 1.100.1 和 wasm-bindgen-cli 0.2.130。在本目录打开 PowerShell：
 
 ~~~
 rustup target add wasm32-unknown-unknown
@@ -42,7 +42,7 @@ npm run preview -- --host 127.0.0.1 --port 18940 --strictPort
 
 发布构建采用 Rust `opt-level = "z"`、跨 crate LTO 和单代码生成单元。完整构建耗时会增加。更换编译参数后应比较压缩体积、截图和真实交互。
 
-通过 `check.ps1` 或 `build.ps1` 构建发布包。`prepare-compact.ps1` 使用 Cargo 锁定的 gpui-pre 0.3.12 源码在 `target/compact` 生成局部副本，品牌图仅保留 PNG 解码，SVG 仅使用矢量路径，禁用 SVG 内嵌的位图及文本解析。网页字形由 gpui-pre-web 0.3.12 的本地副本通过不挂载到页面的 DOM Canvas 2D 绘制，兼容缺少 OffscreenCanvas 的浏览器。启动先检查字形像素能否读回。两个副本只在构建目录生效，桌面依赖和 Cargo 注册表保持原样。直接运行 cargo build 会绕过这些网页适配。升级 GPUI 或引入新图片格式时，应复核这个列表并重新验证网页截图。
+通过 `check.ps1` 或 `build.ps1` 构建发布包。`prepare-compact.ps1` 使用 Cargo 锁定的 `gpui` 0.3.0 源码在 `target/compact` 生成局部副本，品牌图仅保留 PNG 解码，SVG 仅使用矢量路径，禁用 SVG 内嵌的位图及文本解析。网页字形由 `gpui_platform_web` 0.3.0 的本地副本通过不挂载到页面的 DOM Canvas 2D 绘制，兼容缺少 OffscreenCanvas 的浏览器。启动先检查字形像素能否读回。两个副本只在构建目录生效，桌面依赖和 Cargo 注册表保持原样。直接运行 cargo build 会绕过这些网页适配。升级 GPUI 或引入新图片格式时，应复核这个列表并重新验证网页截图。
 
 演示 HTML 并行加载版本化 JS 和 WASM，将唯一的 fetch 响应交给 wasm-bindgen 初始化。网站构建为版本化的 JS 和 WASM 生成原文件、`.gz` 与 `.br`。预算检查会分别解压核对内容。Vite 预览或 Python 静态服务不保证协商压缩。
 

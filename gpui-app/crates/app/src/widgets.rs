@@ -913,10 +913,6 @@ fn prism_stripes(
                             dark = !dark;
                         }
                     };
-                    // Web 演示仍使用 GPUI Kit 0.9 的显式图层边界。
-                    #[cfg(target_arch = "wasm32")]
-                    window.paint_layer(bounds, paint_stripes);
-                    #[cfg(not(target_arch = "wasm32"))]
                     window.paint_layer(paint_stripes);
                 },
             )

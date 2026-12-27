@@ -26,7 +26,7 @@ impl Page {
         match self {
             Self::Main => ("main", "refresh", "汉化更新", "Translations"),
             Self::Mods => ("mods", "mods", "模组管理", "Mod manager"),
-            Self::Online => ("online", "download", "在线模组", "Online mods"),
+            Self::Online => ("online", "download", "模组下载", "Mod downloads"),
             Self::Launch => ("launch", "spark", "模拟启动", "Launcher"),
             Self::Settings => ("settings", "gear", "设置", "Settings"),
             Self::About => ("about", "info", "关于", "About"),
@@ -63,6 +63,13 @@ pub(super) struct Workflow {
     pub catalog_sort: &'static str,
     pub catalog_tag: &'static str,
     pub catalog_detail: bool,
+    pub catalog_grid: bool,
+    pub mods_grid: bool,
+    pub mods_desc_scroll: ScrollHandle,
+    pub catalog_desc_scroll: ScrollHandle,
+    pub accel_game: bool,
+    pub accel_captcha: bool,
+    pub accel_running: bool,
     pub status: Status,
     pub job: Option<Task<()>>,
     pub fail_next: bool,
@@ -71,6 +78,7 @@ pub(super) struct Workflow {
     pub launch_selection: usize,
     pub example_location: usize,
     pub reduced_motion: bool,
+    pub update_channel: &'static str,
 }
 
 impl Default for Workflow {
@@ -85,6 +93,13 @@ impl Default for Workflow {
             catalog_sort: "hot",
             catalog_tag: "all",
             catalog_detail: false,
+            catalog_grid: false,
+            mods_grid: false,
+            mods_desc_scroll: ScrollHandle::new(),
+            catalog_desc_scroll: ScrollHandle::new(),
+            accel_game: true,
+            accel_captcha: true,
+            accel_running: false,
             status: Status::Idle,
             job: None,
             fail_next: false,
@@ -93,6 +108,7 @@ impl Default for Workflow {
             launch_selection: 0,
             example_location: 0,
             reduced_motion: false,
+            update_channel: "auto",
         }
     }
 }

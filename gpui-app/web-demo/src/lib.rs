@@ -7,6 +7,9 @@ mod shared_ui;
 #[path = "../../crates/app/src/theme.rs"]
 mod theme;
 #[allow(dead_code)]
+#[path = "../../crates/app/src/views/mod.rs"]
+mod views;
+#[allow(dead_code)]
 #[path = "../../crates/app/src/widgets.rs"]
 mod widgets;
 
@@ -197,126 +200,258 @@ impl ModDemo {
             work: Default::default(),
             detail: None,
             dark,
-            skin: if initial_prism() {
-                Skin::Prism
-            } else {
-                Skin::Refined
-            },
+            skin: Skin::Refined,
             _subscription: subscription,
         }
     }
 
     fn sidebar(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut nav = v_flex().gap_0p5();
-        for (page, index, shortcut, subtitle) in [
-            (
-                Page::Main,
-                0,
-                "Ctrl+1",
-                self.word("当前 v3.6.4", "Current v3.6.4").to_owned(),
-            ),
-            (
-                Page::Launch,
-                4,
-                "",
-                self.word("选择目标并启动", "Choose a sample target")
-                    .to_owned(),
-            ),
-            (
-                Page::Mods,
-                1,
-                "Ctrl+2",
-                format!(
-                    "{} {}",
-                    self.library().total(),
-                    self.word("个示例模组", "sample mods")
-                ),
-            ),
-            (
-                Page::Online,
-                2,
-                "Ctrl+5",
-                self.word("浏览示例目录", "Browse the sample catalog")
-                    .to_owned(),
-            ),
-            (
-                Page::Settings,
-                3,
-                "Ctrl+3",
-                self.word("外观、目标与启动", "Appearance and preferences")
-                    .to_owned(),
-            ),
-        ] {
-            let (key, icon, zh, en) = page.nav();
-            nav = nav.child(
+        let header = h_flex()
+            .items_center()
+            .gap(px(9.))
+            .px(px(6.))
+            .py(px(4.))
+            .child(gpui_kit::img("brand.png").size(px(28.)).flex_none())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(widgets::W650)
+                            .text_color(p.ink)
+                            .child(self.word("在线演示", "Browser demo")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.ink3)
+                            .child(self.word("仅内存模拟", "Memory only")),
+                    ),
+            );
+        let nav = v_flex()
+            .gap(px(2.))
+            .child(shared_ui::nav_group_label(p, self.word("首页", "Home")))
+            .child(
                 shared_ui::nav_entry(
                     p,
-                    index,
-                    key,
-                    icon,
-                    self.word(zh, en).into(),
-                    subtitle,
-                    shortcut,
-                    self.page == page,
-                    if page == Page::Mods {
-                        self.library().total()
-                    } else {
-                        0
-                    },
+                    0,
+                    "main",
+                    "refresh",
+                    self.word("汉化更新", "Translations").into(),
+                    self.word("当前 v3.6.4", "Current v3.6.4").to_owned(),
+                    "Ctrl+1",
+                    self.page == Page::Main,
+                    0,
                     false,
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     window.blur(cx);
-                    this.go(page, cx);
+                    this.go(Page::Main, cx);
                 })),
-            );
-        }
-        shared_ui::sidebar(
-            p,
-            self.word("Trove 汉化工具箱", "Trove localization toolbox")
-                .into(),
-        )
-        .child(nav)
-        .child(div().flex_1())
-        .child(
-            shared_ui::sidebar_footer(p)
-                .child(
-                    shared_ui::foot_entry(
-                        p,
-                        "foot-about",
-                        "info",
-                        self.word("关于", "About").into(),
-                        "",
-                        self.page == Page::About,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Page::About, cx))),
+            )
+            .child(
+                shared_ui::nav_entry(
+                    p,
+                    4,
+                    "launch",
+                    "spark",
+                    self.word("启动加速", "Launch & network").into(),
+                    self.word("选择目标并启动", "Choose a sample target")
+                        .to_owned(),
+                    "",
+                    self.page == Page::Launch,
+                    0,
+                    false,
                 )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.blur(cx);
+                    this.go(Page::Launch, cx);
+                })),
+            )
+            .child(shared_ui::nav_group_label(p, self.word("模组", "Mods")))
+            .child(
+                shared_ui::nav_entry(
+                    p,
+                    1,
+                    "mods",
+                    "mods",
+                    self.word("模组管理", "Mod manager").into(),
+                    format!(
+                        "{} {}",
+                        self.library().total(),
+                        self.word("个示例模组", "sample mods")
+                    ),
+                    "Ctrl+2",
+                    self.page == Page::Mods,
+                    self.library().total(),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.blur(cx);
+                    this.go(Page::Mods, cx);
+                })),
+            )
+            .child(
+                shared_ui::nav_entry(
+                    p,
+                    2,
+                    "online",
+                    "download",
+                    self.word("模组下载", "Mod downloads").into(),
+                    self.word("浏览示例目录", "Browse the sample catalog")
+                        .to_owned(),
+                    "Ctrl+5",
+                    self.page == Page::Online,
+                    0,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.blur(cx);
+                    this.go(Page::Online, cx);
+                })),
+            )
+            .child(shared_ui::nav_group_label(p, self.word("工具", "Tools")))
+            .child(
+                shared_ui::nav_entry(
+                    p,
+                    5,
+                    "swf",
+                    "folder",
+                    self.word("SWF 工具", "SWF Tools").into(),
+                    self.word("桌面端专用", "Desktop only").to_owned(),
+                    "",
+                    false,
+                    0,
+                    false,
+                )
+                .opacity(0.6)
                 .child(
-                    shared_ui::foot_entry(
-                        p,
-                        "foot-theme",
-                        if self.dark { "moon" } else { "sun" },
-                        self.word("切换主题", "Switch theme").into(),
-                        "",
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.flip_theme(cx))),
+                    div()
+                        .flex_none()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(p.accent.opacity(0.32))
+                        .bg(p.accent_soft)
+                        .text_size(px(10.))
+                        .font_weight(widgets::W600)
+                        .text_color(p.accent_text)
+                        .child(self.word("测试", "Beta")),
                 ),
-        )
+            );
+        shared_ui::sidebar(p, header)
+            .child(nav)
+            .child(div().flex_1())
+            .child(
+                shared_ui::sidebar_footer(p)
+                    .child(
+                        shared_ui::foot_entry(
+                            p,
+                            "nav-settings",
+                            "gear",
+                            self.word("设置", "Settings").into(),
+                            "Ctrl+3",
+                            self.page == Page::Settings,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.blur(cx);
+                            this.go(Page::Settings, cx);
+                        })),
+                    )
+                    .child(
+                        shared_ui::foot_entry(
+                            p,
+                            "foot-feedback",
+                            "infoCircle",
+                            self.word("问题反馈", "Feedback").into(),
+                            "",
+                            false,
+                            false,
+                        )
+                        .opacity(0.6),
+                    )
+                    .child(
+                        shared_ui::foot_entry(
+                            p,
+                            "foot-about",
+                            "info",
+                            self.word("关于", "About").into(),
+                            "",
+                            self.page == Page::About,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.go(Page::About, cx))),
+                    ),
+            )
     }
 
     fn flip_theme(&mut self, cx: &mut Context<Self>) {
         self.dark = !self.dark;
-        theme::apply(cx, self.skin, self.dark);
+        theme::apply_prefs(cx, &theme::current_prefs(), self.dark);
         cx.notify();
     }
 
     fn titlebar(&self, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let (_, _, zh, en) = self.page.nav();
+        let target_label = match self.work.install_target {
+            "SteamPTS" => "Steam PTS",
+            "GlyphLive" => "Glyph Live",
+            _ => "Steam Live",
+        };
+        let target_pill = h_flex()
+            .id("title-target-switch")
+            .items_center()
+            .gap(px(5.))
+            .h(px(24.))
+            .px(px(8.))
+            .rounded(p.radius_sm())
+            .border_1()
+            .border_color(p.line2)
+            .bg(p.panel)
+            .cursor_pointer()
+            .hover({
+                let accent = p.accent;
+                let ink = p.ink;
+                move |s| s.border_color(accent).text_color(ink)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = match this.work.install_target {
+                    "SteamLive" => "SteamPTS",
+                    "SteamPTS" => "GlyphLive",
+                    _ => "SteamLive",
+                };
+                if this.page == Page::Main && this.work.install_target != next {
+                    this.work.status = demo_pages::Status::Idle;
+                }
+                this.work.install_target = next;
+                this.target = next;
+                cx.notify();
+            }))
+            .child(widgets::icon("target", true, 12.).text_color(p.accent_text))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(widgets::W600)
+                    .text_color(p.ink2)
+                    .whitespace_nowrap()
+                    .child(target_label),
+            )
+            .child(widgets::icon("chevDown", true, 12.).text_color(p.ink3));
         shared_ui::titlebar_frame(p)
-            .child(shared_ui::titlebar_brand(p, self.word(zh, en).into()))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(shared_ui::titlebar_brand(p, self.word(zh, en).into()))
+                    .child(target_pill),
+            )
+            .child(div().flex_1())
             .child(widgets::icon_button(
                 p,
                 "title-theme",
@@ -346,7 +481,7 @@ impl ModDemo {
                 ))
                 .child(div().flex_1())
                 .child(widgets::icon("infoCircle", !p.is_prism(), 12.).text_color(p.ink3))
-                .child(self.word("在线演示 · v1.0.7", "Demo · v1.0.7"));
+                .child(self.word("在线演示 · v1.2.0", "Demo · v1.2.0"));
         }
         shared_ui::statusbar_frame(p)
             .child(
@@ -481,14 +616,38 @@ impl ModDemo {
             p,
             self.word("模组管理", "Mod manager").into(),
             self.word(
-                "冲突 · 启禁 · 配置 · 备份；网页仅模拟，不修改本机。",
-                "Conflicts · toggles · configurations · backups; sample data only.",
+                "冲突 · 启禁 · 配置 · 备份，拖入 .tmod / .cfg / 压缩包安装（网页仅模拟）",
+                "Conflicts · toggles · config · backups; sample data only.",
             )
             .into(),
             "mods",
             Some(
                 h_flex()
                     .gap(px(7.))
+                    .items_center()
+                    .child(widgets::segmented(
+                        p,
+                        "mods-view-mode",
+                        vec![
+                            widgets::seg_opt("list", self.word("列表", "List")),
+                            widgets::seg_opt("grid", self.word("网格", "Grid")),
+                        ],
+                        if self.work.mods_grid { "grid" } else { "list" },
+                        false,
+                        |this, id, _, cx| {
+                            this.work.mods_grid = id == "grid";
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(
+                        widgets::button("mods-import-btn")
+                            .primary()
+                            .icon("upload")
+                            .label(self.word("导入模组", "Import mod"))
+                            .disabled(true)
+                            .render(p),
+                    )
                     .child(
                         widgets::button("cfg-manager")
                             .icon("gear")
@@ -508,53 +667,7 @@ impl ModDemo {
                     .into_any_element(),
             ),
         );
-        let target = shared_ui::mods_target_row(
-            p,
-            widgets::segmented(
-                p,
-                "mods-target",
-                ["SteamLive", "SteamPTS", "GlyphLive"]
-                    .into_iter()
-                    .zip(["Steam Live", "Steam PTS", "Glyph Live"])
-                    .map(|(id, label)| widgets::seg_opt(id, label))
-                    .collect(),
-                self.target,
-                true,
-                |this, id, _, cx| {
-                    this.target = id;
-                    this.detail = None;
-                    cx.notify();
-                },
-                cx,
-            )
-            .into_any_element(),
-            self.word(
-                "切换仅临时查看示例目标，不改变实际配置。",
-                "Switch the sample target without changing real settings.",
-            )
-            .into(),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(11.5))
-                .text_color(p.accent_text)
-                .child(self.word("示例目录", "Sample folder")),
-        );
-        let import = shared_ui::mods_import_strip(
-            p,
-            self.word(
-                "拖入 .tmod / .cfg / 压缩包（桌面专用）",
-                "Drop .tmod / .cfg / archives (desktop only)",
-            )
-            .into(),
-            self.word("导入模组", "Import mod").into(),
-            true,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.import_notice = !this.import_notice;
-            cx.notify();
-        }));
+
         let status_opts = vec![
             widgets::seg_opt("all", self.word("全部状态", "All statuses")),
             widgets::seg_opt("on", format!("{} {count}", self.word("已启用", "Enabled"))),
@@ -770,6 +883,15 @@ impl ModDemo {
                 cx,
             );
             let row = shared_ui::mod_row(p, id.into(), enabled, has_conflicts, details, 66.)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.detail = if this.detail == Some(id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
+                    cx.notify();
+                }))
                 .justify_center()
                 .child(
                     h_flex()
@@ -798,37 +920,21 @@ impl ModDemo {
                                                 }),
                                         )
                                         .child(
-                                            h_flex()
-                                                .id(SharedString::from(format!("row-tag-{id}")))
-                                                .cursor_pointer()
-                                                .items_center()
-                                                .h(px(20.))
-                                                .px(px(8.))
-                                                .rounded(px(10.))
-                                                .bg(if self.tag == sample.tag {
-                                                    p.accent
+                                            shared_ui::mod_tag_pill(
+                                                p,
+                                                SharedString::from(format!("row-tag-{id}")),
+                                                self.tag_name(sample.tag).to_owned(),
+                                                self.tag == sample.tag,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.tag = if this.tag == sample.tag {
+                                                    "all"
                                                 } else {
-                                                    p.good
-                                                })
-                                                .text_color(if self.tag == sample.tag {
-                                                    p.accent_ink
-                                                } else if self.dark {
-                                                    p.panel
-                                                } else {
-                                                    white()
-                                                })
-                                                .text_size(px(11.))
-                                                .font_weight(widgets::W600)
-                                                .hover(|s| s.opacity(0.85))
-                                                .child(self.tag_name(sample.tag))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.tag = if this.tag == sample.tag {
-                                                        "all"
-                                                    } else {
-                                                        sample.tag
-                                                    };
-                                                    cx.notify();
-                                                })),
+                                                    sample.tag
+                                                };
+                                                cx.notify();
+                                            })),
                                         )
                                         .when(has_conflicts, |el| {
                                             el.child(
@@ -897,85 +1003,178 @@ impl ModDemo {
                                 .items_center()
                                 .gap(px(6.))
                                 .flex_none()
-                                .child(
-                                    widgets::button(SharedString::from(format!("details-{id}")))
-                                        .small()
-                                        .icon("gear")
-                                        .label(self.word("模组配置", "Mod config"))
-                                        .render(p)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                .when(sample.tag == "ui", |el| {
+                                    el.child(widgets::icon_button(
+                                        p,
+                                        SharedString::from(format!("details-{id}")),
+                                        "gear",
+                                        self.word("模组配置", "Mod config"),
+                                        false,
+                                        move |this, window, cx| {
                                             this.open_config(id, window, cx)
+                                        },
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .h(px(24.))
+                                            .px(px(7.))
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(p.sky.opacity(0.45))
+                                            .bg(p.sky.opacity(0.10))
+                                            .text_size(px(10.5))
+                                            .font_weight(widgets::W650)
+                                            .text_color(p.sky_text)
+                                            .child("SWF"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("delete-{id}")))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(26.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(p.bad.opacity(0.32))
+                                        .bg(p.bad.opacity(0.08))
+                                        .hover(|s| s.opacity(0.85))
+                                        .child(widgets::icon("trash", true, 13.).text_color(p.bad_text))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_dialog(Dialog::Delete(id), window, cx)
                                         })),
                                 )
-                                .child(toggle)
-                                .child(widgets::icon_button(
-                                    p,
-                                    SharedString::from(format!("delete-{id}")),
-                                    "trash",
-                                    self.word("删除模组", "Delete mod"),
-                                    false,
-                                    move |this, window, cx| {
-                                        this.open_dialog(Dialog::Delete(id), window, cx)
-                                    },
-                                    cx,
-                                )),
+                                .child(toggle),
                         ),
-                )
-                .when(details, |el| {
-                    el.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.))
-                            .bg(p.panel2)
-                            .text_size(px(12.))
-                            .child(format!(
-                                "{}: {}",
-                                self.word("资源重叠", "Overlapping assets"),
-                                Self::conflict_peer(id)
-                                    .map(|peer| self.sample_label(peer))
-                                    .unwrap_or_default()
-                            )),
-                    )
-                });
+                );
             rows = rows.child(row);
         }
+        let mods_list_el = shared_ui::mods_list_frame(p).child(count_bar).child(
+            v_flex().relative().flex_1().min_h_0().child(rows).child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(14.))
+                    .child(
+                        gpui_kit::base::Scrollbar::new(&self.mods_scroll)
+                            .id("mod-rows-sb")
+                            .axis(gpui_kit::base::ScrollbarAxis::Vertical)
+                            .mode(gpui_kit::base::ScrollbarMode::Always)
+                            .viewport_from_layout()
+                            .styles(|s| {
+                                s.track(|t| t.bg(gpui_kit::transparent_black()))
+                                    .track_hover(|t| t.bg(gpui_kit::transparent_black()))
+                                    .track_active(|t| t.bg(gpui_kit::transparent_black()))
+                            }),
+                    ),
+            ),
+        );
+        let mods_inspector = self.detail.and_then(|sel_id| {
+            let sample = samples().find(|s| s.id == sel_id)?;
+            let title = self.word(sample.title, sample.name).to_owned();
+            let preview = div()
+                .w_full()
+                .h(px(160.))
+                .rounded(p.radius_sm())
+                .border_1()
+                .border_color(p.line)
+                .bg(p.panel2)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(42.))
+                .text_color(p.ink3)
+                .child(title.chars().next().unwrap_or_default().to_string())
+                .into_any_element();
+            let meta = format!(
+                "TrovePal · {} · {}",
+                self.tag_name(sample.tag),
+                sample.version
+            );
+            let desc_text = if self.sample_conflict(sel_id) {
+                format!(
+                    "{}: {}",
+                    self.word("存在资源冲突，关联模组", "Asset overlap with"),
+                    Self::conflict_peer(sel_id)
+                        .map(|peer| self.sample_label(peer))
+                        .unwrap_or_default()
+                )
+            } else {
+                self.word(
+                    "这是一个示例模组，用于演示右侧检查器面板、启用切换、配置与删除流程。",
+                    "A sample mod demonstrating the inspector panel, toggle, config, and delete flows.",
+                )
+                .to_owned()
+            };
+            let desc_el = shared_ui::scroll_desc_box(
+                p,
+                "mods-desc-scroll",
+                "mods-desc-sb",
+                &self.work.mods_desc_scroll,
+                110.,
+                desc_text,
+            )
+            .into_any_element();
+            let close_btn = div()
+                .id("mods-detail-close")
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(p.ink3)
+                .hover(|s| s.text_color(p.ink))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.detail = None;
+                    cx.notify();
+                }))
+                .child(format!("{} ×", self.word("收起", "Close")))
+                .into_any_element();
+            let del_id = sample.id;
+            let actions = h_flex()
+                .w_full()
+                .justify_end()
+                .child(
+                    widgets::button("mods-inspector-delete")
+                        .small()
+                        .danger()
+                        .icon("trash")
+                        .label(self.word("删除...", "Delete..."))
+                        .render(p)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_dialog(Dialog::Delete(del_id), window, cx)
+                        })),
+                )
+                .into_any_element();
+            Some(shared_ui::mod_detail_strip(
+                p,
+                preview,
+                title,
+                meta,
+                "mods-close-wrap",
+                close_btn,
+                Some(desc_el),
+                None,
+                actions,
+            ))
+        });
         shared_ui::mods_page_frame(p)
             .child(header)
-            // Match the desktop notice slot even when no message is present.
-            .child(div())
-            .child(target)
-            .child(import)
-            .when(self.import_notice, |el| {
-                el.child(div().text_size(px(12.)).text_color(p.ink3).child(self.word(
-                    "网页只使用示例模组，不读取或上传本机文件。",
-                    "The demo does not read or upload local files.",
-                )))
-            })
             .child(toolbar)
             .child(
-                shared_ui::mods_list_frame(p).child(count_bar).child(
-                    v_flex().relative().flex_1().min_h_0().child(rows).child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .right_0()
-                            .w(px(14.))
-                            .child(
-                                gpui_kit::base::Scrollbar::new(&self.mods_scroll)
-                                    .id("mod-rows-sb")
-                                    .axis(gpui_kit::base::ScrollbarAxis::Vertical)
-                                    .mode(gpui_kit::base::ScrollbarMode::Always)
-                                    .viewport_from_layout()
-                                    .styles(|s| {
-                                        s.track(|t| t.bg(gpui_kit::transparent_black()))
-                                            .track_hover(|t| t.bg(gpui_kit::transparent_black()))
-                                            .track_active(|t| t.bg(gpui_kit::transparent_black()))
-                                    }),
-                            ),
-                    ),
-                ),
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .gap(px(10.))
+                    .child(v_flex().flex_1().min_w_0().min_h_0().h_full().child(mods_list_el))
+                    .when_some(mods_inspector, |el, panel| el.child(panel)),
             )
             .when(self.library().last_toggle.is_some(), |body| {
                 body.child(
@@ -1091,13 +1290,8 @@ pub fn start() {
             .expect("Noto Sans");
         gpui_kit::init(cx);
         let dark = initial_dark();
-        let skin = if initial_prism() {
-            Skin::Prism
-        } else {
-            Skin::Refined
-        };
-        theme::apply(cx, skin, dark);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        theme::apply_prefs(cx, &theme::current_prefs(), dark);
+        gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             window.on_next_frame(|_, _| demo_ready());
             let view = cx.new(|cx| ModDemo::new(window, dark, cx));
             let weak = view.downgrade();
@@ -1108,6 +1302,6 @@ pub fn start() {
             set_navigator(navigate.into_js_value());
             view
         })
-        .expect("open web demo");
+        .detach();
     });
 }

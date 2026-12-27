@@ -20,6 +20,7 @@ mod shell;
 mod shared_ui;
 mod theme;
 mod thumbs;
+mod views;
 mod widgets;
 
 use std::sync::Arc;

@@ -68,36 +68,16 @@ impl AppShell {
             ("install", i18n::t("settings.tabInstall")),
             ("data", i18n::t("settings.tabData")),
         ];
-        let mut sub_nav = v_flex()
-            .w(px(152.))
-            .flex_none()
-            .gap(px(2.))
-            .pr(px(12.))
-            .border_r_1()
-            .border_color(p.line);
-        for (id, label) in tab_items {
-            let active = self.settings_tab.id() == id;
-            let tab_id: &'static str = id;
-            let item = div()
-                .id(SharedString::from(format!("settings-nav-{tab_id}")))
-                .w_full()
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(p.radius_sm())
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .font_weight(if active {
-                    widgets::W600
-                } else {
-                    widgets::W400
-                })
-                .text_color(if active { p.ink } else { p.ink2 })
-                .when(active, |el| el.bg(p.accent_soft))
-                .when(!active, |el| el.hover(move |s| s.bg(p.hover).text_color(p.ink)))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_settings_tab(tab_id, cx)))
-                .child(label);
-            sub_nav = sub_nav.child(item);
-        }
+        let nav_items = tab_items
+            .into_iter()
+            .map(|(id, label)| {
+                let active = self.settings_tab.id() == id;
+                let tab_id: &'static str = id;
+                crate::views::settings::sub_nav_item(&p, tab_id, label, active)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_settings_tab(tab_id, cx)))
+                    .into_any_element()
+            })
+            .collect();
 
         let panel_content = match self.settings_tab {
             SettingsTab::General => v_flex()
@@ -141,12 +121,7 @@ impl AppShell {
             .child(crate::pages::stagger(
                 "settings",
                 2,
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap(px(16.))
-                    .child(sub_nav)
-                    .child(v_flex().flex_1().min_w_0().child(panel_content)),
+                crate::views::settings::layout(&p, nav_items, panel_content),
             ));
         div()
             .relative()

@@ -105,18 +105,32 @@ impl ModDemo {
                     "Game launch, network acceleration, and account links.",
                 ),
                 Some(
-                    self.action(
-                        p,
-                        "launch-settings",
-                        self.word("加速设置", "Network settings"),
-                        false,
-                        |this, _, cx| {
-                            this.work.settings_tab = "accel";
-                            this.go(Page::Settings, cx);
-                        },
-                        cx,
-                    )
-                    .into_any_element(),
+                    h_flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            widgets::button("launch-install-settings")
+                                .small()
+                                .icon("folder")
+                                .label(self.word("安装设置", "Install settings"))
+                                .render(p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.work.settings_tab = "install";
+                                    this.go(Page::Settings, cx);
+                                })),
+                        )
+                        .child(
+                            widgets::button("launch-accel-settings")
+                                .small()
+                                .icon("gear")
+                                .label(self.word("加速设置", "Network settings"))
+                                .render(p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.work.settings_tab = "accel";
+                                    this.go(Page::Settings, cx);
+                                })),
+                        )
+                        .into_any_element(),
                 ),
             ),
             Page::Settings => (
@@ -124,40 +138,61 @@ impl ModDemo {
                     "调整界面、游戏目标、路径与启动项。",
                     "Appearance, game target, paths, and startup.",
                 ),
-                Some(
-                    self.action(
-                        p,
-                        "settings-back",
-                        self.word("返回", "Back"),
-                        false,
-                        |this, _, cx| this.go(Page::Main, cx),
-                        cx,
-                    )
-                    .into_any_element(),
-                ),
+                None,
             ),
             Page::Online => (
                 self.word(
-                    "浏览示例模组并体验下载流程。",
-                    "Browse sample mods and preview installation.",
+                    "从 Trovesaurus 目录下载模组，下载后导入当前游戏目标（仅模拟）",
+                    "Download mods from the catalog and import into the active target (simulated).",
                 ),
                 Some(
-                    self.action(
-                        p,
-                        "catalog-reset",
-                        self.word("刷新目录", "Refresh catalog"),
-                        matches!(self.work.status, Status::Running(_)),
-                        |this, w, cx| {
-                            this.work.online_empty = false;
-                            this.work.catalog_tag = "all";
-                            this.work.status = Status::Idle;
-                            this.catalog_search
-                                .update(cx, |input, cx| input.set_value("", w, cx));
-                            cx.notify();
-                        },
-                        cx,
-                    )
-                    .into_any_element(),
+                    h_flex()
+                        .gap(px(7.))
+                        .items_center()
+                        .child(
+                            widgets::button("catalog-downloads-toggle")
+                                .small()
+                                .icon("download")
+                                .label(self.word("下载记录", "Downloads"))
+                                .disabled(true)
+                                .render(p),
+                        )
+                        .child(widgets::segmented(
+                            p,
+                            "catalog-view-mode",
+                            vec![
+                                widgets::seg_opt("list", self.word("列表", "List")),
+                                widgets::seg_opt("grid", self.word("网格", "Grid")),
+                            ],
+                            if self.work.catalog_grid {
+                                "grid"
+                            } else {
+                                "list"
+                            },
+                            false,
+                            |this, id, _, cx| {
+                                this.work.catalog_grid = id == "grid";
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(
+                            widgets::button("catalog-refresh")
+                                .small()
+                                .icon("refresh")
+                                .label(self.word("刷新", "Refresh"))
+                                .disabled(matches!(self.work.status, Status::Running(_)))
+                                .render(p)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.work.online_empty = false;
+                                    this.work.catalog_tag = "all";
+                                    this.work.status = Status::Idle;
+                                    this.catalog_search
+                                        .update(cx, |input, cx| input.set_value("", w, cx));
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
                 ),
             ),
             Page::About => (
@@ -183,40 +218,9 @@ impl ModDemo {
     }
 
     pub(super) fn home_content(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let target = shared_ui::target_card_frame(p)
-            .h(px(56.))
-            .child(
-                self.tile(p, "target")
-                    .size(px(26.))
-                    .when(p.is_prism(), |r| {
-                        r.bg(p.tint_sun).border_2().border_color(p.line2)
-                    }),
-            )
-            .child(
-                v_flex()
-                    .gap(px(1.))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(p.ink2)
-                            .font_weight(widgets::W600)
-                            .child(self.word("安装目标", "Installation target")),
-                    )
-                    .child(self.desc(
-                        p,
-                        self.word(
-                            "语言、字体与更新都会作用于所选目标",
-                            "Language, fonts, and updates apply to this sample target.",
-                        ),
-                    )),
-            )
-            .child(self.target_tabs(p, cx));
         let hero = self.translation_hero(p, cx);
         v_flex()
             .gap(px(if p.is_prism() { 12. } else { 10. }))
-            .child(target)
             .child(hero)
             .child(self.game_settings(p, cx))
     }
@@ -721,8 +725,7 @@ impl ModDemo {
                     .items_center()
                     .gap(px(8.))
                     .h(px(if prism { 34. } else { 32. }))
-                    .pl(px(10.))
-                    .pr(px(20.))
+                    .px(px(10.))
                     .rounded(px(if prism && active { 9. } else { 5. }))
                     .text_size(px(12.5))
                     .cursor_pointer()
@@ -746,9 +749,9 @@ impl ModDemo {
                     .child(div().w(px(16.)).flex_none().when(active, |el| {
                         el.child(widgets::icon("check", !prism, 13.).text_color(p.accent_text))
                     }))
-                    .when(font, |row| row.child(small(code).w(px(16.))))
-                    .child(div().min_w_0().truncate().child(name))
-                    .when(!font, |row| row.child(small(code)))
+                    .when(font, |row| row.child(small(code).w(px(16.)).flex_none()))
+                    .child(div().whitespace_nowrap().child(name))
+                    .when(!font, |row| row.child(small(code).flex_none()))
                     .when(font && i == 0, |row| {
                         row.child(
                             small(self.word("默认", "Default"))
@@ -799,8 +802,7 @@ impl ModDemo {
                     .gap(px(2.))
                     .pt(px(4.))
                     .pb(px(6.))
-                    .pl(px(6.))
-                    .pr(px(30.))
+                    .px(px(6.))
                     .border_t_1()
                     .border_dashed()
                     .border_color(if prism { p.line_soft } else { p.line2 })
@@ -808,24 +810,24 @@ impl ModDemo {
             )
     }
     pub(super) fn settings_content(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let tabs = widgets::segmented(
-            p,
-            "settings-tabs",
-            vec![
-                widgets::seg_opt("general", self.word("常规", "General")),
-                widgets::seg_opt("accel", self.word("网络加速", "Network")),
-                widgets::seg_opt("look", self.word("外观与语言", "Appearance")),
-                widgets::seg_opt("install", self.word("安装目标", "Installation")),
-                widgets::seg_opt("data", self.word("用户数据", "Data")),
-            ],
-            self.work.settings_tab,
-            false,
-            |this, id, _, cx| {
-                this.work.settings_tab = id;
-                cx.notify();
-            },
-            cx,
-        );
+        let nav_items = [
+            ("general", self.word("常规", "General")),
+            ("accel", self.word("网络加速", "Network")),
+            ("look", self.word("外观与语言", "Appearance")),
+            ("install", self.word("安装目标", "Installation")),
+            ("data", self.word("用户数据", "Data")),
+        ]
+        .into_iter()
+        .map(|(id, label)| {
+            let active = self.work.settings_tab == id;
+            crate::views::settings::sub_nav_item(p, id, label, active)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.work.settings_tab = id;
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+        .collect();
         let sample = self.word(
             "仅改变演示状态，刷新后重置。",
             "Changes only affect this demo and reset on reload.",
@@ -881,22 +883,7 @@ impl ModDemo {
                     )),
             ),
             "look" => {
-                let skin = widgets::segmented(
-                    p,
-                    "skin",
-                    vec![
-                        widgets::seg_opt("refined", self.word("默认风格", "Refined")),
-                        widgets::seg_opt("prism", self.word("贴纸风格", "Prism")),
-                    ],
-                    self.skin.as_str(),
-                    false,
-                    |this, id, _, cx| {
-                        this.skin = Skin::parse(id);
-                        theme::apply(cx, this.skin, this.dark);
-                        cx.notify();
-                    },
-                    cx,
-                );
+                let prefs = theme::current_prefs();
                 let lang = widgets::segmented(
                     p,
                     "ui-lang",
@@ -908,6 +895,56 @@ impl ModDemo {
                     false,
                     |this, id, _, cx| {
                         this.english = id == "en";
+                        cx.notify();
+                    },
+                    cx,
+                );
+                let mut schemes = h_flex().gap(px(6.)).flex_wrap();
+                for scheme in theme::AccentScheme::PRESETS {
+                    let active = prefs.scheme == scheme;
+                    schemes = schemes.child(
+                        crate::views::settings::scheme_chip(p, scheme, self.dark, active).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let mut next = theme::current_prefs();
+                                next.scheme = scheme;
+                                theme::apply_prefs(cx, &next, this.dark);
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                let radius = widgets::segmented(
+                    p,
+                    "radius-tier",
+                    vec![
+                        widgets::seg_opt("sharp", self.word("锐利", "Sharp")),
+                        widgets::seg_opt("default", self.word("标准", "Default")),
+                        widgets::seg_opt("soft", self.word("柔和", "Soft")),
+                    ],
+                    prefs.radius.as_str(),
+                    false,
+                    |this, id, _, cx| {
+                        let mut next = theme::current_prefs();
+                        next.radius = theme::RadiusTier::parse(id);
+                        theme::apply_prefs(cx, &next, this.dark);
+                        cx.notify();
+                    },
+                    cx,
+                );
+                let scale = widgets::segmented(
+                    p,
+                    "font-scale",
+                    vec![
+                        widgets::seg_opt("compact", self.word("紧凑", "Compact")),
+                        widgets::seg_opt("default", self.word("标准", "Default")),
+                        widgets::seg_opt("comfortable", self.word("宽松", "Comfortable")),
+                    ],
+                    prefs.scale.as_str(),
+                    false,
+                    |this, id, _, cx| {
+                        let mut next = theme::current_prefs();
+                        next.scale = theme::FontScale::parse(id);
+                        theme::apply_prefs(cx, &next, this.dark);
                         cx.notify();
                     },
                     cx,
@@ -944,12 +981,42 @@ impl ModDemo {
                             )
                             .into_any_element(),
                         ))
+                        .child(
+                            v_flex()
+                                .id("set-scheme")
+                                .w_full()
+                                .gap(px(8.))
+                                .py(px(10.))
+                                .px(px(14.))
+                                .border_t_1()
+                                .border_color(p.line)
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(widgets::W600)
+                                                .text_color(p.ink)
+                                                .child(self.word("配色方案", "Color scheme")),
+                                        )
+                                        .child(self.desc(p, sample)),
+                                )
+                                .child(schemes),
+                        )
                         .child(shared_ui::set_line(
                             p,
-                            "set-skin",
-                            self.word("界面皮肤", "Interface skin").into(),
+                            "set-radius",
+                            self.word("圆角风格", "Corner radius").into(),
                             sample.into(),
-                            skin.into_any_element(),
+                            radius.into_any_element(),
+                        ))
+                        .child(shared_ui::set_line(
+                            p,
+                            "set-scale",
+                            self.word("字号大小", "Font scale").into(),
+                            sample.into(),
+                            scale.into_any_element(),
                         ))
                         .child(shared_ui::set_line(
                             p,
@@ -964,7 +1031,7 @@ impl ModDemo {
                                 true,
                                 |this, on, cx| {
                                     this.dark = on;
-                                    theme::apply(cx, this.skin, on);
+                                    theme::apply_prefs(cx, &theme::current_prefs(), on);
                                     cx.notify();
                                 },
                                 cx,
@@ -1045,145 +1112,234 @@ impl ModDemo {
                 )),
             ),
         };
-        v_flex().gap_3().child(h_flex().child(tabs)).child(view)
+        crate::views::settings::layout(p, nav_items, view.into_any_element())
     }
 
     pub(super) fn launch_content(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        v_flex()
-            .gap_3()
-            .child(
-                self.group(
-                    p,
-                    "spark",
-                    self.word("游戏启动", "Game launch"),
-                    v_flex()
-                        .child(shared_ui::set_line(
-                            p,
-                            "launch-row",
-                            self.work_title(),
-                            self.launch_choice(),
-                            h_flex()
-                                .gap_2()
-                                .child(self.action(
-                                    p,
-                                    "launch-location",
-                                    self.word("切换示例位置", "Cycle sample location"),
-                                    false,
-                                    |this, _, cx| {
-                                        this.work.example_location ^= 1;
-                                        this.work.status = Status::Idle;
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                                .child(self.action(
-                                    p,
-                                    "launch-option",
-                                    self.word("切换启动项", "Cycle launch option"),
-                                    false,
-                                    |this, _, cx| {
-                                        this.work.launch_selection ^= 1;
-                                        this.work.status = Status::Idle;
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                                .child(self.action(
-                                    p,
-                                    "launch-simulate",
-                                    self.word("模拟启动", "Simulate launch"),
-                                    false,
-                                    |this, _, cx| {
-                                        this.work.status = Status::Success;
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                                .into_any_element(),
-                        ))
-                        .child(self.desc(p, self.status_label()).py_2()),
-                ),
+        let accel_on = self.work.accel_running;
+        let (status_text, fg, border, bg) = if accel_on {
+            (
+                self.word("加速中", "Accelerating"),
+                p.good_text,
+                p.good.opacity(0.35),
+                p.good.opacity(0.08),
             )
+        } else {
+            (
+                self.word("已停止", "Stopped"),
+                p.ink3,
+                p.line2,
+                p.panel2,
+            )
+        };
+        let launch_card = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(11.))
+            .min_h(px(46.))
+            .py_2()
+            .px(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.panel)
+            .child(self.tile(p, "power").size(px(26.)))
             .child(
-                self.group(
-                    p,
-                    "refresh",
-                    self.word("网络加速", "Network acceleration"),
-                    v_flex().child(shared_ui::set_line(
+                v_flex()
+                    .gap(px(1.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(widgets::W600)
+                            .text_color(p.ink2)
+                            .child(self.work_title()),
+                    )
+                    .child(self.desc(
                         p,
-                        "launch-network",
-                        self.word("加速服务", "Acceleration service").into(),
-                        self.word("不会运行本机服务。", "No local service is started.")
-                            .into(),
-                        self.action(
-                            p,
-                            "launch-accel",
-                            self.word("设置", "Settings"),
-                            false,
-                            |this, _, cx| {
-                                this.work.settings_tab = "accel";
-                                this.go(Page::Settings, cx);
-                            },
-                            cx,
-                        )
-                        .into_any_element(),
-                    )),
-                ),
-            )
-            .child(
-                self.group(
-                    p,
-                    "target",
-                    self.word("当前目标", "Current target"),
-                    v_flex().child(shared_ui::set_line(
-                        p,
-                        "launch-target-label",
-                        self.target_name().into(),
-                        "<sample>/Trove/Live".into(),
-                        self.action(
-                            p,
-                            "launch-install",
-                            self.word("安装设置", "Installation settings"),
-                            false,
-                            |this, _, cx| {
-                                this.work.settings_tab = "install";
-                                this.go(Page::Settings, cx);
-                            },
-                            cx,
-                        )
-                        .into_any_element(),
-                    )),
-                ),
-            )
-            .child(
-                self.group(
-                    p,
-                    "accounts",
-                    self.word("账号注册与社区", "Accounts and community"),
-                    v_flex()
-                        .py_2()
-                        .gap_2()
-                        .child(self.desc(
-                            p,
-                            self.word(
-                                "网页演示不发起登录或打开第三方页面。",
-                                "The demo does not initiate sign-in or open third-party pages.",
-                            ),
-                        ))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .children(["Glyph", "Trove", "Trovesaurus"].map(|name| {
-                                    widgets::button(name)
-                                        .small()
-                                        .icon("external")
-                                        .label(name)
-                                        .disabled(true)
-                                        .render(p)
-                                })),
+                        self.word(
+                            "通过 Glyph 客户端启动游戏（仅模拟）",
+                            "Launch via Glyph client (simulated only)",
                         ),
-                ),
+                    )),
             )
+            .child(
+                widgets::button("launch-glyph")
+                    .primary()
+                    .icon("power")
+                    .label(self.word("启动 Glyph", "Launch Glyph"))
+                    .render(p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.work.status = Status::Success;
+                        cx.notify();
+                    })),
+            );
+        let service_card = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(11.))
+            .min_h(px(46.))
+            .py_2()
+            .px(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.panel)
+            .child(self.tile(p, "spark").size(px(26.)))
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(widgets::W600)
+                                    .text_color(p.ink2)
+                                    .child(self.word("加速服务", "Acceleration service")),
+                            )
+                            .child(widgets::badge(p, status_text, fg, border, bg, true, false)),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                h_flex()
+                                    .id("accel-toggle-game")
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(if self.work.accel_game {
+                                        p.ink
+                                    } else {
+                                        p.ink3
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.work.accel_running {
+                                            this.work.accel_game = !this.work.accel_game;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(div().size(px(8.)).rounded_full().bg(
+                                        if self.work.accel_game {
+                                            p.accent
+                                        } else {
+                                            p.line2
+                                        },
+                                    ))
+                                    .child(self.word("游戏更新", "Game update")),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("accel-toggle-captcha")
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(if self.work.accel_captcha {
+                                        p.ink
+                                    } else {
+                                        p.ink3
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.work.accel_running {
+                                            this.work.accel_captcha = !this.work.accel_captcha;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(div().size(px(8.)).rounded_full().bg(
+                                        if self.work.accel_captcha {
+                                            p.accent
+                                        } else {
+                                            p.line2
+                                        },
+                                    ))
+                                    .child(self.word("验证码加速", "Captcha proxy")),
+                            ),
+                    ),
+            )
+            .child(
+                widgets::button("accel-start-stop")
+                    .primary()
+                    .icon(if accel_on { "close" } else { "spark" })
+                    .label(if accel_on {
+                        self.word("停止加速", "Stop")
+                    } else {
+                        self.word("启动加速", "Start")
+                    })
+                    .render(p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.work.accel_running = !this.work.accel_running;
+                        this.work.status = if this.work.accel_running {
+                            Status::Success
+                        } else {
+                            Status::Idle
+                        };
+                        cx.notify();
+                    })),
+            );
+        let accounts_card = self.group(
+            p,
+            "accounts",
+            self.word("账号注册与社区", "Accounts and community"),
+            v_flex()
+                .w_full()
+                .gap(px(10.))
+                .py(px(8.))
+                .child(self.desc(
+                    p,
+                    self.word(
+                        "网页演示不发起登录或打开第三方页面。",
+                        "The demo does not initiate sign-in or open third-party pages.",
+                    ),
+                ))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .children(["Glyph", "Trove", "Trovesaurus"].map(|name| {
+                            widgets::button(name)
+                                .small()
+                                .icon("external")
+                                .label(name)
+                                .disabled(true)
+                                .render(p)
+                        })),
+                )
+                .when(!accel_on, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(widgets::icon("warn", false, 13.).text_color(p.warn))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(p.warn)
+                                    .child(self.word(
+                                        "未开启验证码反代时，注册页的谷歌验证码可能无法加载。",
+                                        "Without captcha proxy enabled, Google reCAPTCHA may fail to load.",
+                                    )),
+                            ),
+                    )
+                }),
+        );
+        v_flex()
+            .gap(px(12.))
+            .child(launch_card)
+            .child(service_card)
+            .child(accounts_card)
     }
 
     pub(super) fn catalog_indices(&self, cx: &Context<Self>) -> Vec<usize> {
@@ -1308,191 +1464,512 @@ impl ModDemo {
             let (sample, downloads) = &CATALOG[i];
             let tag = sample.tag;
             let title = self.word(sample.title, sample.name);
+            let installed = self.install_library().contains(sample.id);
             let active = self.work.online_selection == i && self.work.catalog_detail;
             let running = matches!(self.work.status, Status::Running(_));
+            let recent = if i == 0 { 89 } else { 42 };
             rows = rows.child(
-                shared_ui::mod_row(p, ("catalog-row", i).into(), true, false, false, 96.)
+                shared_ui::mod_row(p, ("catalog-row", i).into(), true, false, active, 68.)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.work.online_selection == i && this.work.catalog_detail {
+                            this.work.catalog_detail = false;
+                        } else {
+                            this.work.online_selection = i;
+                            this.work.catalog_detail = true;
+                        }
+                        this.work.status = Status::Idle;
+                        cx.notify();
+                    }))
                     .justify_center()
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
-                            .gap_3()
+                            .gap(px(12.))
                             .child(
-                                div()
-                                    .w(px(88.))
-                                    .h(px(64.))
-                                    .flex_none()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(p.line2)
-                                    .bg(p.panel2)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(21.))
-                                    .text_color(p.ink3)
-                                    .child(title.chars().next().unwrap_or_default().to_string()),
+                                shared_ui::mod_thumb(p, SharedString::from(format!("cat-thumb-{i}")).into())
+                                    .child(shared_ui::mod_thumb_placeholder(p, title)),
                             )
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_1()
+                                    .gap(px(4.))
                                     .child(
                                         h_flex()
                                             .items_center()
-                                            .gap_2()
-                                            .child(div().font_weight(widgets::W650).child(title))
-                                            .child(self.desc(p, self.tag_name(tag))),
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.5))
+                                                    .font_weight(widgets::W650)
+                                                    .text_color(p.ink)
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(shared_ui::mod_tag_pill(
+                                                p,
+                                                SharedString::from(format!("cat-tag-{i}")),
+                                                self.tag_name(tag).to_owned(),
+                                                self.work.catalog_tag == tag,
+                                            ))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(3.))
+                                                    .h(px(20.))
+                                                    .px(px(6.))
+                                                    .rounded(px(10.))
+                                                    .border_1()
+                                                    .border_color(p.bad.opacity(0.35))
+                                                    .bg(p.bad.opacity(0.08))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(widgets::W600)
+                                                    .text_color(p.bad_text)
+                                                    .child(div().size(px(4.)).rounded_full().bg(p.bad))
+                                                    .child(self.word("热门", "Hot")),
+                                            ),
                                     )
-                                    .child(self.desc(
-                                        p,
-                                        format!(
-                                            "TrovePal · {} {downloads}",
-                                            self.word("示例下载", "Sample downloads")
-                                        ),
-                                    )),
+                                    .child(
+                                        self.desc(
+                                            p,
+                                            format!(
+                                                "TrovePal · {} {recent} · {} {downloads} · {}: 1.0 · {}: TMOD",
+                                                self.word("近期下载", "Recent"),
+                                                self.word("总下载", "Total"),
+                                                self.word("版本", "Ver"),
+                                                self.word("类型", "Type"),
+                                            ),
+                                        )
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis(),
+                                    ),
                             )
                             .child(
-                                v_flex()
-                                    .items_end()
-                                    .gap(px(5.))
-                                    .child(self.action(
-                                        p,
-                                        SharedString::from(format!("install-{}", sample.id)),
-                                        if self.install_library().contains(sample.id) {
-                                            self.word("已模拟安装", "Installed (demo)")
-                                        } else {
-                                            self.word("模拟下载", "Simulate download")
-                                        },
-                                        running,
-                                        move |this, _, cx| {
-                                            this.work.online_selection = i;
-                                            this.work.catalog_detail = true;
-                                            this.start_mock(true, cx);
-                                        },
-                                        cx,
-                                    ))
-                                    .child(self.action(
-                                        p,
-                                        SharedString::from(format!("details-{}", sample.id)),
-                                        if active {
-                                            self.word("收起", "Collapse")
-                                        } else {
-                                            self.word("详情", "Details")
-                                        },
-                                        running,
-                                        move |this, _, cx| {
-                                            this.work.online_selection = i;
-                                            this.work.catalog_detail = !active;
-                                            this.work.status = Status::Idle;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(if installed {
+                                        widgets::badge(
+                                            p,
+                                            self.word("已安装", "Installed"),
+                                            p.good_text,
+                                            p.good.opacity(0.35),
+                                            p.good.opacity(0.08),
+                                            false,
+                                            false,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        widgets::button(SharedString::from(format!("install-{}", sample.id)))
+                                            .small()
+                                            .icon("download")
+                                            .label(self.word("下载", "Download"))
+                                            .disabled(running)
+                                            .render(p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.work.online_selection = i;
+                                                this.work.catalog_detail = true;
+                                                this.start_mock(true, cx);
+                                            }))
+                                            .into_any_element()
+                                    })
+                                    .child(widgets::icon("external", true, 12.).text_color(p.ink3))
+                                    .child(
+                                        div()
+                                            .font_family(widgets::MONO_FONT)
+                                            .text_size(px(11.))
+                                            .text_color(p.ink3)
+                                            .whitespace_nowrap()
+                                            .child(sample.version),
+                                    ),
                             ),
-                    )
-                    .when(active, |el| {
-                        el.child(self.operation_card(p, title, true, cx).mt(px(6.)))
-                    }),
+                    ),
             );
         }
+        let body_panel = if self.work.catalog_grid && !shown.is_empty() {
+            let mut cards = Vec::new();
+            for i in shown.iter().copied() {
+                let (sample, downloads) = &CATALOG[i];
+                let tag = sample.tag;
+                let title = self.word(sample.title, sample.name);
+                let running = matches!(self.work.status, Status::Running(_));
+                cards.push(
+                    v_flex()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.panel)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(110.))
+                                .bg(p.panel2)
+                                .border_b_1()
+                                .border_color(p.line)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(32.))
+                                .text_color(p.ink3)
+                                .child(title.chars().next().unwrap_or_default().to_string()),
+                        )
+                        .child(
+                            v_flex()
+                                .p(px(10.))
+                                .gap(px(6.))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_weight(widgets::W650)
+                                                .text_size(px(13.))
+                                                .child(title),
+                                        )
+                                        .child(self.desc(p, self.tag_name(tag))),
+                                )
+                                .child(self.desc(
+                                    p,
+                                    format!(
+                                        "TrovePal · {} {downloads}",
+                                        self.word("示例下载", "Downloads")
+                                    ),
+                                ))
+                                .child(self.action(
+                                    p,
+                                    SharedString::from(format!("grid-install-{}", sample.id)),
+                                    if self.install_library().contains(sample.id) {
+                                        self.word("已模拟安装", "Installed")
+                                    } else {
+                                        self.word("模拟下载", "Download")
+                                    },
+                                    running,
+                                    move |this, _, cx| {
+                                        this.work.online_selection = i;
+                                        this.work.catalog_detail = true;
+                                        this.start_mock(true, cx);
+                                    },
+                                    cx,
+                                )),
+                        ),
+                );
+            }
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(div().w_full().grid().grid_cols(3).gap(px(12.)).children(cards))
+                .into_any_element()
+        } else {
+            let list_el = shared_ui::list_panel_frame(p, "catalog-list-panel")
+                .child(shared_ui::mods_list_count(
+                    p,
+                    format!("{} {} {}", self.word("共", "Total"), shown.len(), self.word("个模组", "mods")),
+                ))
+                .child(rows);
+            let inspector = (self.work.catalog_detail && !shown.is_empty()).then(|| {
+                let idx = self.work.online_selection.min(CATALOG.len().saturating_sub(1));
+                let (sample, downloads) = &CATALOG[idx];
+                let title = self.word(sample.title, sample.name).to_owned();
+                let installed = self.install_library().contains(sample.id);
+                let running = matches!(self.work.status, Status::Running(_));
+                let preview = div()
+                    .w_full()
+                    .h(px(160.))
+                    .rounded(p.radius_sm())
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.panel2)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(42.))
+                    .text_color(p.ink3)
+                    .child(title.chars().next().unwrap_or_default().to_string())
+                    .into_any_element();
+                let meta = format!(
+                    "TrovePal · {} · {} {downloads} · {}",
+                    self.tag_name(sample.tag),
+                    self.word("总下载", "Total"),
+                    sample.version
+                );
+                let desc = shared_ui::scroll_desc_box(
+                    p,
+                    "cat-desc-scroll",
+                    "cat-desc-sb",
+                    &self.work.catalog_desc_scroll,
+                    110.,
+                    self.word(
+                        "这是一个浏览器演示用的示例模组。点击下方按钮将在内存中模拟下载并导入当前游戏目标，不会访问网络或修改本地文件。",
+                        "A sample mod for the browser demo. Clicking download simulates importing into the active target in memory only.",
+                    )
+                    .to_owned(),
+                )
+                .into_any_element();
+                let close_btn = div()
+                    .id("cat-detail-close")
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(p.ink3)
+                    .hover(|s| s.text_color(p.ink))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.work.catalog_detail = false;
+                        cx.notify();
+                    }))
+                    .child(format!("{} ×", self.word("收起", "Close")))
+                    .into_any_element();
+                let action_label = if installed {
+                    self.word("在模组管理中查看", "View in mod manager").to_owned()
+                } else {
+                    format!(
+                        "{} {}",
+                        self.word("下载并导入", "Download & import into"),
+                        self.target_name()
+                    )
+                };
+                let sample_title_for_nav = self.word(sample.title, sample.name);
+                let primary_btn = widgets::button("cat-inspector-install")
+                    .primary()
+                    .icon(if installed { "arrowRight" } else { "download" })
+                    .label(action_label)
+                    .disabled(running)
+                    .render(p)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if installed {
+                            this.target = this.work.install_target;
+                            this.clear_filters(window, cx);
+                            this.detail = None;
+                            this.search.update(cx, |input, cx| {
+                                input.set_value(sample_title_for_nav, window, cx)
+                            });
+                            this.go(Page::Mods, cx);
+                        } else {
+                            this.start_mock(true, cx);
+                        }
+                    }));
+                let open_ext = widgets::button("cat-inspector-ext")
+                    .small()
+                    .icon("external")
+                    .label(self.word("打开 Trovesaurus", "Open Trovesaurus"))
+                    .disabled(true)
+                    .render(p);
+                let actions = v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(primary_btn)
+                    .child(open_ext)
+                    .into_any_element();
+                shared_ui::mod_detail_strip(
+                    p,
+                    preview,
+                    title,
+                    meta,
+                    "cat-close-wrap",
+                    close_btn,
+                    Some(desc),
+                    None,
+                    actions,
+                )
+            });
+            h_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .items_stretch()
+                .gap(px(10.))
+                .child(v_flex().flex_1().min_w_0().min_h_0().h_full().child(list_el))
+                .when_some(inspector, |el, panel| el.child(panel))
+                .into_any_element()
+        };
         shared_ui::list_page_frame(p, "catalog-page")
             .child(self.content_header(p, cx))
             .child(toolbar)
-            .child(
-                shared_ui::list_panel_frame(p, "catalog-list-panel")
-                    .child(shared_ui::mods_list_count(
-                        p,
-                        format!("{} {}", self.word("示例模组", "Sample mods"), shown.len()),
-                    ))
-                    .child(rows),
-            )
+            .child(body_panel)
             .into_any_element()
     }
 
     pub(super) fn about_content(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let brand = shared_ui::panel(p, 20., 4.)
-            .py(px(22.))
-            .px(px(24.))
-            .gap_3()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(15.))
-                    .child(gpui_kit::img("brand.png").size(px(if p.is_prism() {
-                        64.
-                    } else {
-                        42.
-                    })))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(if p.is_prism() { 25. } else { 18. }))
-                                    .font_weight(widgets::W800)
-                                    .child("TrovePal Tools"),
-                            )
-                            .child(self.desc(
-                                p,
-                                self.word(
-                                    "Trove 汉化工具箱 · 浏览器演示",
-                                    "Trove localization toolbox · Browser demo",
-                                ),
-                            )),
-                    )
-                    .child(widgets::badge(
-                        p,
-                        format!("WASM v{}", env!("CARGO_PKG_VERSION")),
-                        p.accent_text,
-                        p.line,
-                        p.input,
-                        false,
-                        false,
-                    )),
-            );
-        let licenses = shared_ui::panel(p, 20., 4.)
-            .py(px(12.))
-            .px(px(14.))
-            .gap_2()
-            .child(widgets::section_title(
+        let brand_actions = vec![
+            widgets::button("open-home")
+                .small()
+                .primary()
+                .icon("globe")
+                .label(self.word("访问主页", "Website"))
+                .disabled(true)
+                .render(p)
+                .into_any_element(),
+            widgets::button("open-release")
+                .small()
+                .icon("download")
+                .label(self.word("软件下载页", "Download page"))
+                .disabled(true)
+                .render(p)
+                .into_any_element(),
+            widgets::button("open-github-repo")
+                .small()
+                .icon("github")
+                .label(self.word("GitHub 仓库", "GitHub Repo"))
+                .disabled(true)
+                .render(p)
+                .into_any_element(),
+            widgets::button("open-feedback")
+                .small()
+                .kind(widgets::BtnKind::Quiet)
+                .icon("infoCircle")
+                .label(self.word("问题反馈", "Feedback"))
+                .disabled(true)
+                .render(p)
+                .into_any_element(),
+        ];
+        let socials = [
+            ("qq1", self.word("QQ 一群", "QQ Group 1"), "qq", 0x12B7F5),
+            ("qq2", self.word("QQ 二群", "QQ Group 2"), "qq", 0x12B7F5),
+            ("bilibili", self.word("B站主页", "Bilibili"), "bilibili", 0x00AEEC),
+            ("afdian", self.word("爱发电", "Afdian"), "afdian", 0x946CE6),
+        ]
+        .into_iter()
+        .map(|(id, label, icon, color)| {
+            crate::views::about::social_pill(
                 p,
-                "info",
-                self.word("开源许可", "Open-source licenses"),
-            ))
-            .child(self.desc(
-                p,
-                self.word(
-                    "下列组件用于本网页演示。",
-                    "Components used by the browser demo.",
-                ),
-            ))
-            .child(
-                h_flex().gap_3().children(
-                    [
-                        ("gpui-kit", "Apache-2.0"),
-                        ("wasm-bindgen", "MIT OR Apache-2.0"),
-                        ("Noto Sans", "SIL OFL 1.1"),
-                    ]
-                    .map(|(name, license)| {
-                        v_flex()
-                            .flex_1()
-                            .p_2()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(p.line)
-                            .child(div().font_weight(widgets::W600).child(name))
-                            .child(self.desc(p, license))
-                    }),
-                ),
-            );
+                crate::views::about::SocialItem {
+                    id,
+                    label,
+                    icon,
+                    color,
+                },
+                false,
+            )
+            .into_any_element()
+        })
+        .collect();
+        let brand = crate::views::about::brand_card(
+            p,
+            "v1.2.0",
+            self.word(
+                "Trove 汉化工具箱 · 浏览器演示",
+                "Trove localization toolbox · Browser demo",
+            ),
+            brand_actions,
+            socials,
+        );
+
+        let running = matches!(self.work.status, Status::Running(_));
+        let tone = match self.work.status {
+            Status::Success => p.good_text,
+            Status::Failed => p.bad_text,
+            Status::Running(_) => p.sky,
+            _ => p.ink3,
+        };
+        let chips = [
+            ("auto", self.word("自动", "Auto")),
+            ("server", self.word("TrovePal", "TrovePal")),
+            ("github", self.word("GitHub", "GitHub")),
+        ]
+        .into_iter()
+        .map(|(ch, label)| {
+            let active = self.work.update_channel == ch;
+            crate::views::about::channel_chip(p, format!("upd-ch-{ch}"), label, active)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.work.update_channel == ch {
+                        return;
+                    }
+                    this.work.update_channel = ch;
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+        .collect();
+        let ch_row = crate::views::about::channel_row(
+            p,
+            self.word("更新渠道", "Update channel"),
+            chips,
+            div()
+                .text_size(px(11.))
+                .text_color(p.ink3)
+                .child("GitHub Releases ↗")
+                .into_any_element(),
+        );
+        let progress_pct = match self.work.status {
+            Status::Running(n) => Some(f64::from(n)),
+            _ => None,
+        };
+        let update_card = crate::views::about::update_card(
+            p,
+            self.word("应用更新", "Application update"),
+            self.status_label(),
+            tone,
+            self.simulation_actions(p, cx, false),
+            ch_row,
+            progress_pct,
+        );
+        let _ = running;
+
+        let lic_items = [
+            ("gpui-kit", "Apache-2.0"),
+            ("wasm-bindgen", "MIT OR Apache-2.0"),
+            ("Noto Sans", "SIL OFL 1.1"),
+            ("reqwest", "MIT OR Apache-2.0"),
+            ("sha2", "MIT OR Apache-2.0"),
+            ("minisign-verify", "MIT"),
+            ("winreg", "MIT"),
+            ("windows-sys", "MIT OR Apache-2.0"),
+            ("zip", "MIT"),
+            ("sevenz-rust", "MIT"),
+            ("image", "MIT"),
+            ("JPEXS (FFDec)", "LGPL-3.0"),
+        ];
+        let mut grid = v_flex().w_full().mt(px(12.)).gap(px(4.));
+        for chunk in lic_items.chunks(3) {
+            let mut line = h_flex().w_full().gap(px(12.));
+            for &(name, license) in chunk {
+                let (row, name_el) = crate::views::about::license_cell(
+                    p,
+                    crate::views::about::LicenseItem { name, license },
+                    false,
+                );
+                line = line.child(
+                    row.child(name_el).child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.ink3)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(license),
+                    ),
+                );
+            }
+            grid = grid.child(line);
+        }
+        let licenses = crate::views::about::licenses_card(
+            p,
+            self.word("开源许可", "Open-source licenses"),
+            self.word(
+                "TrovePal Tools 使用以下开源组件",
+                "Open-source components used by TrovePal Tools",
+            ),
+            self.word(
+                "桌面端与网页演示共享同一套界面视图层；演示仅在内存中模拟操作。",
+                "Desktop and browser demo share the same UI view layer; actions run in memory only.",
+            ),
+            grid,
+            self.word("以上组件均遵循各自的开源许可协议。", "Each component is governed by its respective open-source license."),
+            self.word("网页演示不收集任何数据，也不访问本机文件或生产接口。", "The browser demo collects no data and does not access local files or production APIs."),
+        );
         v_flex()
             .gap_3()
             .child(brand)
-            .child(self.operation_card(p, self.word("应用更新", "Application update"), false, cx))
+            .child(update_card)
             .child(licenses)
     }
     fn work_title(&self) -> String {
