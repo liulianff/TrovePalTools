@@ -180,3 +180,21 @@ ABC 内部方法或类索引的指令。保真会覆盖指定方法的源码修�
 按名称调用或重新绑定原始时间轴资源时，注意不同脚本中同名的默认包私有类会带有
 `$private<命名空间索引>`，不同包命名空间的重名字段会带有 `$package<命名空间索引>`。
 这些名称是源码区分标识符，不能视为原始字节码中的 QName。
+
+### 自动选择回编依赖
+
+对可信的 DoABC 导出运行一次严格编译。以下命令中的候选库和 SDK 只会在首轮诊断命中时启用。
+
+```powershell
+python -B third_party/trove-swfdec/tools/verify_project.py $export $output --animate $animate --provider $sharedSources --provider $videoSwc --airglobal $airglobal --flex-sdk $flexSdk
+```
+
+- `--provider` 可以重复指定平铺源码根或 SWC。工具按报错文件的导入和公开定义匹配，
+  遇到多个候选时停止。共享库和本地类重名时优先提供共享源码目录，避免整份 SWC 遮蔽本地类。
+- AIR 默认目标为 30.0，可用 `--air-player` 调整。资源包默认使用 en_US，可用 `--locale` 指定。
+- 特殊链接需要同时提供 `--link-avm2 $classpath --original-swf $original`。
+  仅当原始字节码可以验证链接点时才发布。未解析的局部强制类型还需要显式传入
+  `--allow-late-binding`。单独的方法保真模式仍通过 verify_doabc.py 的 `--preserve-method` 启用。
+- 每份实现独立尝试一次默认编译，按需重试一次。build.json 的 initialErrors 记录触发重试的诊断，
+  requiredDependencies 列出必须在产物目录中出现的引用。统计时分开计算多根、外部依赖、
+  SDK、链接和保真构建。只使用受信任的源码、库和工具链。

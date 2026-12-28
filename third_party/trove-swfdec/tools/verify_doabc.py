@@ -70,9 +70,66 @@ def plans(source):
                     for name, owners in files.items()}
 
 
+def compile_variant(tree, swc, animate, dependency=None, external=(), *,
+                    flex_sdk=None, locale=None, airglobal=None, player="10.3", require_dep=(),
+                    link_avm2=None, original_swf=None, late_binding=False, late_types=(),
+                    preserve=(), resolver=None):
+    cmd = [sys.executable, "-B", Path(__file__).with_name("verify_compc.py"),
+           tree, swc, "--animate", animate, "--check-all"]
+    if flex_sdk:
+        cmd.extend(["--flex-sdk", flex_sdk])
+    if locale:
+        cmd.extend(["--locale", locale])
+    if airglobal:
+        cmd.extend(["--airglobal", airglobal])
+    cmd.extend(["--player", player])
+    if link_avm2:
+        cmd.extend(["--link-avm2", link_avm2])
+    if original_swf:
+        cmd.extend(["--original-swf", original_swf])
+    if late_binding:
+        cmd.append("--late-binding")
+    for site in preserve:
+        cmd.extend(["--preserve-method", site])
+    for typ in late_types:
+        cmd.extend(["--late-type", typ])
+    for symbol in require_dep:
+        cmd.extend(["--require-dep", symbol])
+    # flex_inputs builds its own source path after staging SDK icons.
+    if dependency or not flex_sdk:
+        cmd.extend(["--source-path", dependency or tree])
+    for library in external:
+        cmd.extend(["--external-swc", library])
+
+    if resolver is None:
+        subprocess.run(cmd, check=True)
+    else:
+        attempt = subprocess.run(cmd, capture_output=True)
+        log = (attempt.stdout + attempt.stderr).decode("utf-8", errors="replace")
+        if attempt.returncode:
+            options = resolver(tree, log) if not swc.exists() else {}
+            if not options:
+                sys.stderr.write(log)
+                attempt.check_returncode()
+            details = compile_variant(tree, swc, animate, **options)
+            details["initialErrors"] = sorted({line.split("Error: ", 1)[1]
+                                               for line in log.splitlines() if "Error: " in line})
+            return details
+        print(log, end="")
+    return dict(dependency=str(dependency) if dependency else None,
+                external=list(map(str, external)), requiredDependencies=list(require_dep),
+                avm2Linked=bool(link_avm2), lateBinding=late_binding,
+                lateTypes=list(late_types), preservedMethods=list(preserve),
+                originalSwf=str(original_swf) if original_swf else None,
+                player=player, airglobal=str(airglobal) if airglobal else None,
+                flexSDK=str(flex_sdk) if flex_sdk else None,
+                locale=(locale or "en_US") if flex_sdk else None)
+
+
 def build(source, output, animate, dependency=None, external=(), *,
           flex_sdk=None, locale=None, airglobal=None, player="10.3", require_dep=(),
-          link_avm2=None, original_swf=None, late_binding=False, late_types=(), preserve=()):
+          link_avm2=None, original_swf=None, late_binding=False, late_types=(), preserve=(),
+          resolver=None):
     if preserve and not original_swf:
         raise ValueError("method fidelity requires the original SWF")
     if (original_swf or late_types) and not link_avm2:
@@ -107,33 +164,11 @@ def build(source, output, animate, dependency=None, external=(), *,
                 inputs[origin] = dest.relative_to(tree)
             case, _, declared = layout_definitions(tree)
             swc = result / (name + ".swc")
-            cmd = [sys.executable, "-B", Path(__file__).with_name("verify_compc.py"),
-                   tree, swc, "--animate", animate, "--check-all"]
-            if flex_sdk:
-                cmd.extend(["--flex-sdk", flex_sdk])
-            if locale:
-                cmd.extend(["--locale", locale])
-            if airglobal:
-                cmd.extend(["--airglobal", airglobal])
-            cmd.extend(["--player", player])
-            if link_avm2:
-                cmd.extend(["--link-avm2", link_avm2])
-            if original_swf:
-                cmd.extend(["--original-swf", original_swf])
-            if late_binding:
-                cmd.append("--late-binding")
-            for site in preserve:
-                cmd.extend(["--preserve-method", site])
-            for typ in late_types:
-                cmd.extend(["--late-type", typ])
-            for symbol in require_dep:
-                cmd.extend(["--require-dep", symbol])
-            # flex_inputs builds its own source path after staging SDK icons.
-            if dependency or not flex_sdk:
-                cmd.extend(["--source-path", dependency or tree])
-            for library in external:
-                cmd.extend(["--external-swc", library])
-            subprocess.run(cmd, check=True)
+            details = compile_variant(
+                tree, swc, animate, dependency, external, flex_sdk=flex_sdk, locale=locale,
+                airglobal=airglobal, player=player, require_dep=require_dep, link_avm2=link_avm2,
+                original_swf=original_swf, late_binding=late_binding, late_types=late_types,
+                preserve=preserve, resolver=resolver)
             # Publish the exact editable source sets for collision cases.
             # Each manifest input maps to one path in this variant, including
             # shared sources and files renamed by the exporter on Windows.
@@ -157,14 +192,7 @@ def build(source, output, animate, dependency=None, external=(), *,
             report.append(dict(tagIndex=tag, output=swc.name, sources=hashes, packageDirs=packages,
                                compilerRoots=compiler_roots, sourceBindings=bindings,
                                publicDefinitions=sorted(declared), caseFolded=bool(case),
-                               dependency=str(dependency) if dependency else None,
-                               external=list(map(str, external)), requiredDependencies=list(require_dep),
-                               avm2Linked=bool(link_avm2), lateBinding=late_binding,
-                               lateTypes=list(late_types), preservedMethods=list(preserve),
-                               originalSwf=str(original_swf) if original_swf else None,
-                               player=player, airglobal=str(airglobal) if airglobal else None,
-                               flexSDK=str(flex_sdk) if flex_sdk else None,
-                               locale=(locale or "en_US") if flex_sdk else None))
+                               **details))
         (result / "build.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         result.rename(output)
 

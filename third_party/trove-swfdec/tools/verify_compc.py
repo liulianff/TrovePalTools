@@ -329,7 +329,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="compc-") as work:
         flags = []
         dependency = opts.source_path.resolve() if opts.source_path else None
-        index_local = bool(case_sensitive or opts.flex_sdk or dependency == source)
+        index_local = bool(case_sensitive or opts.flex_sdk or dependency == source
+                           or (dependency and opts.check_all))
         if opts.flex_sdk:
             try:
                 source, flags = flex_inputs(source, opts.flex_sdk.resolve(),
