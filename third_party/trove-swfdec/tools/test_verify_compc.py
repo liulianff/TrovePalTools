@@ -98,8 +98,36 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(sites, {"p:C.init super", "p:C.load dep.Item", "p:C.value void"})
             staged = (view / "C.as").read_text()
             self.assertEqual(staged.count("super();"), 1)
+            self.assertIn("(this as Object).__avm2_constructsuper0();", staged)
             self.assertIn("item = __avm2_coerce(item);", staged)
             self.assertIn("function value() : *", staged)
+
+    def test_super_after_statement_retains_order_and_ignores_literal(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "src"
+            root.mkdir()
+            path = root / "C.as"
+            path.write_text("""package
+{
+   public dynamic class C
+   {
+      public function repeat() : void
+      {
+         trace("super();");
+         super();
+         trace(2);
+      }
+   }
+}
+""")
+            view, sites = avm2_inputs(root, work, [])
+            self.assertEqual(sites, {":C.repeat super"})
+            staged = (view / "C.as").read_text()
+            self.assertIn('trace("super();");\n         this.__avm2_constructsuper0();\n         trace(2);', staged)
+            path.write_text(path.read_text().replace("trace(2);", "super();"))
+            with self.assertRaisesRegex(ValueError, "ambiguous constructsuper"):
+                avm2_inputs(root, work, [])
 
     def test_existing_link_symbol_rejected(self):
         with TemporaryDirectory() as tmp:

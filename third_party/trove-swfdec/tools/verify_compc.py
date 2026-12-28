@@ -101,7 +101,7 @@ def layout_definitions(source):
     return required, embedded, set(symbols.values()) | required
 
 
-def avm2_inputs(source, work, late_types):
+def avm2_inputs(source, work, late_types, *, strict=True):
     """Lower only standalone FD statements. Link and verify every site later."""
     sites = set()
     sources = {}
@@ -121,9 +121,18 @@ def avm2_inputs(source, work, late_types):
         def lower(match):
             site = f"{pkg[1] or ''}:{cls[1]}.{match[1]}"
             statement = match[0]
-            if match[3].startswith("         super();\n"):
+            calls = list(re.finditer(r"^         super\(\);$", match[3], re.M))
+            if calls and match[1] != cls[1]:
+                if len(calls) != 1:
+                    raise ValueError(f"ambiguous constructsuper in {site}")
                 sites.add(site + " super")
-                statement = statement.replace("super();", "this.__avm2_constructsuper0();", 1)
+                # Strict ASC rejects an undeclared property on a sealed class.
+                # The linker checks the complete cast sequence before replacing it.
+                receiver = "this" if not strict or "dynamic" in cls[0].split()[:-1] else "(this as Object)"
+                offset = match.start(3) - match.start()
+                start, end = calls[0].span()
+                statement = (statement[:offset + start] + "         " + receiver
+                             + ".__avm2_constructsuper0();" + statement[offset + end:])
             if match[2] == "void" and re.search(r"^         return [^\n]+;$", match[3], re.M):
                 sites.add(site + " void")
                 statement = statement.replace(") : void\n", ") : *\n", 1)
@@ -262,7 +271,7 @@ def main():
         compiled = output
         if opts.link_avm2:
             original = source
-            source, sites = avm2_inputs(original, Path(work), opts.late_type)
+            source, sites = avm2_inputs(original, Path(work), opts.late_type, strict=not opts.late_binding)
             args = [f"-source-path={source}" if arg == f"-source-path={original}" else arg for arg in args]
             compiled = Path(work) / "compiled.swc"
         args.extend([f"-include-sources={source}", f"-output={compiled}"])

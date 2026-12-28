@@ -93,7 +93,20 @@ class LinkAvm2 {
                         } else if (op.definition.instructionCode != 0x49 || op.operands[0] != 0) {
                             continue;
                         }
-                        if (ops.get(i - 1).definition.instructionCode != 0xd0 || !found.add(site)) {
+                        int start = i;
+                        // Strict ASC lowers (this as Object) on a sealed class to
+                        // getlocal0, findpropstrict Object, getproperty Object, astypelate.
+                        if (linking && i >= 4 && ops.get(i - 1).definition.instructionCode == 0x87) {
+                            int object = pool.getQnameId("Object", 0x16, "", false);
+                            var find = ops.get(i - 3);
+                            var get = ops.get(i - 2);
+                            if (object <= 0 || find.definition.instructionCode != 0x5d
+                                    || get.definition.instructionCode != 0x66
+                                    || find.operands[0] != object || get.operands[0] != object)
+                                throw new IllegalStateException("Unexpected cast: " + site);
+                            start = i - 3;
+                        }
+                        if (ops.get(start - 1).definition.instructionCode != 0xd0 || !found.add(site)) {
                             throw new IllegalStateException("Ambiguous receiver or site: " + site);
                         }
                         if (linking) {
@@ -103,7 +116,9 @@ class LinkAvm2 {
                                 if (pop.definition.instructionCode != 0x29) throw new IllegalStateException(site);
                                 body.replaceInstruction(i + 1, new AVM2Instruction(pop.getAddress(), 0x02, null));
                             }
-                            body.replaceInstruction(i, new AVM2Instruction(op.getAddress(), 0x49, new int[]{0}));
+                            for (int j = i; j > start; --j)
+                                body.replaceInstruction(j, new AVM2Instruction(ops.get(j).getAddress(), 0x02, null));
+                            body.replaceInstruction(start, new AVM2Instruction(ops.get(start).getAddress(), 0x49, new int[]{0}));
                             body.setModified();
                             ((Tag) tag).setModified(true);
                         } else {
