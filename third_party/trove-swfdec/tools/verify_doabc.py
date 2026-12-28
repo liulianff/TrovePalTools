@@ -79,7 +79,9 @@ def plans(source):
 
 def build(source, output, animate, dependency=None, external=(), *,
           flex_sdk=None, locale=None, airglobal=None, player="10.3", require_dep=(),
-          link_avm2=None, original_swf=None, late_binding=False, late_types=()):
+          link_avm2=None, original_swf=None, late_binding=False, late_types=(), preserve=()):
+    if preserve and not original_swf:
+        raise ValueError("method fidelity requires the original SWF")
     if (original_swf or late_types) and not link_avm2:
         raise ValueError("original SWF and late types require AVM2 linking")
     if output.exists() or output.is_relative_to(source):
@@ -124,6 +126,8 @@ def build(source, output, animate, dependency=None, external=(), *,
                 cmd.extend(["--original-swf", original_swf])
             if late_binding:
                 cmd.append("--late-binding")
+            for site in preserve:
+                cmd.extend(["--preserve-method", site])
             for typ in late_types:
                 cmd.extend(["--late-type", typ])
             for symbol in require_dep:
@@ -139,7 +143,7 @@ def build(source, output, animate, dependency=None, external=(), *,
                                dependency=str(dependency) if dependency else None,
                                external=list(map(str, external)), requiredDependencies=list(require_dep),
                                avm2Linked=bool(link_avm2), lateBinding=late_binding,
-                               lateTypes=list(late_types),
+                               lateTypes=list(late_types), preservedMethods=list(preserve),
                                originalSwf=str(original_swf) if original_swf else None,
                                player=player, airglobal=str(airglobal) if airglobal else None,
                                flexSDK=str(flex_sdk) if flex_sdk else None,
@@ -164,6 +168,7 @@ if __name__ == "__main__":
     parser.add_argument("--original-swf", type=Path)
     parser.add_argument("--late-binding", action="store_true")
     parser.add_argument("--late-type", action="append", default=[])
+    parser.add_argument("--preserve-method", action="append", default=[], metavar="PACKAGE:CLASS.METHOD")
     options = parser.parse_args()
     try:
         build(options.source.resolve(), options.output.resolve(), options.animate,
@@ -171,6 +176,6 @@ if __name__ == "__main__":
               locale=options.locale, airglobal=options.airglobal, player=options.player,
               require_dep=options.require_dep, link_avm2=options.link_avm2,
               original_swf=options.original_swf, late_binding=options.late_binding,
-              late_types=options.late_type)
+              late_types=options.late_type, preserve=options.preserve_method)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

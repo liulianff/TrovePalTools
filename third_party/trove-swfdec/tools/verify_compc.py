@@ -101,10 +101,13 @@ def layout_definitions(source):
     return required, embedded, set(symbols.values()) | required
 
 
-def avm2_inputs(source, work, late_types, *, strict=True):
+def avm2_inputs(source, work, late_types, *, strict=True, preserve=()):
     """Lower only standalone FD statements. Link and verify every site later."""
     sites = set()
     sources = {}
+    if len(set(preserve)) != len(preserve) or any(
+            not re.fullmatch(r"(?:[\w$]+(?:\.[\w$]+)*)?:[\w$]+\.[\w$]+", key) for key in preserve):
+        raise ValueError("expected distinct package:Class.method names")
     remaining = set(late_types)
     for path in source.rglob("*.as"):
         text = path.read_text(encoding="utf-8-sig")
@@ -157,7 +160,7 @@ def avm2_inputs(source, work, late_types, *, strict=True):
         view = methods.sub(lower, text)
         if view != text:
             sources[path.relative_to(source)] = view
-    if not sites or remaining:
+    if (not sites and not preserve) or remaining:
         raise ValueError(f"no matching AVM2 link sites or unmatched types: {remaining}")
     root = Path(shutil.copytree(source, work / "link-input"))
     for rel, text in sources.items():
@@ -165,7 +168,7 @@ def avm2_inputs(source, work, late_types, *, strict=True):
     return root, sites
 
 
-def link_avm2(compiled, output, work, sites, classpath, original_swf=None):
+def link_avm2(compiled, output, work, sites, classpath, original_swf=None, preserve=()):
     import hashlib
     with zipfile.ZipFile(compiled) as archive:
         library = archive.read("library.swf")
@@ -177,7 +180,7 @@ def link_avm2(compiled, output, work, sites, classpath, original_swf=None):
         (work / "sites.txt").write_text("\n".join(sorted(sites)), encoding="utf-8")
         subprocess.run(["java", "-cp", classpath, Path(__file__).with_name("LinkAvm2.java"),
                         work / "input.swf", work / "linked.swf", work / "sites.txt",
-                        *([original_swf] if original_swf else [])], check=True)
+                        *([original_swf] if original_swf else []), *preserve], check=True)
         linked = (work / "linked.swf").read_bytes()
         updated = catalog.replace(digest, hashlib.sha256(linked).hexdigest().encode())
         with zipfile.ZipFile(output, "x") as result:
@@ -210,7 +213,11 @@ def main():
                         help="restore an unresolved local coerce operand with --link-avm2")
     parser.add_argument("--original-swf", type=Path,
                         help="verify link sites against the original AVM2 before linking")
+    parser.add_argument("--preserve-method", action="append", default=[], metavar="PACKAGE:CLASS.METHOD",
+                        help="reassemble the original public no-argument void method via FFDec")
     opts = parser.parse_args()
+    if opts.preserve_method and not opts.original_swf:
+        parser.error("--preserve-method requires --original-swf")
     if opts.late_type and (not opts.link_avm2 or any(
             not re.fullmatch(r"[\w$]+(?:\.[\w$]+)+", name) for name in opts.late_type)):
         parser.error("--late-type requires qualified names and --link-avm2")
@@ -271,14 +278,16 @@ def main():
         compiled = output
         if opts.link_avm2:
             original = source
-            source, sites = avm2_inputs(original, Path(work), opts.late_type, strict=not opts.late_binding)
+            source, sites = avm2_inputs(original, Path(work), opts.late_type, strict=not opts.late_binding,
+                                        preserve=opts.preserve_method)
             args = [f"-source-path={source}" if arg == f"-source-path={original}" else arg for arg in args]
             compiled = Path(work) / "compiled.swc"
         args.extend([f"-include-sources={source}", f"-output={compiled}"])
         output.parent.mkdir(parents=True, exist_ok=True)
         status = subprocess.run(args).returncode
         if not status and opts.link_avm2:
-            link_avm2(compiled, output, Path(work), sites, opts.link_avm2, opts.original_swf)
+            link_avm2(compiled, output, Path(work), sites, opts.link_avm2, opts.original_swf,
+                      opts.preserve_method)
     if status:
         return status
     with zipfile.ZipFile(output) as package:

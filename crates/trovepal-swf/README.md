@@ -140,6 +140,25 @@ SWC 的目录摘要。每个受支持的方法只能有一个链接点。保留�
 python third_party/trove-swfdec/tools/verify_compc.py $src $output --animate $animate --late-binding --link-avm2 $ffdecClasspath --late-type somens.SomeClass
 ```
 
+### 指定 AVM2 方法保真
+
+`verify_compc.py` 和 `verify_doabc.py` 支持重复指定 `--preserve-method 包名:类名.方法名`。
+默认包使用 `:类名.方法名`。必须同时提供 `--link-avm2` 与 `--original-swf`。
+例如，针对可信的 FFDec 手工汇编测试，在 PowerShell 中运行
+
+```powershell
+$sites = 'TestIncrement','TestSetSlotFindProperty','TestDup','TestSwapAssignment','TestForEachCoerced'
+$keep = foreach ($name in $sites) { '--preserve-method'; "tests:$name.run" }
+python third_party/trove-swfdec/tools/verify_doabc.py $split $output --animate $animate --late-binding --link-avm2 $ffdecClasspath --original-swf $swf --late-type somens.SomeClass @keep
+```
+
+Compc 先编译整份源码。链接器再将指定的原始方法反汇编到 FFDec P-code，
+在目标 ABC 的常量池中重新汇编并回读，核对方法体、栈和寄存器限制、作用域、标志及跳转位置。
+同名方法有歧义时停止。当前仅支持公开、无参、返回 void 的实例方法，不支持直接引用
+ABC 内部方法或类索引的指令。保真会覆盖指定方法的源码修改，也可能保留原文件的验证器错误。
+`build.json` 中的 `preservedMethods` 标明这些方法，产物单独统计，不计入标准回编。
+方法级比对不能证明整个 SWF 可运行。
+
 按名称调用或重新绑定原始时间轴资源时，注意不同脚本中同名的默认包私有类会带有
 `$private<命名空间索引>`，不同包命名空间的重名字段会带有 `$package<命名空间索引>`。
 这些名称是源码区分标识符，不能视为原始字节码中的 QName。

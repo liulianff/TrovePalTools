@@ -44,6 +44,19 @@ class DoAbcTests(unittest.TestCase):
             self.assertFalse(row["lateBinding"])
             self.assertEqual(row["originalSwf"], str(reference))
 
+    def test_method_fidelity_requires_reference_and_records_exact_sites(self):
+        with self.assertRaises(ValueError):
+            build(self.source, self.out, self.base, link_avm2="ffdec", preserve=["p:A.f"])
+        with patch("verify_doabc.subprocess.run") as compiler:
+            build(self.source, self.out, self.base, link_avm2="ffdec",
+                  original_swf=self.base / "orig.swf", preserve=["p:A.f", ":Common.g"])
+        for call in compiler.call_args_list:
+            args = call.args[0]
+            self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--preserve-method"],
+                             ["p:A.f", ":Common.g"])
+        for row in json.loads((self.out / "build.json").read_text()):
+            self.assertEqual(row["preservedMethods"], ["p:A.f", ":Common.g"])
+
     def test_reference_without_linker_rejected(self):
         with self.assertRaises(ValueError):
             build(self.source, self.out, self.base, original_swf=self.base / "original.swf")
