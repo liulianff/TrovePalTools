@@ -1,11 +1,10 @@
 //! SWF tools. The document stays alive when navigating between pages.
 use crate::ini_highlighter::{IniColors, IniHighlighter};
 use gpui_kit::base::input::EditorState;
-use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::base::{VirtualListScrollHandle, h_flex, v_flex, v_virtual_list};
 use gpui_kit::component::{
     input::{Editor, Input, InputEvent, InputState},
     list::ListItem,
-    scroll::ScrollableElement as _,
     tree::{tree, TreeItem, TreeState},
     ActiveTheme as _, Sizable as _,
 };
@@ -13,6 +12,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -102,6 +102,11 @@ fn asset_key(a: &AssetInfo) -> String {
 /// SWF bitmaps never allocate full-resolution textures in the grid view.
 const GALLERY_MAX_W: f32 = 296.;
 const GALLERY_MAX_H: f32 = 192.;
+const GAL_CARD_W: f32 = 164.;
+const GAL_GAP: f32 = 10.;
+const GAL_PAD: f32 = 12.;
+const GAL_VISUAL_CARD_H: f32 = 162.;
+const GAL_TEXT_CARD_H: f32 = 50.;
 
 #[derive(Clone)]
 enum PreviewImage {
@@ -266,6 +271,7 @@ pub struct Workspace {
     selected_category: Option<(AssetKind, &'static str)>,
     last_tree_id: Option<SharedString>,
     gallery_items: Vec<GalleryItem>,
+    gallery_scroll: VirtualListScrollHandle,
     image_preview: Option<ImagePreview>,
     cache: VecDeque<(Source, Arc<Preview>)>,
     asset_cache: VecDeque<(AssetInfo, CachedAsset)>,
@@ -352,6 +358,7 @@ impl Workspace {
             selected_category: None,
             last_tree_id: None,
             gallery_items: Vec::new(),
+            gallery_scroll: VirtualListScrollHandle::new(),
             image_preview: None,
             cache: VecDeque::new(),
             asset_cache: VecDeque::new(),
@@ -773,6 +780,7 @@ impl Workspace {
                 self.release_unused_image(preview.image, w, cx);
             }
         }
+        self.gallery_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.loading = !to_decode.is_empty();
         cx.notify();
 
@@ -1010,7 +1018,7 @@ fn guard<T>(job: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette(crate::theme::Skin::Refined, cx.theme().is_dark());
         let doc = self.doc.as_ref();
         let has_files = doc.is_some_and(|d| !d.files.is_empty());
@@ -1303,121 +1311,186 @@ impl Render for Workspace {
                                 .child(heading),
                         ),
                 )
-                .when(self.selected_category.is_some(), |el| {
-                    let cards: Vec<_> = self
-                        .gallery_items
-                        .iter()
-                        .enumerate()
-                        .map(|(ix, item)| {
-                            let asset = item.asset.clone();
-                            let preview = item.preview.clone();
-                            let is_visual = matches!(
-                                asset.kind,
-                                AssetKind::Image | AssetKind::Shape | AssetKind::Sprite
-                            );
-                            div()
-                                .id(SharedString::from(format!("gal-{ix}-{}", asset.id)))
-                                .w(px(164.))
-                                .flex_none()
-                                .rounded(p.radius_sm())
-                                .border_1()
-                                .border_color(p.line)
-                                .bg(p.panel)
-                                .overflow_hidden()
-                                .cursor_pointer()
-                                .hover(move |s| s.border_color(p.accent).bg(p.hover))
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.select_asset(asset.clone(), w, cx);
-                                }))
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .when(is_visual, |el| {
-                                            el.child(
-                                                div()
-                                                    .w_full()
-                                                    .h(px(108.))
-                                                    .bg(p.bg2)
-                                                    .border_b_1()
-                                                    .border_color(p.line)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .p(px(8.))
-                                                    .when_some(preview.as_ref(), |el, pv| {
-                                                        el.child(
-                                                            pv.image
-                                                                .clone()
-                                                                .into_img()
-                                                                .max_w_full()
-                                                                .max_h_full()
-                                                                .object_fit(gpui_kit::ObjectFit::Contain),
-                                                        )
-                                                    })
-                                                    .when(preview.is_none(), |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .text_color(p.ink3)
-                                                                .child("…"),
-                                                        )
-                                                    }),
-                                            )
-                                        })
-                                        .child(
-                                            v_flex()
-                                                .px(px(8.))
-                                                .py(px(6.))
-                                                .gap(px(2.))
-                                                .child(
-                                                    div()
-                                                        .font_family(crate::widgets::MONO_FONT)
-                                                        .text_size(px(11.5))
-                                                        .text_color(p.ink)
-                                                        .truncate()
-                                                        .child(item.label.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_family(crate::widgets::MONO_FONT)
-                                                        .text_size(px(10.5))
-                                                        .text_color(p.ink3)
-                                                        .truncate()
-                                                        .child(if let Some(pv) = &preview {
-                                                            format!(
-                                                                "{} × {} · {}",
-                                                                pv.width,
-                                                                pv.height,
-                                                                pv.ext
-                                                                    .trim_start_matches('.')
-                                                                    .to_uppercase()
-                                                            )
-                                                        } else {
-                                                            format!(
-                                                                "{:.1} KiB",
-                                                                item.asset.byte_len as f64 / 1024.0
-                                                            )
-                                                        }),
-                                                ),
-                                        ),
-                                )
-                        })
-                        .collect();
+                .when_some(self.selected_category, |el, (kind, _)| {
+                    let is_visual = matches!(
+                        kind,
+                        AssetKind::Image | AssetKind::Shape | AssetKind::Sprite
+                    );
+                    let card_h = if is_visual {
+                        GAL_VISUAL_CARD_H
+                    } else {
+                        GAL_TEXT_CARD_H
+                    };
+                    let row_h = card_h + GAL_GAP;
+                    // Estimate gallery content width (viewport minus sidebar, tree, and paddings).
+                    let avail_w = (f32::from(window.viewport_size().width) - 560.).max(GAL_CARD_W);
+                    let cols =
+                        (((avail_w + GAL_GAP) / (GAL_CARD_W + GAL_GAP)).floor() as usize).max(1);
+                    let row_count = self.gallery_items.len().div_ceil(cols);
+                    let row_sizes = Rc::new(vec![size(px(avail_w), px(row_h)); row_count]);
+                    let scroll = self.gallery_scroll.clone();
                     el.child(
                         div()
-                            .id("swf-gallery-scroll")
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .overflow_y_scrollbar()
+                            .px(px(GAL_PAD))
+                            .pt(px(GAL_PAD))
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .flex_wrap()
-                                    .items_start()
-                                    .gap(px(10.))
-                                    .p(px(12.))
-                                    .children(cards),
+                                v_virtual_list(
+                                    cx.entity(),
+                                    "swf-gallery-scroll",
+                                    row_sizes,
+                                    move |this, visible_range, _window, cx| {
+                                        visible_range
+                                            .map(|row_ix| {
+                                                let start = row_ix * cols;
+                                                let end =
+                                                    (start + cols).min(this.gallery_items.len());
+                                                let cards = (start..end).filter_map(|ix| {
+                                                    let item = this.gallery_items.get(ix)?;
+                                                    let asset = item.asset.clone();
+                                                    let preview = item.preview.clone();
+                                                    let subtitle = if let Some(pv) = &preview {
+                                                        format!(
+                                                            "{} × {} · {}",
+                                                            pv.width,
+                                                            pv.height,
+                                                            pv.ext
+                                                                .trim_start_matches('.')
+                                                                .to_uppercase()
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{:.1} KiB",
+                                                            item.asset.byte_len as f64 / 1024.0
+                                                        )
+                                                    };
+                                                    Some(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "gal-{ix}-{}",
+                                                                asset.id
+                                                            )))
+                                                            .w(px(GAL_CARD_W))
+                                                            .h(px(card_h))
+                                                            .flex_none()
+                                                            .rounded(p.radius_sm())
+                                                            .border_1()
+                                                            .border_color(p.line)
+                                                            .bg(p.panel)
+                                                            .overflow_hidden()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.border_color(p.accent).bg(p.hover)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, w, cx| {
+                                                                    this.select_asset(
+                                                                        asset.clone(),
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                v_flex()
+                                                                    .w_full()
+                                                                    .h_full()
+                                                                    .when(is_visual, |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .h(px(108.))
+                                                                                .flex_none()
+                                                                                .bg(p.bg2)
+                                                                                .border_b_1()
+                                                                                .border_color(
+                                                                                    p.line,
+                                                                                )
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .p(px(8.))
+                                                                                .when_some(
+                                                                                    preview
+                                                                                        .as_ref(),
+                                                                                    |el, pv| {
+                                                                                        el.child(
+                                                                                            pv.image
+                                                                                                .clone()
+                                                                                                .into_img()
+                                                                                                .max_w_full()
+                                                                                                .max_h_full()
+                                                                                                .object_fit(
+                                                                                                    gpui_kit::ObjectFit::Contain,
+                                                                                                ),
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                                .when(
+                                                                                    preview
+                                                                                        .is_none(),
+                                                                                    |el| {
+                                                                                        el.child(
+                                                                                            div()
+                                                                                                .text_size(px(11.))
+                                                                                                .text_color(p.ink3)
+                                                                                                .child("…"),
+                                                                                        )
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        v_flex()
+                                                                            .flex_1()
+                                                                            .min_h_0()
+                                                                            .px(px(8.))
+                                                                            .py(px(6.))
+                                                                            .gap(px(2.))
+                                                                            .justify_center()
+                                                                            .child(
+                                                                                div()
+                                                                                    .font_family(
+                                                                                        crate::widgets::MONO_FONT,
+                                                                                    )
+                                                                                    .text_size(px(11.5))
+                                                                                    .text_color(p.ink)
+                                                                                    .truncate()
+                                                                                    .child(
+                                                                                        item.label
+                                                                                            .clone(),
+                                                                                    ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .font_family(
+                                                                                        crate::widgets::MONO_FONT,
+                                                                                    )
+                                                                                    .text_size(px(10.5))
+                                                                                    .text_color(
+                                                                                        p.ink3,
+                                                                                    )
+                                                                                    .truncate()
+                                                                                    .child(subtitle),
+                                                                            ),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                });
+                                                h_flex()
+                                                    .w_full()
+                                                    .h(px(row_h))
+                                                    .items_start()
+                                                    .gap(px(GAL_GAP))
+                                                    .pb(px(GAL_GAP))
+                                                    .children(cards)
+                                            })
+                                            .collect::<Vec<_>>()
+                                    },
+                                )
+                                .track_scroll(&scroll),
                             ),
                     )
                 })
