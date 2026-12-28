@@ -1337,9 +1337,34 @@ fn render_trait(
                 _ => "",
             };
             if !is_interface && is_timeline_handler(&tname) {
-                return; // exported via the timeline Script Layer
+                // The timeline owns constructor registrations. A normal
+                // method that registers frames still needs its targets.
+                let referenced = fd_identifiers && abc.instances[instance_ix].traits.iter().any(|other| {
+                    let TraitData::Method { method_info, .. } = other.data else { return false };
+                    if is_timeline_handler(&simple_name(abc, other.name)) { return false; }
+                    let Some(i) = body_ix_for(abc, method_info) else { return false };
+                    crate::insn::decode_insns(&abc.bodies[i].code).is_ok_and(|code| {
+                        code.iter().any(|op| op.name == "getproperty" && op.values == [t.name as i64])
+                            && code.iter().any(|op| op.name == "callpropvoid"
+                                && simple_name(abc, op.values[0] as u32) == "addFrameScript")
+                    })
+                });
+                if !referenced { return; }
             }
-            let (params, ret) = method_signature(abc, *method_info, fd_identifiers);
+            let (params, mut ret) = method_signature(abc, *method_info, fd_identifiers);
+            // Patched ABCs sometimes keep a void getter signature while
+            // returning a value. Recover its type from the paired setter.
+            if fd_identifiers && base == trait_kind::GETTER && ret == "void" && !is_static
+                && body_ix_for(abc, *method_info).and_then(|i| crate::insn::decode_insns(&abc.bodies[i].code).ok())
+                    .is_some_and(|ops| ops.iter().any(|op| op.name == "returnvalue"))
+            {
+                if let Some(ty) = abc.instances[instance_ix].traits.iter().find_map(|other| {
+                    if other.name != t.name || other.kind & 7 != trait_kind::SETTER { return None; }
+                    let TraitData::Method { method_info, .. } = other.data else { return None };
+                    let [ty] = abc.methods.get(method_info as usize)?.params.as_slice() else { return None };
+                    Some(*ty)
+                }) { ret = type_name(abc, ty); }
+            }
             let ret_kw = if ret == "*" {
                 "*".to_string()
             } else {

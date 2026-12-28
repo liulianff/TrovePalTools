@@ -94,25 +94,37 @@ pub(super) fn embed_view(abc: &Abc) -> Option<(Abc, HashMap<usize, String>)> {
                 ns.kind == swfdec_abc::model::ns_kind::PACKAGE
                     && abc.pool.string(ns.name) == Some(""))
     };
+    // A standalone private script may expose a second class with the
+    // same spelling as a public class in another script of the same ABC.
     let mut names = HashMap::new();
     let mut originals = HashMap::new();
     for (ix, inst) in abc.instances.iter().enumerate() {
-        let Some(mn) = abc.pool.multiname(inst.name).filter(|m| public(m)) else { continue };
+        let Some(mn) = abc.pool.multiname(inst.name) else { continue };
         let Some(raw) = abc.pool.string(mn.name) else { continue };
-        let Some(mut escaped) = embed_identifier(raw) else { continue };
+        let mut escaped = if public(mn) {
+            let Some(alias) = embed_identifier(raw) else { continue };
+            alias
+        } else if abc.pool.namespace(mn.ns).is_some_and(|ns|
+            ns.kind == swfdec_abc::model::ns_kind::PRIVATE && abc.pool.string(ns.name) == Some(""))
+            && abc.instances.iter().any(|i| abc.pool.multiname(i.name)
+                .is_some_and(|other| public(other) && abc.pool.string(other.name) == Some(raw)))
+            && abc.scripts.iter().any(|sc| script_class_indices(abc, sc) == [ix])
+        {
+            format!("{raw}$private{}", mn.ns)
+        } else { continue };
         while abc.pool.strings.iter().any(|s| s.eq_ignore_ascii_case(&escaped)) {
             escaped.push('$');
         }
-        names.insert(raw, escaped);
+        names.insert((mn.ns, raw), escaped);
         originals.insert(ix, raw.to_owned());
     }
     if names.is_empty() { return None; }
     let mut view = abc.clone();
     let mut ids = HashMap::new();
-    for mn in view.pool.multinames.iter_mut().filter(|m| public(m)) {
+    for mn in view.pool.multinames.iter_mut().filter(|m| m.kind == swfdec_abc::model::mn_kind::QNAME) {
         let Some(raw) = abc.pool.string(mn.name) else { continue };
-        if let Some(alias) = names.get(raw) {
-            mn.name = *ids.entry(raw).or_insert_with(|| {
+        if let Some(alias) = names.get(&(mn.ns, raw)) {
+            mn.name = *ids.entry((mn.ns, raw)).or_insert_with(|| {
                 view.pool.strings.push(alias.clone());
                 view.pool.strings.len() as u32
             });

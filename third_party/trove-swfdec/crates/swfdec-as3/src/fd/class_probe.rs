@@ -2124,12 +2124,18 @@ pub(super) fn private_script_block(abc: &Abc, index: usize) -> Option<String> {
     let body = abc.bodies.get(ix)?;
     if !body.exceptions.is_empty() || !body.traits.is_empty() { return None; }
     let code = decode_insns(&body.code).ok()?;
-    if code.iter().any(|i| matches!(i.name, "newfunction" | "pushwith")) { return None; }
+    if code.iter().any(|i| i.name == "pushwith") { return None; }
     let context = graph::MethodContext {
         script_index: index as i32, is_static: true, call_stack: vec![ix], ..Default::default()
     };
     let tree = graph::decompile_body_with_context(abc, body, ix, &code, "<script>", &context).ok()?;
-    let ctx = render::RenderCtx::default();
+    let mut ctx = render::RenderCtx::default();
+    if code.iter().any(|i| i.name == "newfunction") {
+        let mut probe = Probe::new(abc, Default::default(), Default::default());
+        ctx.slot_names = probe.slot_names.clone();
+        probe.collect_functions(&tree, "<script>", &context, &mut ctx.functions);
+        if !probe.diagnostics.is_empty() { return None; }
+    }
     let mut class_bound = false;
     let mut pending = Vec::new();
     for command in &tree {
@@ -2145,6 +2151,17 @@ pub(super) fn private_script_block(abc: &Abc, index: usize) -> Option<String> {
             matches!(&v.borrow().k, K::Unparsed { value } if value == "§§newclass")) {
             class_bound = true;
             continue;
+        }
+        if let Some(index) = prop.filter(|&index| script.traits.iter().any(|t| t.name == index as u32
+            && matches!(t.data, TraitData::Slot { .. }))) {
+            if node.value.as_ref().is_some_and(|v| matches!(v.borrow().k, K::NewFunction { .. })) {
+                declarations.push_str(&render::body_to_source(&pending, &ctx).ok()?);
+                pending.clear();
+                let name = simple_name(abc, index as u32);
+                let value = render::body_to_source(std::slice::from_ref(node.value.as_ref()?), &ctx).ok()?;
+                writeln!(declarations, "{name} = {};", value.trim().trim_end_matches(';')).ok()?;
+                continue;
+            }
         }
         if let Some((name, ty)) = prop.and_then(|p| constants.remove(&p)) {
             declarations.push_str(&render::body_to_source(&pending, &ctx).ok()?);
@@ -2254,6 +2271,22 @@ fn disambiguate_private_methods(abc: &Abc, player: &PlayerTraits) -> Option<(Abc
     let mut aliases = std::collections::BTreeMap::new();
     let mut used = HashSet::new();
     let mut diagnostics = String::new();
+    for inst in &abc.instances {
+        for t in &inst.traits {
+            let Some(mn) = abc.pool.multiname(t.name) else { continue };
+            let Some(raw) = abc.pool.string(mn.name) else { continue };
+            if raw.contains(' ') && raw.chars().all(|c| c.is_alphanumeric() || c == ' ')
+                && abc.pool.namespace(mn.ns).is_some_and(|ns|
+                    ns.kind == swfdec_abc::model::ns_kind::PACKAGE_INTERNAL)
+            {
+                let mut alias = format!("_{}", raw.replace(' ', "_u0020_"));
+                while abc.pool.strings.contains(&alias) || used.contains(&alias) { alias.push('_'); }
+                used.insert(alias.clone());
+                aliases.insert((mn.ns, mn.name), alias.clone());
+                writeln!(diagnostics, "MEMBER {raw:?} -> {alias}").unwrap();
+            }
+        }
+    }
     // Distinct private namespaces can legally contain the same identifier.
     // AS3 has only one private modifier. Use a stable identifier per QName
     // (FFDec displays a namespace suffix) and rewrite the cloned pool only.
@@ -2309,13 +2342,48 @@ fn disambiguate_private_methods(abc: &Abc, player: &PlayerTraits) -> Option<(Abc
             });
         }
     }
+    // PackageNamespace traits on an instance need distinct source
+    // identifiers when multiple packages export the same bare field.
+    let mut package_fields = HashSet::new();
+    for inst in &abc.instances {
+        let mut slots: HashMap<&str, HashSet<u32>> = HashMap::new();
+        for t in &inst.traits {
+            if !matches!(t.data, TraitData::Slot { .. }) { continue; }
+            let Some(m) = abc.pool.multiname(t.name) else { continue };
+            if abc.pool.namespace(m.ns).is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PACKAGE) {
+                if let Some(raw) = abc.pool.string(m.name) { slots.entry(raw).or_default().insert(m.ns); }
+            }
+        }
+        for (raw, namespaces) in slots {
+            if namespaces.len() < 2 || !fd_usable_binding_name(raw) { continue; }
+            for ns in namespaces {
+                let mut name = format!("{raw}$package{ns}");
+                while abc.pool.strings.contains(&name) { name.push('$'); }
+                for mn in &abc.pool.multinames {
+                    if mn.ns == ns && abc.pool.string(mn.name) == Some(raw) {
+                        package_fields.insert((ns, mn.name));
+                        aliases.insert((ns, mn.name), name.clone());
+                    }
+                }
+                writeln!(diagnostics, "FIELD {raw} ns={ns} -> {name}").unwrap();
+            }
+        }
+    }
     if aliases.is_empty() { return None; }
     let mut view = abc.clone();
     for ((ns, name), alias) in aliases {
         view.pool.strings.push(alias);
         let index = view.pool.strings.len() as u32;
         for mn in &mut view.pool.multinames {
-            if mn.ns == ns && mn.name == name { mn.name = index; }
+            if mn.ns == ns && mn.name == name {
+                mn.name = index;
+                if package_fields.contains(&(ns, name)) {
+                    if let Some(empty) = abc.pool.namespaces.iter().position(|n|
+                        n.kind == swfdec_abc::model::ns_kind::PACKAGE && abc.pool.string(n.name) == Some("")) {
+                        mn.ns = empty as u32 + 1;
+                    }
+                }
+            }
         }
     }
     Some((view, diagnostics))
@@ -2364,14 +2432,26 @@ pub(super) fn render_abc_fd_filtered(
             probe.file_private_getlex = None;
             // Private helper classes belong after their script's package
             // block, not in stand-alone export files.
-            if Some(primary) == first {
+            // SWFTools can put many compilation units in a single script.
+            // For private classes, the script URI still identifies the unit.
+            let owner = |helper: usize| {
+                let uri = abc.pool.multiname(abc.instances[helper].name)
+                    .and_then(|m| abc.pool.namespace(m.ns))
+                    .and_then(|ns| abc.pool.string(ns.name))?;
+                let file = uri.strip_suffix(".as")?;
+                let mut matches = classes.iter().copied().filter(|&i| is_public(i)
+                    && simple_name(abc, abc.instances[i].name) == file);
+                let index = matches.next()?;
+                matches.next().is_none().then_some(index)
+            };
+            if Some(primary) == first || classes.iter().any(|&i| !is_public(i) && owner(i) == Some(primary)) {
                 let mut helpers: Vec<_> = classes
                     .iter()
                     .copied()
-                    .filter(|&ix| ix != primary && !is_public(ix))
+                    .filter(|&ix| ix != primary && !is_public(ix) && owner(ix).or(first) == Some(primary))
                     .map(|helper| probe.class(helper, &relative, &all_classes, player, false))
                     .collect();
-                if let Some(block) = &private_block {
+                if let Some(block) = private_block.as_ref().filter(|_| Some(primary) == first) {
                     helpers.push(block.clone());
                 }
                 if let Some(f) = local_function {
@@ -2381,7 +2461,7 @@ pub(super) fn render_abc_fd_filtered(
             }
             if let Some(original) = embedded.as_ref().and_then(|(_, map)| map.get(&primary)) {
                 source.insert_str(0, &format!("// Original AVM2 QName: {original}\n"));
-                writeln!(probe.diagnostics, "EMBED {original} -> {relative}").unwrap();
+                writeln!(probe.diagnostics, "QNAME {original} -> {relative}").unwrap();
             }
             if files.insert(relative.clone(), source).is_some() {
                 writeln!(

@@ -60,3 +60,31 @@ FD 遇到默认包内由编译器生成的嵌入类（美元符号、32 位十�
 游戏按钮可用 `--source-path` 指向原版 `uixbshared.swf` 的导出目录。若把整个按钮库作为外部 SWC，
 同名定义可能覆盖本地类。验证工具会检查本地公开类是否仍在输出目录中。库存模组所需的
 `_kiwi.Util.HighlightUtil` 可从原版 `inventory.swf` 单独编成 SWC，再用 `--external-swc` 引入。
+
+## AIR、运行时名称与 AVM2 链接
+
+`verify_compc.py` 默认执行严格 Compc 编译。以下参数用于单独验证有特殊要求的源码根。
+
+* `--airglobal <AIR SDK>/frameworks/libs/air/airglobal.swc --player 30.0` 用指定的 AIR API 替换
+  playerglobal。桌面 Flex 应用还需 `--flex-sdk <Flex 源码目录>` 提供资源包和图标。
+* `--late-binding` 显式启用 Compc 的 `-compiler.strict=false`，适用于原始 AVM2 使用
+  `getlex`、`findproperty` 等运行时查找的模组。工具继续检查公开类的 SWC 目录项。
+  成功生成 SWC 不能证明运行环境提供了所有属性或外部类。
+* `--late-binding --link-avm2 "<FFDec classpath>"` 需要 PATH 中的 JDK 17+ 和 FFDec 26.5.0
+  的 Java 类及依赖。Windows 上 classpath 可用分号连接 FFDec 编译目录、资源目录和 `lib/*`。
+  仅用于 FD 标准布局中普通实例方法开头的无参 `super();`、声明为 void 却有带值返回的实例方法。
+  另可用 `--late-type package.Type` 显式指定在本地变量初始化或 for each 中需要恢复的
+  外部类型转换。运行时仍需提供这个类型。
+
+链接工具仅在临时目录建立编译视图，用 FFDec 把临时调用还原成 `constructsuper 0` 或
+`coerce`，恢复 void 签名，然后重新读取 library.swf 检查指令和方法归属，更新新建无签名
+SWC 的目录摘要。每个受支持的方法只能有一个链接点。保留原始 SWF 和导出的 AS3。
+例如，手工汇编测试中存在普通 AS3 无法直接表达的字节码，可用以下命令单独验证。
+
+```powershell
+python third_party/trove-swfdec/tools/verify_compc.py $src $output --animate $animate --late-binding --link-avm2 $ffdecClasspath --late-type somens.SomeClass
+```
+
+按名称调用或重新绑定原始时间轴资源时，注意不同脚本中同名的默认包私有类会带有
+`$private<命名空间索引>`，不同包命名空间的重名字段会带有 `$package<命名空间索引>`。
+这些名称是源码区分标识符，不能视为原始字节码中的 QName。

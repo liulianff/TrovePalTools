@@ -1698,6 +1698,16 @@ fn format_property(
         // `getShadowedTraitQualifier`-less path: bare property name
         append_to(w, property, ctx)?;
     } else {
+        // Literal member names that are not AS3 identifiers need indexed
+        // access. Do not interpret a qualified name as a string key.
+        if let K::FullMultiname { name: None, ns: None, resolved: Some(key), .. } = &property.borrow().k {
+            if !key.is_empty() && (key.contains(' ') || key.bytes().all(|c| c.is_ascii_digit()))
+                && key.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '$'))
+            {
+                w.append(&format!("[\"{key}\"]"));
+                return Ok(());
+            }
+        }
         let runtime_name_without_ns = matches!(
             &property.borrow().k,
             K::FullMultiname {

@@ -89,6 +89,81 @@ def layout_definitions(source):
     return required, embedded, set(symbols.values()) | required
 
 
+def avm2_inputs(source, work, late_types):
+    """Lower only standalone FD statements. Link and verify every site later."""
+    sites = set()
+    sources = {}
+    remaining = set(late_types)
+    for path in source.rglob("*.as"):
+        text = path.read_text(encoding="utf-8-sig")
+        if "__avm2_" in text:
+            raise ValueError(f"reserved AVM2 link symbol in {path}")
+        pkg = re.search(r"^package(?:[ \t]+([\w$.]+))?\s*\{", text, re.M)
+        cls = re.search(r"^   public\s+(?:(?:final|dynamic)\s+)*class\s+([\w$]+)", text, re.M)
+        if not pkg or not cls:
+            continue
+        methods = re.compile(
+            r"^      (?:public|internal|protected|private) function ([\w$]+)\([^\n]*\) : ([\w$.*]+)\n"
+            r"      \{\n(.*?)^      \}$", re.M | re.S)
+
+        def lower(match):
+            site = f"{pkg[1] or ''}:{cls[1]}.{match[1]}"
+            statement = match[0]
+            if match[3].startswith("         super();\n"):
+                sites.add(site + " super")
+                statement = statement.replace("super();", "this.__avm2_constructsuper0();", 1)
+            if match[2] == "void" and re.search(r"^         return [^\n]+;$", match[3], re.M):
+                sites.add(site + " void")
+                statement = statement.replace(") : void\n", ") : *\n", 1)
+            for qname in late_types:
+                if f"   import {qname};" not in text:
+                    continue
+                local = re.escape(qname.split(".")[-1])
+                # Only a local initializer. Require one exact coercion per body.
+                pattern = rf"^(\s*var [\w$]+):{local} = ([^\n;]+);$"
+                statement, count = re.subn(pattern, r"\1:* = __avm2_coerce(\2);", statement, flags=re.M)
+                iterator = re.compile(
+                    rf"^( +)var ([\w$]+):{local};\n\1for each\(\2 in ([^\n]+)\)\n\1\{{$", re.M)
+                statement, loops = iterator.subn(
+                    r"\1var \2:*;\n\1for each(\2 in \3)\n\1{\n\1   \2 = __avm2_coerce(\2);", statement)
+                if count + loops > 1:
+                    raise ValueError(f"ambiguous local coercion in {site}")
+                if count + loops:
+                    sites.add(site + " " + qname)
+                    remaining.discard(qname)
+            return statement
+
+        view = methods.sub(lower, text)
+        if view != text:
+            sources[path.relative_to(source)] = view
+    if not sites or remaining:
+        raise ValueError(f"no matching AVM2 link sites or unmatched types: {remaining}")
+    root = Path(shutil.copytree(source, work / "link-input"))
+    for rel, text in sources.items():
+        (root / rel).write_text(text, encoding="utf-8")
+    return root, sites
+
+
+def link_avm2(compiled, output, work, sites, classpath):
+    import hashlib
+    with zipfile.ZipFile(compiled) as archive:
+        library = archive.read("library.swf")
+        catalog = archive.read("catalog.xml")
+        digest = hashlib.sha256(library).hexdigest().encode()
+        if catalog.count(digest) != 1 or b'signed="true"' in catalog:
+            raise ValueError("expected a fresh unsigned Compc archive with one library digest")
+        (work / "input.swf").write_bytes(library)
+        (work / "sites.txt").write_text("\n".join(sorted(sites)), encoding="utf-8")
+        subprocess.run(["java", "-cp", classpath, Path(__file__).with_name("LinkAvm2.java"),
+                        work / "input.swf", work / "linked.swf", work / "sites.txt"], check=True)
+        linked = (work / "linked.swf").read_bytes()
+        updated = catalog.replace(digest, hashlib.sha256(linked).hexdigest().encode())
+        with zipfile.ZipFile(output, "x") as result:
+            for entry in archive.infolist():
+                data = {"library.swf": linked, "catalog.xml": updated}.get(entry.filename)
+                result.writestr(entry, archive.read(entry) if data is None else data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="root containing all exported .as files")
@@ -101,7 +176,19 @@ def main():
                         help="check a case-sensitive catalog definition, repeatable")
     parser.add_argument("--flex-sdk", type=Path, help="Apache Flex SDK source checkout for bundles and icons")
     parser.add_argument("--locale", help="Flex resource locale (default en_US)")
+    parser.add_argument("--airglobal", type=Path, help="use an AIR SDK airglobal.swc instead of playerglobal")
+    parser.add_argument("--late-binding", action="store_true",
+                        help="allow dynamic lookups (-compiler.strict=false)")
+    parser.add_argument("--link-avm2", metavar="FFDEC_CLASSPATH",
+                        help="link non-AS3 method instructions using JDK 17+ and FFDec 26.5.0")
+    parser.add_argument("--late-type", action="append", default=[], metavar="PACKAGE.CLASS",
+                        help="restore an unresolved local coerce operand with --link-avm2")
     opts = parser.parse_args()
+    if opts.late_type and (not opts.link_avm2 or any(
+            not re.fullmatch(r"[\w$]+(?:\.[\w$]+)+", name) for name in opts.late_type)):
+        parser.error("--late-type requires qualified names and --link-avm2")
+    if opts.link_avm2 and not opts.late_binding:
+        parser.error("--link-avm2 requires --late-binding for the temporary compiler view")
     if opts.locale and not opts.flex_sdk:
         parser.error("--locale requires --flex-sdk")
     source = opts.source.resolve()
@@ -118,6 +205,8 @@ def main():
     java = install / "jre/bin/java.exe"
     jar = sdk / "bin/mxmlc.jar"
     player = sdk / ("FP" + opts.player) / "playerglobal.swc"
+    if opts.airglobal:
+        player = opts.airglobal.resolve()
     tlf = config / "TLFConversion/textLayout.swc"
     for path in [java, jar, player, tlf, *opts.external_swc]:
         if not path.is_file():
@@ -130,6 +219,8 @@ def main():
         f"-external-library-path={player}", f"-library-path={tlf}",
         "-theme=", "-compiler.fonts.local-fonts-snapshot=",
     ]
+    if opts.late_binding:
+        args.append("-compiler.strict=false")
     args.extend(f"-external-library-path+={p.resolve()}" for p in opts.external_swc)
     with tempfile.TemporaryDirectory(prefix="compc-") as work:
         if opts.flex_sdk:
@@ -147,9 +238,17 @@ def main():
         if opts.source_path:
             op = "+=" if opts.flex_sdk and any(s.startswith("-source-path") for s in flags) else "="
             args.append(f"-source-path{op}{opts.source_path.resolve()}")
-        args.extend([f"-include-sources={source}", f"-output={output}"])
+        compiled = output
+        if opts.link_avm2:
+            original = source
+            source, sites = avm2_inputs(original, Path(work), opts.late_type)
+            args = [f"-source-path={source}" if arg == f"-source-path={original}" else arg for arg in args]
+            compiled = Path(work) / "compiled.swc"
+        args.extend([f"-include-sources={source}", f"-output={compiled}"])
         output.parent.mkdir(parents=True, exist_ok=True)
         status = subprocess.run(args).returncode
+        if not status and opts.link_avm2:
+            link_avm2(compiled, output, Path(work), sites, opts.link_avm2)
     if status:
         return status
     with zipfile.ZipFile(output) as package:
@@ -164,7 +263,7 @@ def main():
         sys.exit("empty SWC catalog")
     # An external SWC can silently suppress a local class with the same
     # QName. Require each local public class to remain in the output.
-    expected = declared if opts.external_swc else case_sensitive
+    expected = declared if opts.external_swc or opts.late_binding or opts.airglobal else case_sensitive
     missing = (expected | embedded | set(opts.require_def)) - definitions
     if missing:
         sys.exit(f"missing SWC definitions {sorted(missing)}")

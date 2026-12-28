@@ -7949,6 +7949,26 @@ fn is_unbounded_local_type(ty: &It) -> bool {
         || super::behav::type_equals(ty, &super::behav::type_unknown())
 }
 
+// nextvalue; coerce T; dup; setlocal r leaves the coerced iterator on
+// the stack as a receiver. A store/reload expresses the same stack state
+// without hiding nextvalue behind a temporary when recognizing for each.
+fn normalize_coerced_iterators(code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>) {
+    for ip in 0..code.len().saturating_sub(3) {
+        let w = &code[ip..ip + 4];
+        if w[0].name != "nextvalue" || w[1].name != "coerce" || w[2].name != "dup"
+            || w[3].name != "setlocal" || w[3].values == [0] { continue; }
+        if code.iter().any(|op| op.targets.iter().any(|&target|
+            w[0].offset < target && target <= w[3].offset)) { continue; }
+        let reg = w[3].values.clone();
+        let view = code.to_mut();
+        view[ip + 2].op = 0x63;
+        view[ip + 2].name = "setlocal";
+        view[ip + 2].values = reg;
+        view[ip + 3].op = 0x62;
+        view[ip + 3].name = "getlocal";
+    }
+}
+
 // AIR places a shared return block before the strict switch tests.
 // Move it after the tests in the graph view so the backward edges are
 // not mistaken for additional loops nested inside hasnext2.
@@ -8300,6 +8320,7 @@ fn decompile_body_pass(
         normalize_property_updates(abc, &mut prepared);
         normalize_assignment_tests(abc, &mut prepared);
         normalize_enumeration_returns(&mut prepared);
+        normalize_coerced_iterators(&mut prepared);
     }
     xml_filter::normalize(abc, &mut prepared, &body.exceptions);
     normalize_literal_latches(&mut prepared, &body.exceptions);
@@ -9342,6 +9363,24 @@ mod postprocess_tests {
         let source = crate::fd::render::body_to_source(&items, &Default::default()).unwrap();
         assert!(source.contains("var _loc4_:int;"), "{source}");
         assert_eq!(source.matches(" = 7").count(), 1, "{source}");
+    }
+
+    #[test]
+    fn coerced_nextvalue_keeps_the_receiver_and_rejects_a_branch_into_the_copy() {
+        let mut code = crate::insn::decode_insns(&[
+            0x23, 0x80, 1, 0x2a, 0x63, 6, 0x47,
+        ]).unwrap();
+        let mut view = std::borrow::Cow::Borrowed(code.as_slice());
+        normalize_coerced_iterators(&mut view);
+        assert_eq!(view[0].name, "nextvalue");
+        assert_eq!(view[1].name, "coerce");
+        assert_eq!(local_write(&view[2]), Some(6));
+        assert_eq!(local_read(&view[3]), Some(6));
+        assert_eq!(code[2].name, "dup");
+        code.extend(crate::insn::decode_insns(&[0x10, 0xff, 0xff, 0xff]).unwrap());
+        let mut view = std::borrow::Cow::Borrowed(code.as_slice());
+        normalize_coerced_iterators(&mut view);
+        assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]

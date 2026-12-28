@@ -1079,8 +1079,18 @@ fn signature_coercion(value: &It, target: &str) -> It {
 }
 
 fn needs_bound_call(ctx: &Ctx, obj: &It, mn: u32, args: &[It]) -> bool {
-    if ctx.is_static || !matches!(obj.borrow().k, K::This { .. }) { return false; }
-    let Some(inst) = ctx.abc.instances.get(ctx.class_index as usize) else { return false };
+    if ctx.is_static || !matches!(obj.borrow().k, K::This { .. } | K::GetProperty { .. }) { return false; }
+    let field_owner = || {
+        let borrowed = obj.borrow();
+        let K::GetProperty { object: Some(owner), prop, .. } = &borrowed.k else { return None };
+        if !matches!(owner.borrow().k, K::This { .. }) { return None; }
+        let K::FullMultiname { mn, .. } = prop.borrow().k else { return None };
+        let t = ctx.abc.instances.get(ctx.class_index as usize)?.traits.iter().find(|t| t.name == mn as u32)?;
+        let TraitData::Slot { type_index, .. } = t.data else { return None };
+        ctx.abc.instances.iter().position(|i| i.name == type_index).map(|i| (i, false))
+    };
+    let Some((index, false)) = field_owner().or_else(|| receiver_class(ctx, obj)) else { return false };
+    let Some(inst) = ctx.abc.instances.get(index) else { return false };
     let Some(t) = inst.traits.iter().find(|t| t.name == mn && t.kind & 7 == trait_kind::METHOD)
         else { return false };
     let TraitData::Method { method_info, .. } = t.data else { return false };
@@ -3058,6 +3068,25 @@ pub fn translate_insn(
         }
         "newfunction" => {
             let method_index = ops[0] as i32;
+            // An instance method reused as a callback can contain callsuper.
+            // Its trait owns the super binding; an anonymous AS3 function cannot.
+            if !ctx.is_static {
+                if let Some(t) = ctx.abc.instances.get(ctx.class_index as usize)
+                    .and_then(|inst| inst.traits.iter().find(|t| t.kind & 7 == trait_kind::METHOD
+                        && matches!(t.data, TraitData::Method { method_info, .. } if method_info == ops[0] as u32)))
+                {
+                    let method = ctx.mn_name(t.name);
+                    if ctx.abc.bodies.iter().find(|b| b.method == ops[0] as u32)
+                        .and_then(|b| crate::insn::decode_insns(&b.code).ok())
+                        .is_some_and(|ops| ops.iter().any(|op| matches!(op.name, "callsuper" | "callsupervoid")))
+                        && method.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                    {
+                        stack.push(item::mk(K::Unparsed { value: format!("this.{method}") },
+                            Some(src), ls, prec::PRIMARY, None));
+                        return Ok(());
+                    }
+                }
+            }
             stack.push(item::mk(
                 K::NewFunction {
                     function_name: String::new(),
@@ -4455,6 +4484,62 @@ pub fn to_source_output(
         visited[ip] = true;
         let ins = &insns[ip];
         let name = ins.name;
+        // ASC 1 cannot parse float literals. A finite binary32 constant
+        // stored once and read only for string concatenation can be widened
+        // exactly, without widening any float arithmetic.
+        if name == "pushfloat" && ip + 2 <= end && ip + 2 < insns.len()
+            && insns[ip + 1].name == "convert_f"
+        {
+            if let (Some(reg), Some(value)) = (super::graph::local_write(&insns[ip + 2]),
+                ctx.abc.pool.float(ins.values[0] as u32).filter(|v| v.is_finite()))
+            {
+                let mut reads = insns.iter().enumerate().filter(|(_, op)| super::graph::local_read(op) == Some(reg));
+                if let Some((read, _)) = reads.next() {
+                    if read > ip + 2 && reads.next().is_none() && insns[read - 1].name == "pushstring"
+                        && insns.get(read + 1).is_some_and(|op| op.name == "add")
+                        && insns.iter().filter(|op| super::graph::local_write(op) == Some(reg)).count() == 1
+                        && value.to_string() == (value as f64).to_string()
+                    {
+                        stack.push(item::mk(K::Double(value as f64), Some(ip), Some(ip), prec::PRIMARY, None));
+                        visited[ip + 1] = true;
+                        ip += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        // A constant runtime name consumed by both findpropstrict and
+        // constructprop (or getproperty/construct) is a lexical constructor.
+        if name == "pushstring" && ip + 3 <= end && ip + 3 < insns.len() {
+            let tail = &insns[ip..];
+            let count = match tail[3].name {
+                "constructprop" if tail[3].values.get(1) == Some(&0) => 4,
+                "getproperty" if ip + 4 <= end && tail.get(4)
+                    .is_some_and(|i| i.name == "construct" && i.values == [0]) => 5,
+                _ => 0,
+            };
+            if count > 0 && tail[1].name == "findpropstrict" && tail[2].name == "pushstring"
+                && tail[2].values == ins.values && tail[1].values.first() == tail[3].values.first()
+            {
+                let pool = &ctx.abc.pool;
+                let pkg = pool.multiname(tail[1].values[0] as u32)
+                    .filter(|m| m.kind == mn_kind::MULTINAMEL)
+                    .and_then(|m| pool.ns_set(m.ns_set)).filter(|set| set.ns.len() == 1)
+                    .and_then(|set| pool.namespace(set.ns[0])).filter(|ns| ns.kind == ns_kind::PACKAGE)
+                    .and_then(|ns| pool.string(ns.name));
+                if let (Some(package), Some(class)) = (pkg, pool.string(ins.values[0] as u32)) {
+                    let q = if package.is_empty() { class.to_owned() } else { format!("{package}.{class}") };
+                    if q.split('.').all(|part| !part.is_empty() && part.chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '$' | '_'))) {
+                        let object = item::mk(K::Unparsed { value: q }, Some(ip), Some(ip), prec::PRIMARY, None);
+                        stack.push(item::mk(K::Construct { object, args: vec![] }, Some(ip), Some(ip), prec::PRIMARY, None));
+                        visited[ip..ip + count].fill(true);
+                        ip += count;
+                        continue;
+                    }
+                }
+            }
+        }
         if name == "dup" && ip > 0 && matches!(insns[ip - 1].name, "construct" | "constructprop")
             && matches!(insns[ip - 1].values.last(), Some(0))
         {
