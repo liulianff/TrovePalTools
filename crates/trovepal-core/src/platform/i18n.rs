@@ -69,9 +69,21 @@ const BUILTIN_CODES: [&str; 2] = [BASE_LANG, "en"];
 /// 75:启动加速页新增「账号与社区」外链（Glyph/Trove 注册、Trovesaurus，未开验证码加速时提示）。
 /// 76:修正 Trovesaurus 按钮文案（账号注册）；75 已落盘过旧文案，必须再升一版覆盖。
 /// 77:设置页「数据」分栏新增应用缓存占用统计与一键清理入口。
-/// 79:修正首页汉化来源提示文案（Trovesaurus → TrovePal）。
-const BUILTIN_FILES_REV: &str = "79";
+/// 内置语言文件变更标记文件名。
+/// 每次由内嵌 `zh-Hans.json` / `en.json` 的内容哈希自动生成，改动文案后
+/// 无需再手动递增版本号，老用户升级启动时会自动刷新磁盘副本。
 const BUILTIN_REV_FILE: &str = ".builtin-rev";
+
+fn builtin_rev() -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for chunk in [EMBEDDED_ZH_HANS.as_bytes(), b"\0", EMBEDDED_EN.as_bytes()] {
+        for &b in chunk {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("fnv64:{h:016x}")
+}
 
 /// 界面语言列表项
 #[derive(Debug, Clone, Serialize)]
@@ -197,16 +209,17 @@ pub fn ensure_files() {
 }
 
 fn refresh_builtin_files(dir: &PathBuf) {
+    let rev = builtin_rev();
     let rev_path = dir.join(BUILTIN_REV_FILE);
     if let Ok(b) = fs::read_to_string(&rev_path) {
-        if b.trim() == BUILTIN_FILES_REV {
+        if b.trim() == rev {
             return;
         }
     }
     for (code, raw) in [(BASE_LANG, EMBEDDED_ZH_HANS), ("en", EMBEDDED_EN)] {
         let _ = fs::write(dir.join(format!("{code}.json")), raw);
     }
-    let _ = fs::write(rev_path, BUILTIN_FILES_REV);
+    let _ = fs::write(rev_path, rev);
 }
 
 /// 语言码是否可用(内置或 `langs\` 下存在合法 JSON)

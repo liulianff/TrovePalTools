@@ -20,7 +20,7 @@ use crate::{
 use crate::{modcatalog, modconfig, modimport, mods, native, tmod};
 
 pub const APP_NAME: &str = "TrovePal Tools";
-pub const APP_VERSION: &str = "1.2.0";
+pub const APP_VERSION: &str = "1.2.1";
 
 /// 后台任务推给 UI 的事件。等价于 tauri 版 `app.emit(...)` 的几个频道。
 #[derive(Debug, Clone)]
