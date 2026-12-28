@@ -77,7 +77,8 @@ def plans(source):
                     for name, owners in files.items()}
 
 
-def build(source, output, animate, dependency=None, external=()):
+def build(source, output, animate, dependency=None, external=(), *,
+          flex_sdk=None, locale=None, airglobal=None, player="10.3", require_dep=()):
     if output.exists() or output.is_relative_to(source):
         raise ValueError("choose a new output directory outside the export")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -107,7 +108,17 @@ def build(source, output, animate, dependency=None, external=()):
             swc = result / (name + ".swc")
             cmd = [sys.executable, "-B", Path(__file__).with_name("verify_compc.py"),
                    tree, swc, "--animate", animate, "--check-all"]
-            if dependency or not case:
+            if flex_sdk:
+                cmd.extend(["--flex-sdk", flex_sdk])
+            if locale:
+                cmd.extend(["--locale", locale])
+            if airglobal:
+                cmd.extend(["--airglobal", airglobal])
+            cmd.extend(["--player", player])
+            for symbol in require_dep:
+                cmd.extend(["--require-dep", symbol])
+            # flex_inputs builds its own source path after staging SDK icons.
+            if dependency or (not case and not flex_sdk):
                 cmd.extend(["--source-path", dependency or tree])
             for library in external:
                 cmd.extend(["--external-swc", library])
@@ -115,7 +126,10 @@ def build(source, output, animate, dependency=None, external=()):
             report.append(dict(tagIndex=tag, output=swc.name, sources=hashes, packageDirs=packages,
                                publicDefinitions=sorted(declared), caseFolded=bool(case),
                                dependency=str(dependency) if dependency else None,
-                               external=list(map(str, external))))
+                               external=list(map(str, external)), requiredDependencies=list(require_dep),
+                               player=player, airglobal=str(airglobal) if airglobal else None,
+                               flexSDK=str(flex_sdk) if flex_sdk else None,
+                               locale=(locale or "en_US") if flex_sdk else None))
         (result / "build.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         result.rename(output)
 
@@ -127,9 +141,16 @@ if __name__ == "__main__":
     parser.add_argument("--animate", type=Path, required=True)
     parser.add_argument("--source-path", type=Path)
     parser.add_argument("--external-swc", type=Path, action="append", default=[])
+    parser.add_argument("--flex-sdk", type=Path)
+    parser.add_argument("--locale")
+    parser.add_argument("--airglobal", type=Path)
+    parser.add_argument("--player", default="10.3")
+    parser.add_argument("--require-dep", action="append", default=[], metavar="PACKAGE:CLASS")
     options = parser.parse_args()
     try:
         build(options.source.resolve(), options.output.resolve(), options.animate,
-              options.source_path, options.external_swc)
+              options.source_path, options.external_swc, flex_sdk=options.flex_sdk,
+              locale=options.locale, airglobal=options.airglobal, player=options.player,
+              require_dep=options.require_dep)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

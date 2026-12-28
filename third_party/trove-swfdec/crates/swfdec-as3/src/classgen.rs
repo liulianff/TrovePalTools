@@ -2593,6 +2593,14 @@ fn render_class_with(
         || class_uses_mx_internal_namespace(abc, &body_ixs, &trait_mns);
     // the namespace lives in this package (mx.core) — no import there
     let needs_mx_import = (has_mx || body.contains("mx_internal::")) && pkg != "mx.core";
+    if !legacy_initializers && explicit_deps.iter().any(|q| q.starts_with("flash.filesystem.")) {
+        for name in ["File", "FileStream"] {
+            let q = format!("flash.filesystem.{name}");
+            if explicit_deps.contains(&q) && !all_classes.contains(&q) {
+                resolve_air_local(&mut body, &q);
+            }
+        }
+    }
     // A host class used only as a dynamic call receiver no longer needs a
     // static import. Keep the import if a signature or another use needs it.
     if !legacy_initializers && body.contains("flash.utils.getDefinitionByName(") {
@@ -2601,7 +2609,9 @@ fn render_class_with(
         explicit_deps.retain(|q| {
             let Some((pkg, name)) = q.rsplit_once('.') else { return true };
             !body.contains(&format!("flash.utils.getDefinitionByName(\"{pkg}::{name}\")"))
-                || spans.iter().any(|&(a,b)| body[a..b].contains(name))
+                || spans.iter().any(|&(a, b)| body[a..b]
+                    .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$'))
+                    .any(|word| word == name))
         });
     }
     let mut import_deps = explicit_deps;
@@ -3172,6 +3182,50 @@ fn fd_explicit_acronym_import_uses_short_name_only_if_unambiguous() {
 }
 
 /// Word-bounded literal replacement (no dotted-boundary leaks).
+// Only inferred temporaries initialized directly by an AIR constructor
+// can use runtime lookup. Leave signatures, fields and coercions intact.
+fn resolve_air_local(body: &mut String, q: &str) {
+    let Some((pkg, name)) = q.rsplit_once('.') else { return };
+    let lookup = format!("flash.utils.getDefinitionByName(\"{pkg}::{name}\")");
+    let init = format!(":{q} = new {q}();");
+    let mut edits = Vec::new();
+    for (lo, hi) in code_spans(body) {
+        let code = &body[lo..hi];
+        for (offset, _) in code.match_indices(&init) {
+            let line = code[..offset].rsplit('\n').next().unwrap().trim_start();
+            let Some(reg) = line.strip_prefix("var _loc").and_then(|s| s.strip_suffix('_')) else { continue };
+            if reg.is_empty() || !reg.bytes().all(|b| b.is_ascii_digit()) { continue; }
+            let pos = lo + offset;
+            edits.push(pos..pos + init.len());
+        }
+    }
+    if edits.is_empty() { return; }
+    for range in edits.into_iter().rev() {
+        body.replace_range(range, &format!(":* = new ({lookup} as Class)();"));
+    }
+    if name == "File" {
+        *body = replace_word_bounded(body, &format!("{q}.applicationDirectory"),
+            &format!("{lookup}.applicationDirectory"));
+    }
+}
+
+#[test]
+fn air_lookup_keeps_public_types_and_non_code_intact() {
+    let q = "flash.filesystem.File";
+    let mut body = concat!(
+        "public var file:flash.filesystem.File;\n",
+        "// var _loc2_:flash.filesystem.File = new flash.filesystem.File();\n",
+        "var _loc3_:flash.filesystem.File = new flash.filesystem.File();\n",
+        "trace(flash.filesystem.File.applicationDirectory, \"flash.filesystem.File.applicationDirectory\");",
+    ).to_string();
+    resolve_air_local(&mut body, q);
+    assert!(body.contains("public var file:flash.filesystem.File;"));
+    assert!(body.contains("// var _loc2_:flash.filesystem.File = new flash.filesystem.File();"));
+    assert!(body.contains("var _loc3_:* = new (flash.utils.getDefinitionByName("));
+    assert!(body.contains("\"flash.filesystem.File.applicationDirectory\""));
+    assert_eq!(body.matches("flash.filesystem::File").count(), 2);
+}
+
 fn replace_word_bounded(text: &str, from: &str, to: &str) -> String {
     let mut replaced = String::new();
     let mut copied_until = 0;

@@ -2890,6 +2890,21 @@ pub fn translate_insn(
                     }
                 }
             }
+            // Player extensions can add public static methods not declared by
+            // playerglobal. Keep the actual class and argument list intact.
+            if name == "callproperty" {
+                if let (K::GetLex { property_name, .. }, Some(key)) =
+                    (&obj.borrow().k, public_key(ctx, mn_index))
+                {
+                    let owner = "flash.system.System";
+                    if crate::classgen::type_name(ctx.abc, *property_name as u32) == owner
+                        && ctx.player_traits.known_class(owner)
+                        && ctx.player_traits.member_types(owner, key, true).is_none()
+                    {
+                        bracket_key(&mn, key);
+                    }
+                }
+            }
             if name == "callpropvoid" {
                 player_lookup(ctx, &obj, &mn, mn_index, true);
                 if let Some(host) = host_receiver(ctx, &obj, mn_index) {

@@ -72,6 +72,22 @@ python -B third_party/trove-swfdec/tools/verify_doabc.py $export $output --anima
 目录或文件名因大小写折叠而冲突时，仅把本地源码列入 `-include-sources`，保持严格类型检查。
 可用 `--source-path` 指定真实的依赖目录，或用 `--external-swc` 提供外部库。
 
+## 为完整源码集提供 SDK 与依赖
+
+`verify_doabc.py` 将以下选项应用于每一份完整源码集，并写入 `build.json`。
+默认目标仍为 Player 10.3。使用外部库、AIR 或额外资源的结果要与标准回编分开记录。
+
+- 游戏共享按钮可指定 `--source-path $shared --require-dep btn_console_rb`。
+- 视频组件可指定 `--external-swc $video --require-dep fl.video:UIManager --require-dep fl.video:VideoEvent`。
+  `--require-dep` 校验 SWC 目录中的依赖名，区分大小写，不能证明宿主运行时已加载该库。
+- Flex 使用 `--flex-sdk $flex --locale zh_CN`。编译后逐字节核对图标和外部语言包。
+  已嵌入的资源类按公开定义校验。临时资源目录不会写回导出的源码。
+- AIR 桌面组件可指定 `--airglobal $airglobal --player 30.0`，也可以同时提供 Flex SDK。
+
+FD 对 Player 库缺少的 System 公开静态方法保留运行时查找。直接由 File 或 FileStream
+无参构造器初始化的临时局部变量可在运行时解析 AIR 类。运行这些代码仍要求宿主提供
+相应 API。公开字段、参数类型和返回类型仍按原声明编译。
+
 ## 大小写冲突和嵌入类的回编
 
 在 Windows 上，`XpMeter.as` 和 `xpMeter.as` 会占用同一路径。导出器保留两个类名，为后一个

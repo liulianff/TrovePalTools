@@ -3,10 +3,41 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from verify_compc import avm2_inputs, layout_definitions
+import zipfile
+
+from verify_compc import avm2_inputs, layout_definitions, check_assets, flex_inputs
 
 
 class LayoutTests(unittest.TestCase):
+    def test_sdk_resources_must_survive_staging_and_linking(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            projects = root / "frameworks/projects/framework"
+            icon = projects / "src/ui/View.png"
+            bundle = projects / "bundles/en_US/core.properties"
+            source = root / "export"
+            for path in (icon.parent, bundle.parent, source / "ui"):
+                path.mkdir(parents=True)
+            icon.write_bytes(b"icon")
+            bundle.write_bytes(b"test=OK")
+            (source / "ui/View.as").write_text('[ResourceBundle("core")]\n[IconFile("View.png")]')
+            assets = {}
+            staged, _ = flex_inputs(source, root, "en_US", root, assets)
+            self.assertEqual((staged / "ui/View.png").read_bytes(), b"icon")
+            self.assertFalse((source / "ui/View.png").exists())
+            self.assertEqual(set(assets), {"ui/View.png", "locale/en_US/core.properties"})
+            for value in [b"icon", b"changed", None]:
+                with zipfile.ZipFile(root / "lib.swc", "w") as z:
+                    z.write(bundle, "locale/en_US/core.properties")
+                    if value:
+                        z.writestr("ui/View.png", value)
+                with zipfile.ZipFile(root / "lib.swc") as z:
+                    if value == b"icon":
+                        check_assets(z, assets)
+                    else:
+                        with self.assertRaises(ValueError):
+                            check_assets(z, assets)
+
     def test_preserves_case_of_both_symbols_and_merged_packages(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

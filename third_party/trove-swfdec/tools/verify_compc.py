@@ -19,7 +19,14 @@ def unique_asset(projects, folder, relative):
     return matches[0]
 
 
-def flex_inputs(source, sdk, locale, work):
+def check_assets(package, assets):
+    """Reject a successful link that omitted or changed an SDK asset."""
+    for entry, path in assets.items():
+        if package.namelist().count(entry) != 1 or package.read(entry) != path.read_bytes():
+            raise ValueError(f"missing or changed SWC resource {entry}")
+
+
+def flex_inputs(source, sdk, locale, work, assets):
     """Resolve Flex metadata against an Apache Flex SDK source checkout."""
     projects = sdk / "frameworks/projects"
     if not projects.is_dir() or not re.fullmatch(r"[a-zA-Z0-9_]+", locale):
@@ -31,8 +38,11 @@ def flex_inputs(source, sdk, locale, work):
         bundles.update(re.findall(r'(?m)^\s*\[ResourceBundle\("([\w.-]+)"\)\]', text))
         for name in re.findall(r'(?m)^\s*\[IconFile\("([\w.-]+\.png)"\)\]', text):
             relative = path.parent.relative_to(source) / name
-            if not (source / relative).is_file():
+            if (source / relative).is_file():
+                assets[relative.as_posix()] = source / relative
+            else:
                 icons[relative] = unique_asset(projects, "src", relative)
+                assets[relative.as_posix()] = icons[relative]
     if icons:
         source = Path(shutil.copytree(source, work / "src"))
         for relative, icon in icons.items():
@@ -49,7 +59,9 @@ def flex_inputs(source, sdk, locale, work):
         resources.mkdir()
         for name in sorted(bundles):
             relative = Path(locale) / (name + ".properties")
-            shutil.copyfile(unique_asset(projects, "bundles", relative), resources / relative.name)
+            original = unique_asset(projects, "bundles", relative)
+            assets[f"locale/{locale}/{relative.name}"] = original
+            shutil.copyfile(original, resources / relative.name)
         options.append(f"-source-path+={resources}")
     print(f"Flex {locale}: {len(icons)} SDK icons, {len(embedded)} embedded bundles, "
           f"{len(bundles - embedded)} SDK bundles")
@@ -173,6 +185,8 @@ def main():
     parser.add_argument("--player", default="10.3", help="installed playerglobal version")
     parser.add_argument("--source-path", type=Path, help="optional dependency source tree")
     parser.add_argument("--external-swc", action="append", default=[], type=Path)
+    parser.add_argument("--require-dep", action="append", default=[], metavar="PACKAGE:CLASS",
+                        help="require a linked dependency with this exact catalog name")
     parser.add_argument("--require-def", action="append", default=[], metavar="PACKAGE:CLASS",
                         help="check a case-sensitive catalog definition, repeatable")
     parser.add_argument("--flex-sdk", type=Path, help="Apache Flex SDK source checkout for bundles and icons")
@@ -223,11 +237,12 @@ def main():
     if opts.late_binding:
         args.append("-compiler.strict=false")
     args.extend(f"-external-library-path+={p.resolve()}" for p in opts.external_swc)
+    assets = {}
     with tempfile.TemporaryDirectory(prefix="compc-") as work:
         if opts.flex_sdk:
             try:
                 source, flags = flex_inputs(source, opts.flex_sdk.resolve(),
-                                           opts.locale or "en_US", Path(work))
+                                           opts.locale or "en_US", Path(work), assets)
             except (ValueError, OSError) as exc:
                 parser.error(str(exc))
             # Compc checks package and filename against -source-path even
@@ -257,9 +272,18 @@ def main():
         if corrupt is not None:
             sys.exit(f"SWC CRC failed for {corrupt}")
         package.getinfo("library.swf")
+        try:
+            check_assets(package, assets)
+        except ValueError as exc:
+            sys.exit(str(exc))
         root = ET.fromstring(package.read("catalog.xml"))
         definitions = {node.attrib["id"] for node in root.iter()
                        if node.tag.split("}")[-1] == "def"}
+        dependencies = {node.attrib["id"] for node in root.iter()
+                        if node.tag.split("}")[-1] == "dep"}
+    missing_deps = set(opts.require_dep) - dependencies
+    if missing_deps:
+        sys.exit(f"missing SWC dependencies {sorted(missing_deps)}")
     if not definitions:
         sys.exit("empty SWC catalog")
     # An external SWC can silently suppress a local class with the same
@@ -268,7 +292,7 @@ def main():
     missing = (expected | embedded | set(opts.require_def)) - definitions
     if missing:
         sys.exit(f"missing SWC definitions {sorted(missing)}")
-    print(f"{len(definitions)} catalog definitions, CRC OK")
+    print(f"{len(definitions)} catalog definitions, {len(assets)} resources verified, CRC OK")
     return 0
 
 
