@@ -7737,6 +7737,18 @@ fn unite_local_declaration_types(items: &[It]) {
             flows.entry(reg).or_insert(flow);
         }
 
+        // A literal integer seed alone does not justify a numeric AS3
+        // declaration when the bytecode explicitly compares it to null.
+        if let K::BinaryOp { op: BinOp::Eq | BinOp::Neq, left, right, .. } = &item.borrow().k {
+            if let (K::LocalReg { reg, .. }, K::Null) = (&left.borrow().k, &right.borrow().k) {
+                if let Some(flow) = flows.get_mut(reg) {
+                    if super::behav::type_equals(&flow.ty, &super::behav::type_int()) {
+                        flow.ty = super::behav::type_named("*");
+                    }
+                }
+            }
+        }
+
         // nextname / nextvalue assignments are consumed during for-in
         // reconstruction. Their coercion still types a preceding null seed.
         if let K::ForIn { iterator, .. } | K::ForEachIn { iterator, .. } = &item.borrow().k {
@@ -7935,6 +7947,74 @@ fn update_local_reg_type_flow(flow: &mut LocalRegTypeFlow, assignment: &LocalReg
 fn is_unbounded_local_type(ty: &It) -> bool {
     matches!(ty.borrow().k, K::UnboundedType)
         || super::behav::type_equals(ty, &super::behav::type_unknown())
+}
+
+// AIR places a shared return block before the strict switch tests.
+// Move it after the tests in the graph view so the backward edges are
+// not mistaken for additional loops nested inside hasnext2.
+fn normalize_enumeration_returns(code: &mut std::borrow::Cow<'_, [crate::insn::Insn]>) {
+    for start in 1..code.len() {
+        if code[start].name != "jump" || code[start - 1].name != "setlocal" { continue; }
+        let Some(selector) = local_write(&code[start - 1]) else { continue };
+        let Some(target) = code[start].target() else { continue };
+        let mut pos = start + 1;
+        while code.get(pos).is_some_and(|i| i.name == "label") { pos += 1; }
+        let count = pos - start - 1;
+        if count < 2 || pos + 2 + count * 3 >= code.len() { continue; }
+        let labels = &code[start + 1..pos];
+        let mut it = (pos..code.len()).filter(|&i| code[i].name != "debugline");
+        let Some(read) = it.next() else { continue };
+        let Some(ret) = it.next() else { continue };
+        if local_read(&code[read]).is_none() || code[ret].name != "returnvalue" { continue; }
+        let tests: Vec<_> = it.by_ref().take(count * 3).collect();
+        let Some(end) = it.next() else { continue };
+        if code[end].name != "hasnext2" || code[tests[0]].offset != target
+            || !tests.chunks_exact(3).zip(labels).all(|(t, label)| {
+                matches!(code[t[0]].name, "pushbyte" | "pushshort" | "pushint" | "pushstring")
+                    && local_read(&code[t[1]]) == Some(selector)
+                    && code[t[2]].name == "ifstricteq" && code[t[2]].target() == Some(label.offset)
+            }) { continue; }
+        let latch = code[end].offset;
+        if code[..start].iter().chain(&code[end..]).any(|i| i.targets.iter()
+            .any(|&t| code[start].offset < t && t < latch)) { continue; }
+        // A strict comparison against a literal has no side effects.
+        // Combine the tests into one condition and keep a single return.
+        let mut reordered = Vec::new();
+        for (n, t) in tests.chunks_exact(3).enumerate() {
+            reordered.extend([code[t[0]].clone(), code[t[1]].clone()]);
+            let mut cmp = code[t[2]].clone();
+            cmp.name = "strictequals";
+            cmp.op = 0xac;
+            cmp.targets.clear();
+            cmp.values.clear();
+            reordered.push(cmp.clone());
+            if n > 0 {
+                cmp.name = "case_or";
+                cmp.op = 2;
+                reordered.push(cmp);
+            }
+        }
+        let mut branch = code[start].clone();
+        branch.name = "iffalse";
+        branch.op = 0x12;
+        branch.targets = vec![latch];
+        branch.values = vec![latch as i64 - code[end - 3].next as i64];
+        reordered.extend([branch, code[read].clone(), code[ret].clone()]);
+        let first = end - reordered.len();
+        let view = code.to_mut();
+        for i in &mut view[start..first] {
+            i.name = "nop";
+            i.op = 2;
+            i.values.clear();
+            i.targets.clear();
+        }
+        for (i, mut op) in reordered.into_iter().enumerate() {
+            let slot = &mut view[first + i];
+            op.offset = slot.offset;
+            op.next = slot.next;
+            *slot = op;
+        }
+    }
 }
 
 // ASC keeps an uncoerced copy of the RHS only for the null test.
@@ -8219,6 +8299,7 @@ fn decompile_body_pass(
         normalize_call_receivers(abc, &mut prepared);
         normalize_property_updates(abc, &mut prepared);
         normalize_assignment_tests(abc, &mut prepared);
+        normalize_enumeration_returns(&mut prepared);
     }
     xml_filter::normalize(abc, &mut prepared, &body.exceptions);
     normalize_literal_latches(&mut prepared, &body.exceptions);
@@ -9260,6 +9341,41 @@ mod postprocess_tests {
             K::Declaration { assignment, show_value: false, .. } if Rc::ptr_eq(assignment, &write)));
         let source = crate::fd::render::body_to_source(&items, &Default::default()).unwrap();
         assert!(source.contains("var _loc4_:int;"), "{source}");
+        assert_eq!(source.matches(" = 7").count(), 1, "{source}");
+    }
+
+    #[test]
+    fn enumeration_shared_return_keeps_all_cases_and_rejects_external_entries() {
+        let mut code = crate::insn::decode_insns(&[
+            0x63, 4, 0x10, 4, 0, 0, // store selector, jump to first test
+            0x09, 0x09, 0xd1, 0x48, // two labels, return local 1
+            0x24, 3, 0x62, 4, 0x19, 0xf4, 0xff, 0xff, // target 6
+            0x24, 8, 0x62, 4, 0x19, 0xed, 0xff, 0xff, // target 7
+            0x32, 5, 6,
+        ]).unwrap();
+        let mut view = std::borrow::Cow::Borrowed(code.as_slice());
+        normalize_enumeration_returns(&mut view);
+        let ops: Vec<_> = view.iter().map(|i| i.name).filter(|&name| name != "nop").collect();
+        assert_eq!(ops, ["setlocal", "pushbyte", "getlocal", "strictequals",
+            "pushbyte", "getlocal", "strictequals", "case_or", "iffalse",
+            "getlocal1", "returnvalue", "hasnext2"]);
+        assert_eq!(view.iter().find(|i| i.name == "iffalse").unwrap().target(), Some(26));
+        assert!(code.iter().zip(view.iter()).all(|(a,b)| (a.offset,a.next) == (b.offset,b.next)));
+        code.extend(crate::insn::decode_insns(&[0x10, 2, 0, 0]).unwrap());
+        let mut view = std::borrow::Cow::Borrowed(code.as_slice());
+        normalize_enumeration_returns(&mut view);
+        assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn comma_expression_keeps_the_local_declaration_for_a_literal_store() {
+        let mut items = vec![local_assignment(2, plain(K::Null)),
+            plain(K::CommaExpression { commands: vec![
+                local_assignment(2, plain(K::Int(7))), local(1),
+            ] })];
+        inject_local_declarations_in_list(&mut items, 2, &mut HashSet::new());
+        let source = crate::fd::render::body_to_source(&items, &Default::default()).unwrap();
+        assert!(source.contains("var _loc2_"), "{source}");
         assert_eq!(source.matches(" = 7").count(), 1, "{source}");
     }
 

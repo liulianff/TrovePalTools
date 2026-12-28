@@ -2892,6 +2892,12 @@ fn contains_effectful_local_write(root: &It, reg: i32, current: &It) -> bool {
         let keeps_binding = {
             let borrowed = item.borrow();
             match &borrowed.k {
+                // A store inside a comma expression is printed even if
+                // its result is unused. Keep its outer declaration in scope.
+                K::CommaExpression { commands } => commands.iter().any(|cmd| {
+                    matches!(&cmd.borrow().k, K::SetLocal { reg: found, hide_value: false, .. }
+                        if *found == reg)
+                }),
                 // Switch cases render their direct statements without the
                 // block dead-store pass. Even a literal store needs its name.
                 K::Switch { case_commands, .. } => case_commands.iter().flatten().any(|cmd| {

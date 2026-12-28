@@ -1469,6 +1469,77 @@ impl<'a> Probe<'a> {
         Some(out)
     }
 
+    // Both ASC and AIR can emit a sequence of dependent field writes
+    // ending in initproperty for a const. Recover it as a unit: moving just
+    // the last write would read the defaults of the preceding variables.
+    fn ordered_field_initializers(
+        &self, class: usize, commands: &[&crate::fd::item::It], ctx: &render::RenderCtx,
+    ) -> Option<Vec<(usize, String, String)>> {
+        let abc = self.abc;
+        let traits = &abc.instances[class].traits;
+        let end = commands.iter().position(|it| matches!(it.borrow().k, K::ConstructSuper { .. }))?;
+        if end < 2 || !matches!(commands[end - 1].borrow().k, K::InitProperty { .. }) {
+            return None;
+        }
+        let mut previous = None;
+        let mut assigned = HashSet::new();
+        let mut values = Vec::new();
+        for (index, cmd) in commands[..end].iter().enumerate() {
+            let node = cmd.borrow();
+            let (object, prop) = match &node.k {
+                K::InitProperty { object: Some(obj), prop, compound_operator: None, .. }
+                | K::SetProperty { object: Some(obj), prop, compound_operator: None, .. } => (obj, prop),
+                _ => return None,
+            };
+            let K::FullMultiname { mn, name: None, ns: None, .. } = prop.borrow().k else { return None };
+            if !matches!(object.borrow().k, K::This { .. } | K::FindProperty { .. }) { return None; }
+            let pos = traits.iter().position(|t| t.name == mn as u32)?;
+            let field = &traits[pos];
+            let name = simple_name(abc, field.name);
+            if previous.is_some_and(|prev| prev >= pos)
+                || !matches!(field.data, TraitData::Slot { value_index: 0, .. })
+                || (field.kind & 7 == trait_kind::CONST) != (index + 1 == end)
+                || traits.iter().filter(|t| simple_name(abc, t.name) == name).count() != 1
+            { return None; }
+            let value = node.value.as_ref()?;
+            if !initializer_value_has_no_locals(value) { return None; }
+            let mut pending = vec![value.clone()];
+            let mut reads = HashSet::new();
+            while let Some(child) = pending.pop() {
+                let item = child.borrow();
+                let read = match &item.k {
+                    K::GetProperty { object: Some(obj), prop, .. }
+                        if matches!(obj.borrow().k, K::This { .. }) => {
+                        let K::FullMultiname { mn, name: None, ns: None, .. } = prop.borrow().k
+                            else { return None };
+                        Some(mn as u32)
+                    }
+                    K::GetLex { property_name, .. } if traits.iter().any(|t| t.name == *property_name as u32)
+                        => Some(*property_name as u32),
+                    K::This { .. } | K::NewFunction { .. } | K::CallSuper { .. } => return None,
+                    _ => None,
+                };
+                if let Some(read) = read {
+                    if !traits[..pos].iter().any(|t| t.name == read
+                        && matches!(t.data, TraitData::Slot { value_index, .. }
+                            if value_index != 0 || assigned.contains(&read))) { return None; }
+                    reads.insert(simple_name(abc, read));
+                } else {
+                    pending.extend(behav::sub_items(&child));
+                }
+            }
+            let mut source = self.render_initializer_value(value, ctx)?;
+            for read in reads {
+                source = replace_word_bounded(&source, &format!("this.{read}"), &read);
+            }
+            if source.contains("§§") { return None; }
+            assigned.insert(field.name);
+            previous = Some(pos);
+            values.push((index, name, source));
+        }
+        Some(values)
+    }
+
     fn render_initializer_value(
         &self,
         value: &crate::fd::item::It,
@@ -1680,13 +1751,15 @@ impl<'a> Probe<'a> {
             namespace_aliases: self.namespace_aliases.clone(),
             ..render::RenderCtx::default()
         };
-        let folded_consts = leading_constructor_const_initializers(abc, body, traits, &commands, &insns)
+        let ordered = body.exceptions.is_empty().then(||
+            self.ordered_field_initializers(class, &commands, &value_ctx)).flatten();
+        let folded_consts = ordered.or_else(|| leading_constructor_const_initializers(abc, body, traits, &commands, &insns)
             .and_then(|entries| {
                 entries.into_iter().map(|(index, name, value)| {
                     let source = self.render_initializer_value(&value, &value_ctx)?;
                     (!source.contains('\u{a7}')).then(|| (index, simple_name(abc, name), source))
                 }).collect::<Option<Vec<_>>>()
-            }).unwrap_or_default();
+            })).unwrap_or_default();
         let mut consumed = HashSet::new();
         for (index, name, source) in folded_consts {
             folded.insert(name, source);

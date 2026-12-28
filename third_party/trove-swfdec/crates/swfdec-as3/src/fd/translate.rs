@@ -2489,12 +2489,19 @@ pub fn translate_insn(
             }, Some(src), ls, prec::PRIMARY, None));
         }
         // Internal operation emitted only for a verified XMLList filter loop.
+        "case_or" => {
+            let right = stack.pop();
+            let left = stack.pop();
+            stack.push(binop(item::BinOp::Or, src, ls, left, right));
+        }
         "xml_filter_result" | "xml_filter_eq" | "xml_filter_ne" | "xml_filter_and"
-        | "xml_filter_inc" | "xml_filter_assign" => {
+        | "xml_filter_inc" | "xml_filter_inc_false" | "xml_filter_assign" => {
             let expression = if name == "xml_filter_result" {
                 stack.pop()
-            } else if name == "xml_filter_inc" {
-                let result = stack.pop();
+            } else if matches!(name, "xml_filter_inc" | "xml_filter_inc_false") {
+                let result = if name == "xml_filter_inc_false" {
+                    item::mk(K::False, Some(src), ls, prec::PRIMARY, None)
+                } else { stack.pop() };
                 let inc = item::mk(K::UnaryOp { op: item::UnOp::PreIncrement, ty: None },
                     Some(src), ls, prec::UNARY, Some(stack.pop()));
                 item::mk(K::CommaExpression { commands: vec![inc, result] },
@@ -4446,6 +4453,15 @@ pub fn to_source_output(
         visited[ip] = true;
         let ins = &insns[ip];
         let name = ins.name;
+        if name == "dup" && ip > 0 && matches!(insns[ip - 1].name, "construct" | "constructprop")
+            && matches!(insns[ip - 1].values.last(), Some(0))
+        {
+            if let Some(count) = short_circuit_assignment(ctx, stack, insns, ip, end) {
+                visited[ip..ip + count].fill(true);
+                ip += count;
+                continue;
+            }
+        }
         // SetTypeIns.handleResult coordinates the duplicate consumed by the
         // assignment with the copy left on the stack. For a terminal write
         // to an ordinary local, that write is dead: keep the original value
@@ -4533,6 +4549,76 @@ pub fn to_source_output(
         ip += 1;
     }
     Ok(())
+}
+
+// An ASC short-circuit arm can both store and yield the same new object.
+// Keep the store inside the expression so the constructor runs only once.
+fn short_circuit_assignment(
+    ctx: &mut Ctx, stack: &mut Stack, code: &[crate::insn::Insn], ip: usize, end: usize,
+) -> Option<usize> {
+    let tail = code.get(ip..=end.min(code.len() - 1))?;
+    let pop = code[..ip].iter().rposition(|i| i.name == "pop")?;
+    if ip - pop > 8 || pop == 0 || !matches!(code[pop - 1].name, "iftrue" | "iffalse") {
+        return None;
+    }
+    let reg = |i: &crate::insn::Insn, prefix: &str| match i.name.strip_prefix(prefix)? {
+        "" => i.values.first().copied(), suffix => suffix.parse::<i64>().ok(),
+    };
+    let closed = |n: usize| {
+        let last = tail[n - 1].offset;
+        code[pop - 1].target().is_some_and(|target| target > last)
+            && !code.iter().any(|op| op.targets.iter().any(|&t| code[pop].offset <= t && t <= last))
+    };
+    let field = |op: &crate::insn::Insn| {
+        let mn = *op.values.first()? as u32;
+        ctx.abc.instances.get(ctx.class_index as usize)?.traits.iter()
+            .find(|t| t.name == mn && t.kind & 7 == trait_kind::SLOT)?;
+        let m = ctx.abc.pool.multiname(mn)?;
+        (m.kind == mn_kind::QNAME).then_some(mn)
+    };
+    let store = match tail {
+        [_, save, write, load, kill, ..] if matches!(write.name, "initproperty" | "setproperty")
+            && kill.name == "kill" && reg(save, "setlocal") == kill.values.first().copied()
+            && reg(load, "getlocal") == kill.values.first().copied() && kill.values != [0]
+            && closed(5) && matches!(stack.peek_n(2).borrow().k, K::This { .. }) =>
+            Some((field(write)?, 5, true)),
+        [_, find, swap, write, ..] if find.name == "findproperty" && swap.name == "swap"
+            && write.name == "setproperty" && find.values == write.values && closed(4) =>
+            Some((field(write)?, 4, false)),
+        _ => None,
+    };
+    if let Some((mn, count, explicit)) = store {
+        let value = stack.pop();
+        let object = explicit.then(|| stack.pop());
+        let prop = item::mk(K::FullMultiname {
+            mn: mn as i32, name: None, ns: None, property: true, resolved: Some(ctx.mn_name(mn)),
+        }, Some(ip), Some(ip), prec::PRIMARY, None);
+        stack.push(item::mk(K::SetProperty {
+            object, prop, declaration: None, compound_value: None, compound_operator: None,
+            ty: None, call_ty: None, is_static: false,
+        }, Some(ip), Some(ip), prec::ASSIGNMENT, Some(value)));
+        return Some(count);
+    }
+    let (cast, dest, count) = match tail {
+        [_, save, cast, dest, load, kill, ..] if kill.name == "kill"
+            && reg(save, "setlocal") == kill.values.first().copied()
+            && reg(load, "getlocal") == kill.values.first().copied()
+            && kill.values != [0] && reg(dest, "setlocal") != kill.values.first().copied() =>
+            (cast, dest, 6),
+        [_, cast, dest, ..] => (cast, dest, 3),
+        _ => return None,
+    };
+    let target = reg(dest, "setlocal")? as i32;
+    if target <= 0 || !closed(count) || cast.name != "coerce"
+        || crate::classgen::type_name(ctx.abc, cast.values[0] as u32) != "Object" { return None; }
+    let value = stack.pop();
+    ctx.local_regs.insert(target, value.clone());
+    stack.push(item::mk(K::SetLocal {
+        reg: target, declaration: None, compound_value: None, compound_operator: None,
+        ty: Some(behav::type_named("Object")), hide_value: false, caused_by_dup: false,
+        directly_caused_by_dup: false,
+    }, Some(ip), Some(ip), prec::ASSIGNMENT, Some(value)));
+    Some(count)
 }
 
 // Flex lowers ns::method() to two reads of the same namespace constant,

@@ -484,6 +484,7 @@ pub fn render_abc_sources(
             if all_abcs.len() > 1 {
                 let mut seen = std::collections::HashSet::new();
                 let referenced: std::collections::HashSet<_> = abc.pool.strings.iter().map(String::as_str).collect();
+                let types = std::sync::Arc::make_mut(&mut player.movie_types);
                 let methods = std::sync::Arc::make_mut(&mut player.movie_returns);
                 for source in all_abcs {
                     for inst in &source.instances {
@@ -491,6 +492,10 @@ pub fn render_abc_sources(
                             .and_then(|mn| source.pool.string(mn.name))
                             .is_some_and(|n| referenced.contains(n)) { continue; }
                         let name = type_name(source, inst.name);
+                        if source.pool.multiname(inst.name).and_then(|mn| source.pool.namespace(mn.ns))
+                            .is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PACKAGE) {
+                            types.insert(name.clone());
+                        }
                         if !seen.insert(name.clone()) {
                             methods.remove(&name);
                             continue;
@@ -1259,7 +1264,15 @@ fn render_trait(
     let custom = player.custom_members.get(&t.name)
         .filter(|_| fd_identifiers && !is_interface)
         .map(|q| format!("{} ", q.rsplit('.').next().unwrap_or(q)));
-    let modifier = custom.as_deref().unwrap_or_else(|| access_modifier(abc, t.name));
+    // ASC shares the script private namespace between a file-local class
+    // and its internal members. Class-private members have a distinct NS.
+    let script_internal = fd_identifiers && abc.instances.get(instance_ix)
+        .and_then(|i| abc.pool.multiname(i.name))
+        .is_some_and(|owner| abc.pool.namespace(owner.ns).is_some_and(|n| n.kind == 0x05)
+            && abc.pool.multiname(t.name).is_some_and(|m| m.ns == owner.ns));
+    let modifier = if script_internal { "internal " } else {
+        custom.as_deref().unwrap_or_else(|| access_modifier(abc, t.name))
+    };
     let static_kw = if is_static { "static " } else { "" };
     match &t.data {
         TraitData::Slot {
@@ -1268,7 +1281,13 @@ fn render_trait(
             value_kind,
             ..
         } => {
-            let ty = type_name(abc, *type_index);
+            let mut ty = type_name(abc, *type_index);
+            if fd_identifiers && abc.pool.multiname(*type_index).is_some_and(|m|
+                m.kind == swfdec_abc::model::mn_kind::MULTINAME
+                    && abc.pool.ns_set(m.ns_set).is_some_and(|ns| ns.ns.len() == 1)) {
+                let qualified = crate::fd::names::Names::new(abc).get_name_with_ns(*type_index, false).to_raw();
+                if player.movie_types.contains(&qualified) { ty = qualified; }
+            }
             let keyword = if base == trait_kind::CONST {
                 "const"
             } else {
@@ -1695,6 +1714,7 @@ type MovieReturns = std::collections::HashMap<String, std::collections::HashMap<
 
 #[derive(Debug, Clone, Default)]
 pub struct PlayerTraits {
+    movie_types: std::sync::Arc<std::collections::HashSet<String>>,
     pub(crate) custom_members: std::sync::Arc<std::collections::HashMap<u32, String>>,
     pub(crate) movie_returns: std::sync::Arc<MovieReturns>,
     // Interface definitions frequently live in a different DoABC from
@@ -2232,9 +2252,13 @@ fn render_class_with(
         .iter()
         .map(|ix| {
             let ty = type_name(abc, *ix);
-            if !legacy_initializers && ty == name {
-                // ASC may store an interface as a Multiname with a single
-                // package namespace. A bare reference here extends itself.
+            if !legacy_initializers && (ty == name || abc.pool.multiname(*ix).is_some_and(|m|
+                m.kind == swfdec_abc::model::mn_kind::MULTINAME
+                    && abc.pool.ns_set(m.ns_set).is_some_and(|ns| ns.ns.len() == 1
+                        && abc.pool.namespace(ns.ns[0]).is_some_and(|n|
+                            n.kind == swfdec_abc::model::ns_kind::PACKAGE)))) {
+                // Preserve the actual interface even when an explicit import
+                // exposes a different type with the same short name.
                 return crate::fd::names::Names::new(abc).get_name_with_ns(*ix, false).to_raw();
             }
             ty
@@ -2676,7 +2700,8 @@ fn add_wildcard_import_collisions(
         }
         for wildcard in wildcards.iter().filter(|w| w.as_str() != package) {
             let competing = format!("{wildcard}.{bare}");
-            if player.classes.contains_key(&competing) || all_classes.contains(&competing) {
+            if player.classes.contains_key(&competing) || all_classes.contains(&competing)
+                || player.movie_types.contains(&competing) {
                 explicit_deps.insert(competing);
                 explicit_deps.insert(qualified.clone());
             }
@@ -2795,13 +2820,27 @@ fn fold_imports(
     let mut first_by_bare = std::collections::HashMap::new();
     let mut ambiguous = std::collections::HashSet::new();
     for q in explicit_deps.iter().filter(|_| preserve_conflicts) {
+        if q.rsplit_once('.').is_some_and(|(pkg, bare)| pkg == own_pkg
+            && body.contains(&format!("var {bare}:"))) {
+            ambiguous.insert(q.rsplit('.').next().unwrap());
+        }
         if q.rsplit_once('.').is_some_and(|(pkg, bare)| pkg != own_pkg && bare == own_class) {
             ambiguous.insert(own_class);
         }
         let Some((_, bare)) = q.rsplit_once('.') else { continue };
-        if class_like(bare) && !is_package_or_class_member(q, all_classes) {
+        if (class_like(bare) || bare.chars().all(|c| c.is_ascii_uppercase()))
+            && !is_package_or_class_member(q, all_classes) {
             if first_by_bare.insert(bare, q).is_some_and(|first| first != q) {
                 ambiguous.insert(bare);
+            }
+        }
+    }
+    replacements.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    if preserve_conflicts {
+        for (q, bare) in &replacements {
+            if q.rsplit_once('.').is_some_and(|(pkg, _)| pkg == own_pkg)
+                && body.contains(&format!("var {bare}:")) {
+                ambiguous.insert(bare.as_str());
             }
         }
     }
@@ -2833,7 +2872,6 @@ fn fold_imports(
         }
     }
     // replacements first: package prefix → class name (longest first)
-    replacements.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     let mut seen_rep: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (from, to) in &replacements {
         if ambiguous.contains(to.as_str()) || !seen_rep.insert(from.clone()) {
@@ -2968,6 +3006,26 @@ fn string_defaults_escape_control_characters_once() {
 }
 
 #[test]
+fn fd_qualifies_colliding_acronyms_and_same_package_field_types() {
+    let empty = std::collections::HashSet::new();
+    let deps = ["a.JSON".into(), "b.JSON".into(), "p.Widget".into()].into_iter().collect();
+    let input = "var Widget:p.Widget; a.JSON.parse(s); b.JSON.parse(s);";
+    let source = fold_imports(input, "p", "Clip", &deps, &empty, &deps, true);
+    assert!(source.contains(input), "{source}");
+}
+
+#[test]
+fn fd_checks_sibling_abc_types_before_shortening_imports() {
+    let mut player = PlayerTraits::default();
+    player.movie_types = std::sync::Arc::new(["other.Widget".into()].into_iter().collect());
+    let mut deps = ["pkg.Widget".into(), "pkg.Label".into()].into_iter().collect();
+    add_wildcard_import_collisions("", &Default::default(), &["other".into()].into_iter().collect(),
+        &mut deps, &player);
+    assert!(deps.contains("other.Widget"));
+    assert!(!deps.contains("other.Label"));
+}
+
+#[test]
 fn fd_preserves_both_imports_for_qualified_casts() {
     let empty = std::collections::HashSet::new();
     let deps = ["flash.geom.Transform".into(), "mx.geom.Transform".into()].into_iter().collect();
@@ -2991,6 +3049,7 @@ fn fd_preserves_shadowed_base_and_shortens_namespace_qualifiers() {
 #[test]
 fn fd_keeps_qualified_class_when_wildcard_exposes_same_short_name() {
     let player = PlayerTraits {
+        movie_types: Default::default(),
         custom_members: Default::default(),
         movie_returns: Default::default(),
         movie_interfaces: Default::default(),

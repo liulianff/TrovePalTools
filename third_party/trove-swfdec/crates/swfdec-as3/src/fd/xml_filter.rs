@@ -196,6 +196,20 @@ fn recognize(abc: &Abc, code: &[Insn], start: usize) -> Option<Pattern> {
                 p += 5;
                 break "xml_filter_assign";
             }
+            // AIR folds an always-false filter branch to a jump, but
+            // still increments the property once per enumerated element.
+            "dup" if depth == 1 && p == predicate + 1
+                && reg(&c[predicate], "getlocal").is_some()
+                && c.get(p + 2)?.name == "convert_d"
+                && c.get(p + 3)?.name == "increment"
+                && operand(c.get(p + 4)?, "setproperty")? == operand(c.get(p + 1)?, "getproperty")? =>
+            {
+                omit.extend([p, p + 2, p + 3, p + 4]);
+                p += 5;
+                while c.get(p)?.name == "debugline" { p += 1; }
+                if c.get(p)?.name != "jump" { return None; }
+                break "xml_filter_inc_false";
+            }
             // Retain the prefix increment even if the following test is constant.
             "dup" if depth == 1 && p == predicate + 2 => {
                 let r = reg(c.get(p + 1)?, "setlocal")?;
