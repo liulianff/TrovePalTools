@@ -32,6 +32,8 @@ impl std::fmt::Display for RenderError {
 
 /// Local-data bits the renderers need.
 pub struct RenderCtx {
+    /// Lexical Multinames not bound by the movie or method.
+    pub late_lexicals: std::collections::HashMap<i32, String>,
     /// `localRegNames`: register id → local name (`_locN_` fallback).
     pub local_reg_names: std::collections::HashMap<i32, String>,
     /// Resolved slot multiname indices, when rendering with an owning ABC.
@@ -70,6 +72,7 @@ pub struct FunctionRender {
 impl Default for RenderCtx {
     fn default() -> Self {
         RenderCtx {
+            late_lexicals: Default::default(),
             local_reg_names: std::collections::HashMap::new(),
             slot_names: Default::default(),
             this_class: None,
@@ -1043,6 +1046,7 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
                 w.append(&function.return_type);
                 w.start_block();
                 let function_ctx = RenderCtx {
+                    late_lexicals: Default::default(),
                     local_reg_names: function.local_reg_names.clone(),
                     slot_names: ctx.slot_names.clone(),
                     this_class: function.this_class.clone(),
@@ -1090,7 +1094,16 @@ pub fn append_to(w: &mut Writer, it: &It, ctx: &RenderCtx) -> Result<(), RenderE
                         }
                     }
                 }
-                if !is_implicit_reference_coerce(&v, ty) && display_primitive_coerce(&v, ty) {
+                // Array(x) allocates an array. A verifier coerce to Array
+                // checks the value and throws on an incompatible primitive.
+                if !is_implicit_reference_coerce(&v, ty)
+                    && super::behav::type_equals(ty, &super::behav::type_named("Array"))
+                    && super::behav::type_equals(&super::behav::return_type(&v), &super::behav::type_boolean())
+                {
+                    w.append("(function(value:*):Array { return value; })(");
+                    append_to(w, &v, ctx)?;
+                    w.append(")");
+                } else if !is_implicit_reference_coerce(&v, ty) && display_primitive_coerce(&v, ty) {
                     append_to(w, ty, ctx)?;
                     w.append("(");
                     append_to(w, &v, ctx)?;
@@ -1810,6 +1823,60 @@ fn append_statement_with_following(
     ctx: &RenderCtx,
     following: &[It],
     loop_carried_reads: &[It],
+) -> Result<(), RenderError> {
+    if !ctx.late_lexicals.is_empty() {
+        let mut pending = Vec::new();
+        let mut strict_write = None;
+        match &it.borrow().k {
+            K::If { expression, .. } => pending.push(expression.clone()),
+            K::SetProperty { object, prop, .. } => {
+                if object.as_ref().is_some_and(|o| matches!(o.borrow().k, K::FindProperty { .. })) {
+                    if let K::FullMultiname { mn, .. } = prop.borrow().k {
+                        strict_write = ctx.late_lexicals.get(&mn);
+                    }
+                }
+                pending.push(it.clone());
+            }
+            K::DeleteProperty { .. } | K::SetLocal { .. } => pending.push(it.clone()),
+            _ => {}
+        }
+        let mut visited = std::collections::HashSet::new();
+        let mut dynamic = strict_write.is_some();
+        while let Some(node) = pending.pop() {
+            if !visited.insert(std::rc::Rc::as_ptr(&node)) { continue; }
+            if matches!(&node.borrow().k, K::GetLex { property_name, .. }
+                if ctx.late_lexicals.contains_key(property_name)) {
+                dynamic = true;
+                break;
+            }
+            pending.extend(super::behav::sub_items(&node));
+        }
+        if dynamic {
+            // ASC retains lexical reads inside a dynamic scope. A write alone
+            // would use non-strict findproperty, so require resolution before
+            // evaluating its RHS. A dynamic property on this does not
+            // establish that findpropstrict can resolve a lexical name.
+            w.append("with ({})");
+            w.new_line();
+            w.append("{");
+            w.new_line();
+            w.indent();
+            if let Some(key) = strict_write {
+                w.append(&format!("{key};"));
+                w.new_line();
+            }
+            append_statement_inner(w, it, ctx, following, loop_carried_reads)?;
+            w.new_line();
+            w.unindent();
+            w.append("}");
+            return Ok(());
+        }
+    }
+    append_statement_inner(w, it, ctx, following, loop_carried_reads)
+}
+
+fn append_statement_inner(
+    w: &mut Writer, it: &It, ctx: &RenderCtx, following: &[It], loop_carried_reads: &[It],
 ) -> Result<(), RenderError> {
     enum Act {
         If {
@@ -3177,6 +3244,37 @@ mod try_render_tests {
             body_to_source(&[convert(literal)], &ctx).unwrap(),
             "   \"hello\";\r\n"
         );
+    }
+
+    #[test]
+    fn strict_lexical_assignment_resolves_before_evaluating_rhs() {
+        let make = |kind| item::mk(kind, None, None, item::prec::PRIMARY, None);
+        let prop = make(K::FullMultiname {
+            mn: 7, name: None, ns: None, property: true, resolved: Some("_loc6_".into()),
+        });
+        let object = Some(make(K::FindProperty { prop: prop.clone() }));
+        let write = item::mk(K::SetProperty {
+            object, prop, declaration: None, compound_value: None, compound_operator: None,
+            ty: None, call_ty: None, is_static: false,
+        }, None, None, item::prec::PRIMARY, Some(make(K::Int(12))));
+        let mut ctx = RenderCtx::default();
+        let statements = [write];
+        let render = |ctx: &RenderCtx| body_to_source(&statements, ctx).unwrap();
+        assert!(!render(&ctx).contains("with ("));
+        ctx.late_lexicals.insert(7, "_loc6_".into());
+        let text = render(&ctx);
+        assert!(text.contains("with ({})"), "{text}");
+        assert!(!text.contains(" in this"), "{text}");
+        assert!(text.find("_loc6_;").unwrap() < text.find("_loc6_ = 12").unwrap());
+    }
+
+    #[test]
+    fn boolean_array_coerce_preserves_the_runtime_type_check() {
+        let value = item::mk(K::True, None, None, item::prec::PRIMARY, None);
+        let ty = super::super::behav::type_named("Array");
+        let checked = item::mk(K::Coerce { ty }, None, None, item::prec::PRIMARY, Some(value));
+        let source = body_to_source(&[checked], &RenderCtx::default()).unwrap();
+        assert!(source.contains("(function(value:*):Array { return value; })(true)"), "{source}");
     }
 
     #[test]

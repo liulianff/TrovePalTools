@@ -156,7 +156,7 @@ def avm2_inputs(source, work, late_types):
     return root, sites
 
 
-def link_avm2(compiled, output, work, sites, classpath):
+def link_avm2(compiled, output, work, sites, classpath, original_swf=None):
     import hashlib
     with zipfile.ZipFile(compiled) as archive:
         library = archive.read("library.swf")
@@ -167,7 +167,8 @@ def link_avm2(compiled, output, work, sites, classpath):
         (work / "input.swf").write_bytes(library)
         (work / "sites.txt").write_text("\n".join(sorted(sites)), encoding="utf-8")
         subprocess.run(["java", "-cp", classpath, Path(__file__).with_name("LinkAvm2.java"),
-                        work / "input.swf", work / "linked.swf", work / "sites.txt"], check=True)
+                        work / "input.swf", work / "linked.swf", work / "sites.txt",
+                        *([original_swf] if original_swf else [])], check=True)
         linked = (work / "linked.swf").read_bytes()
         updated = catalog.replace(digest, hashlib.sha256(linked).hexdigest().encode())
         with zipfile.ZipFile(output, "x") as result:
@@ -198,12 +199,16 @@ def main():
                         help="link non-AS3 method instructions using JDK 17+ and FFDec 26.5.0")
     parser.add_argument("--late-type", action="append", default=[], metavar="PACKAGE.CLASS",
                         help="restore an unresolved local coerce operand with --link-avm2")
+    parser.add_argument("--original-swf", type=Path,
+                        help="verify link sites against the original AVM2 before linking")
     opts = parser.parse_args()
     if opts.late_type and (not opts.link_avm2 or any(
             not re.fullmatch(r"[\w$]+(?:\.[\w$]+)+", name) for name in opts.late_type)):
         parser.error("--late-type requires qualified names and --link-avm2")
-    if opts.link_avm2 and not opts.late_binding:
-        parser.error("--link-avm2 requires --late-binding for the temporary compiler view")
+    if opts.original_swf and not opts.link_avm2:
+        parser.error("--original-swf requires --link-avm2")
+    if opts.late_type and not opts.late_binding:
+        parser.error("--late-type requires --late-binding for the temporary compiler view")
     if opts.locale and not opts.flex_sdk:
         parser.error("--locale requires --flex-sdk")
     source = opts.source.resolve()
@@ -264,7 +269,7 @@ def main():
         output.parent.mkdir(parents=True, exist_ok=True)
         status = subprocess.run(args).returncode
         if not status and opts.link_avm2:
-            link_avm2(compiled, output, Path(work), sites, opts.link_avm2)
+            link_avm2(compiled, output, Path(work), sites, opts.link_avm2, opts.original_swf)
     if status:
         return status
     with zipfile.ZipFile(output) as package:
@@ -288,7 +293,7 @@ def main():
         sys.exit("empty SWC catalog")
     # An external SWC can silently suppress a local class with the same
     # QName. Require each local public class to remain in the output.
-    expected = declared if opts.check_all or opts.external_swc or opts.late_binding or opts.airglobal else case_sensitive
+    expected = declared if opts.check_all or opts.link_avm2 or opts.external_swc or opts.late_binding or opts.airglobal else case_sensitive
     missing = (expected | embedded | set(opts.require_def)) - definitions
     if missing:
         sys.exit(f"missing SWC definitions {sorted(missing)}")

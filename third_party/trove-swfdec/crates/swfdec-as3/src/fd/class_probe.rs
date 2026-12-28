@@ -736,6 +736,43 @@ fn assigned_script_trait_name(
     })
 }
 
+// Some reassembled movies have real lexical Multinames which happen to
+// look like register names. Declaring locals for them silently loses the
+// original scope lookup. Only act on actual operands, never text matches.
+fn late_lexicals(abc: &Abc, body: &MethodBody, code: &[Insn], locals: &HashMap<i32, String>)
+    -> HashMap<i32, String>
+{
+    use swfdec_abc::model::{mn_kind, ns_kind};
+    let mut result = HashMap::new();
+    let pool = &abc.pool;
+    for op in code {
+        if !matches!(op.name, "getlex" | "findpropstrict") { continue; }
+        let Some(&index) = op.values.first() else { continue };
+        let Some(mn) = pool.multiname(index as u32) else { continue };
+        if mn.kind != mn_kind::MULTINAME { continue; }
+        let Some(key) = pool.string(mn.name) else { continue };
+        let Some(rest) = key.strip_prefix("_loc") else { continue };
+        let Some(digits) = rest.strip_prefix('_').or_else(|| rest.strip_suffix('_')) else { continue };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit())
+            || !pool.ns_set(mn.ns_set).is_some_and(|set| set.ns.iter().any(|&i|
+                pool.namespace(i).is_some_and(|ns| ns.kind == ns_kind::PACKAGE
+                    && (ns.name == 0 || pool.string(ns.name) == Some("")))))
+        { continue; }
+        if locals.values().any(|s| s == key) || body.traits.iter()
+            .chain(abc.instances.iter().flat_map(|x| &x.traits))
+            .chain(abc.classes.iter().flat_map(|x| &x.traits))
+            .chain(abc.scripts.iter().flat_map(|x| &x.traits))
+            .any(|t| pool.multiname(t.name).and_then(|m| pool.string(m.name)) == Some(key))
+        { continue; }
+        // A non-strict write with the same operand must not acquire
+        // a strict reference check just because a later read uses getlex.
+        if !code.iter().any(|i| i.name == "findproperty" && i.values.first() == Some(&index)) {
+            result.insert(index as i32, key.to_owned());
+        }
+    }
+    result
+}
+
 fn local_names(abc: &Abc, body: &MethodBody, insns: &[Insn]) -> HashMap<i32, String> {
     let mut names = HashMap::new();
     if let Some(method) = abc.methods.get(body.method as usize) {
@@ -980,6 +1017,7 @@ impl<'a> Probe<'a> {
             let mut functions = HashMap::new();
             self.collect_functions(&tree, path, &context, &mut functions);
             let mut render_ctx = render::RenderCtx {
+                late_lexicals: late_lexicals(self.abc, body, &insns, &context.local_reg_names),
                 local_reg_names: context.local_reg_names,
                 slot_names: self.slot_names.clone(),
                 this_class: class.map(|i| {

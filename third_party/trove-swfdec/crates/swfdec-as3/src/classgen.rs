@@ -487,8 +487,9 @@ pub fn render_abc_sources(
                 let types = std::sync::Arc::make_mut(&mut player.movie_types);
                 let methods = std::sync::Arc::make_mut(&mut player.movie_returns);
                 let arity = std::sync::Arc::make_mut(&mut player.movie_arity);
+                let strings = std::sync::Arc::make_mut(&mut player.static_string_params);
                 for source in all_abcs {
-                    for inst in &source.instances {
+                    for (index, inst) in source.instances.iter().enumerate() {
                         if !source.pool.multiname(inst.name)
                             .and_then(|mn| source.pool.string(mn.name))
                             .is_some_and(|n| referenced.contains(n)) { continue; }
@@ -500,9 +501,29 @@ pub fn render_abc_sources(
                         if !seen.insert(name.clone()) {
                             methods.remove(&name);
                             arity.remove(&name);
+                            strings.remove(&name);
                             continue;
                         }
                         if std::ptr::eq(*source, abc) { continue; }
+                        if let Some(class) = source.classes.get(index).filter(|_| types.contains(&name)) {
+                            for t in &class.traits {
+                                let TraitData::Method { method_info, .. } = t.data else { continue };
+                                if t.kind & 7 != trait_kind::METHOD || !source.pool.multiname(t.name)
+                                    .and_then(|mn| source.pool.namespace(mn.ns))
+                                    .is_some_and(|ns| ns.kind == swfdec_abc::model::ns_kind::PACKAGE
+                                        && source.pool.string(ns.name).unwrap_or_default().is_empty())
+                                { continue; }
+                                let key = simple_name(source, t.name);
+                                if !referenced.contains(key.as_str()) { continue; }
+                                let Some(method) = source.methods.get(method_info as usize) else { continue };
+                                let positions: Vec<_> = method.params.iter().enumerate()
+                                    .filter_map(|(i, &ty)| (type_name(source, ty) == "String").then_some(i))
+                                    .collect();
+                                if !positions.is_empty() {
+                                    strings.entry(name.clone()).or_default().insert(key, positions);
+                                }
+                            }
+                        }
                         for t in &inst.traits {
                             let TraitData::Method { method_info, .. } = t.data else { continue };
                             if t.kind & 7 != trait_kind::METHOD || !source.pool.multiname(t.name)
@@ -1751,6 +1772,7 @@ fn class_uses_name(abc: &Abc, body_ixs: &[usize], trait_mns: &[u32], uses: impl 
     })
 }
 
+type StringParams = std::collections::HashMap<String, std::collections::HashMap<String, Vec<usize>>>;
 type MovieArity = std::collections::HashMap<String, std::collections::HashMap<String, std::ops::RangeInclusive<usize>>>;
 type MovieReturns = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
 
@@ -1758,6 +1780,7 @@ type MovieReturns = std::collections::HashMap<String, std::collections::HashMap<
 pub struct PlayerTraits {
     movie_types: std::sync::Arc<std::collections::HashSet<String>>,
     pub(crate) custom_members: std::sync::Arc<std::collections::HashMap<u32, String>>,
+    pub(crate) static_string_params: std::sync::Arc<StringParams>,
     pub(crate) movie_arity: std::sync::Arc<MovieArity>,
     pub(crate) movie_returns: std::sync::Arc<MovieReturns>,
     // Interface definitions frequently live in a different DoABC from
@@ -3139,6 +3162,7 @@ fn fd_keeps_qualified_class_when_wildcard_exposes_same_short_name() {
     let player = PlayerTraits {
         movie_types: Default::default(),
         custom_members: Default::default(),
+        static_string_params: Default::default(),
         movie_arity: Default::default(),
         movie_returns: Default::default(),
         movie_interfaces: Default::default(),

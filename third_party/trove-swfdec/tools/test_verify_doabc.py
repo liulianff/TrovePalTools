@@ -29,6 +29,26 @@ class DoAbcTests(unittest.TestCase):
     def save(self):
         (self.source / "doabc.json").write_text(json.dumps(self.manifest))
 
+    def test_linking_preserves_strict_mode_and_records_reference_for_both_variants(self):
+        reference = self.base / "original.swf"
+        with patch("verify_doabc.subprocess.run") as compile_swc:
+            build(self.source, self.out, self.base, link_avm2="ffdec", original_swf=reference)
+        self.assertEqual(compile_swc.call_count, 2)
+        for call in compile_swc.call_args_list:
+            cmd = call.args[0]
+            self.assertNotIn("--late-binding", cmd)
+            self.assertEqual(cmd[cmd.index("--original-swf") + 1], reference)
+            self.assertEqual(cmd[cmd.index("--link-avm2") + 1], "ffdec")
+        for row in json.loads((self.out / "build.json").read_text()):
+            self.assertTrue(row["avm2Linked"])
+            self.assertFalse(row["lateBinding"])
+            self.assertEqual(row["originalSwf"], str(reference))
+
+    def test_reference_without_linker_rejected(self):
+        with self.assertRaises(ValueError):
+            build(self.source, self.out, self.base, original_swf=self.base / "original.swf")
+        self.assertFalse(self.out.exists())
+
     def test_both_implementations_get_shared_files_and_package_dirs(self):
         compiled = []
 

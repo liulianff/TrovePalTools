@@ -118,11 +118,17 @@ FD 遇到默认包内由编译器生成的嵌入类（美元符号、32 位十�
 * `--late-binding` 显式启用 Compc 的 `-compiler.strict=false`，适用于原始 AVM2 使用
   `getlex`、`findproperty` 等运行时查找的模组。工具继续检查公开类的 SWC 目录项。
   成功生成 SWC 不能证明运行环境提供了所有属性或外部类。
-* `--late-binding --link-avm2 "<FFDec classpath>"` 需要 PATH 中的 JDK 17+ 和 FFDec 26.5.0
+* `--link-avm2 "<FFDec classpath>"` 需要 PATH 中的 JDK 17+ 和 FFDec 26.5.0
   的 Java 类及依赖。Windows 上 classpath 可用分号连接 FFDec 编译目录、资源目录和 `lib/*`。
   仅用于 FD 标准布局中普通实例方法开头的无参 `super();`、声明为 void 却有带值返回的实例方法。
-  另可用 `--late-type package.Type` 显式指定在本地变量初始化或 for each 中需要恢复的
+  默认保持严格编译。动态类的临时调用能在严格模式下通过时，无需放宽整个工程的名称检查。
+  外部类型未绑定时，可用 `--late-binding --late-type package.Type` 显式指定在本地变量初始化或 for each 中需要恢复的
   外部类型转换。运行时仍需提供这个类型。
+
+`verify_compc.py` 和 `verify_doabc.py` 均可在链接时追加 `--original-swf $swf`。
+工具按包、类和实例方法核对原文件中的链接点，遇到缺失或歧义就停止。
+`verify_doabc.py` 在每份实现的 `build.json` 记录中区分严格编译、延迟绑定和 AVM2 链接。
+需要链接的产物单独统计。匹配链接点无法保证整个方法通过 AVM2 验证器或具有相同行为。
 
 链接工具仅在临时目录建立编译视图，用 FFDec 把临时调用还原成 `constructsuper 0` 或
 `coerce`，恢复 void 签名，然后重新读取 library.swf 检查指令和方法归属，更新新建无签名

@@ -78,7 +78,10 @@ def plans(source):
 
 
 def build(source, output, animate, dependency=None, external=(), *,
-          flex_sdk=None, locale=None, airglobal=None, player="10.3", require_dep=()):
+          flex_sdk=None, locale=None, airglobal=None, player="10.3", require_dep=(),
+          link_avm2=None, original_swf=None, late_binding=False, late_types=()):
+    if (original_swf or late_types) and not link_avm2:
+        raise ValueError("original SWF and late types require AVM2 linking")
     if output.exists() or output.is_relative_to(source):
         raise ValueError("choose a new output directory outside the export")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -115,6 +118,14 @@ def build(source, output, animate, dependency=None, external=(), *,
             if airglobal:
                 cmd.extend(["--airglobal", airglobal])
             cmd.extend(["--player", player])
+            if link_avm2:
+                cmd.extend(["--link-avm2", link_avm2])
+            if original_swf:
+                cmd.extend(["--original-swf", original_swf])
+            if late_binding:
+                cmd.append("--late-binding")
+            for typ in late_types:
+                cmd.extend(["--late-type", typ])
             for symbol in require_dep:
                 cmd.extend(["--require-dep", symbol])
             # flex_inputs builds its own source path after staging SDK icons.
@@ -127,6 +138,9 @@ def build(source, output, animate, dependency=None, external=(), *,
                                publicDefinitions=sorted(declared), caseFolded=bool(case),
                                dependency=str(dependency) if dependency else None,
                                external=list(map(str, external)), requiredDependencies=list(require_dep),
+                               avm2Linked=bool(link_avm2), lateBinding=late_binding,
+                               lateTypes=list(late_types),
+                               originalSwf=str(original_swf) if original_swf else None,
                                player=player, airglobal=str(airglobal) if airglobal else None,
                                flexSDK=str(flex_sdk) if flex_sdk else None,
                                locale=(locale or "en_US") if flex_sdk else None))
@@ -146,11 +160,17 @@ if __name__ == "__main__":
     parser.add_argument("--airglobal", type=Path)
     parser.add_argument("--player", default="10.3")
     parser.add_argument("--require-dep", action="append", default=[], metavar="PACKAGE:CLASS")
+    parser.add_argument("--link-avm2", metavar="FFDEC_CLASSPATH")
+    parser.add_argument("--original-swf", type=Path)
+    parser.add_argument("--late-binding", action="store_true")
+    parser.add_argument("--late-type", action="append", default=[])
     options = parser.parse_args()
     try:
         build(options.source.resolve(), options.output.resolve(), options.animate,
               options.source_path, options.external_swc, flex_sdk=options.flex_sdk,
               locale=options.locale, airglobal=options.airglobal, player=options.player,
-              require_dep=options.require_dep)
+              require_dep=options.require_dep, link_avm2=options.link_avm2,
+              original_swf=options.original_swf, late_binding=options.late_binding,
+              late_types=options.late_type)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

@@ -1073,6 +1073,7 @@ fn signature_coercion(value: &It, target: &str) -> It {
     };
     let required = match target {
         "String" => behav::needs_string_conversion(value, &source),
+        "Boolean" => source == "Array",
         "Number" | "int" | "uint" => source == "String",
         _ => false,
     };
@@ -1212,6 +1213,23 @@ fn needs_bound_call(ctx: &Ctx, obj: &It, mn: u32, args: &[It]) -> bool {
 
 fn coerce_call_arguments(ctx: &Ctx, obj: &It, mn: u32, args: &mut [It]) {
     if args.is_empty() { return; }
+    if let (K::GetLex { property_name, .. }, Some(key)) = (&obj.borrow().k, public_key(ctx, mn)) {
+        let owner = *property_name as u32;
+        if ctx.abc.pool.multiname(owner).is_some_and(|m| m.kind == mn_kind::QNAME
+            && ctx.abc.pool.namespace(m.ns).is_some_and(|n| n.kind == ns_kind::PACKAGE))
+        {
+            if let Some(positions) = ctx.player_traits.static_string_params
+                .get(&crate::classgen::type_name(ctx.abc, owner)).and_then(|methods| methods.get(key))
+            {
+                for &index in positions {
+                    if let Some(arg) = args.get_mut(index) {
+                        *arg = signature_coercion(arg, "String");
+                    }
+                }
+                return;
+            }
+        }
+    }
     let resolved = receiver_class(ctx, obj).or_else(|| {
         let receiver = obj.borrow();
         let K::GetLex { property_name, .. } = receiver.k else { return None };
@@ -2012,6 +2030,14 @@ fn handle_set_property(
         }
     }
 
+    // An untyped + can also be string concatenation.
+    let value = if !init && compound.is_none()
+        && !matches!(value.borrow().k, K::BinaryOp { op: super::item::BinOp::Add, .. })
+        && ctx.abc.pool.multiname(mn_index).and_then(|m| ctx.abc.pool.string(m.name)) == Some("text")
+        && this_slot_type(ctx, &obj).is_some_and(|ty| crate::classgen::type_name(ctx.abc, ty) == "flash.text.TextField")
+    {
+        signature_coercion(&value, "String")
+    } else { value };
     let compound_value = compound.as_ref().map(|(value, _)| value.clone());
     let compound_operator = compound.as_ref().map(|(_, operator)| operator.clone());
     let result = item::mk(
@@ -2907,6 +2933,18 @@ pub fn translate_insn(
             }
             if name == "callpropvoid" {
                 player_lookup(ctx, &obj, &mn, mn_index, true);
+                // A call on local0 remains a receiver call even if an
+                // activation slot with the same name is in scope.
+                if matches!(obj.borrow().k, K::This { .. }) {
+                    if ctx.abc.pool.multiname(mn_index)
+                        .filter(|m| m.kind == mn_kind::MULTINAME)
+                        .and_then(|m| ctx.abc.pool.string(m.name))
+                        .is_some_and(|key| ctx.body.traits.iter().any(|t|
+                            ctx.abc.pool.multiname(t.name).and_then(|m| ctx.abc.pool.string(m.name)) == Some(key)))
+                    {
+                        dynamic_public_access(ctx, &obj, &mn, mn_index, Some(&behav::type_unknown()));
+                    }
+                }
                 if let Some(host) = host_receiver(ctx, &obj, mn_index) {
                     obj = host;
                 }
@@ -4716,6 +4754,21 @@ pub fn to_source_output(
                 continue;
             }
         }
+        // ASC may spill both the scope object and the updated value.
+        // Rendering the scope object as a value would produce count.count.
+        if name == "findpropstrict" && ip + 10 <= end && ip + 10 < insns.len() {
+            let seq = &insns[ip..ip + 11];
+            if cached_static_update(ctx, seq, insns) {
+                // The QName denotes a statically bound slot. Recreate the
+                // lexical lookup for the read without duplicating its value.
+                for off in [0, 0, 3, 4, 8, 9, 10] {
+                    translate_insn(ctx, stack, output, ip + off, seq[off].name, &seq[off].values)?;
+                }
+                visited[ip..ip + 11].fill(true);
+                ip += 11;
+                continue;
+            }
+        }
         // The temporary holds the lexical receiver, not the method itself.
         if name == "findpropstrict" && ip + 12 <= end && ip + 12 < insns.len()
             && !ctx.player_traits.custom_members.is_empty()
@@ -4862,6 +4915,31 @@ fn bound_namespace_call(ctx: &Ctx, seq: &[crate::insn::Insn], code: &[crate::ins
         && ctx.abc.pool.multiname(t.name).is_some_and(|mn| mn.name == key.name));
     let name = matches.next()?.name;
     matches.next().is_none().then_some(i64::from(name))
+}
+
+fn cached_static_update(ctx: &Ctx, seq: &[crate::insn::Insn], code: &[crate::insn::Insn]) -> bool {
+    let [find, dup, save, get, update, store, receiver, value, set, kill_value, kill_receiver] = seq
+        else { return false };
+    if dup.name != "dup" || get.name != "getproperty" || set.name != "setproperty"
+        || !matches!(update.name, "increment_i" | "decrement_i")
+        || find.values != get.values || find.values != set.values
+        || kill_value.name != "kill" || kill_receiver.name != "kill"
+    { return false; }
+    let reg = |op: &crate::insn::Insn, prefix: &str| match op.name.strip_prefix(prefix)? {
+        "" => op.values.first().copied(), suffix => suffix.parse::<i64>().ok(),
+    };
+    let (Some(a), Some(b)) = (reg(save, "setlocal"), reg(store, "setlocal")) else { return false };
+    if a <= 0 || b <= 0 || a == b || reg(receiver, "getlocal") != Some(a)
+        || reg(value, "getlocal") != Some(b) || kill_receiver.values != [a] || kill_value.values != [b]
+    { return false; }
+    let Some(&index) = find.values.first() else { return false };
+    let index = index as u32;
+    ctx.abc.pool.multiname(index).is_some_and(|m| m.kind == mn_kind::QNAME)
+        && ctx.abc.classes.get(ctx.class_index as usize).is_some_and(|class|
+            class.traits.iter().any(|t| t.name == index && t.kind & 7 == trait_kind::SLOT
+                && matches!(t.data, TraitData::Slot { type_index, .. }
+                    if crate::classgen::type_name(ctx.abc, type_index) == "int")))
+        && !code.iter().any(|op| op.targets.iter().any(|&t| find.offset < t && t <= kill_receiver.offset))
 }
 
 fn named_function_binding(ctx: &Ctx, seq: &[crate::insn::Insn], code: &[crate::insn::Insn]) -> Option<String> {
@@ -5222,6 +5300,54 @@ mod return_coerce_tests {
         assert!(resolve_lex_type(&mut ctx, 3).1.is_none());
         ctx.is_static = false;
         assert!(resolve_lex_type(&mut ctx, 2).1.is_none());
+    }
+
+    #[test]
+    fn static_increment_requires_matching_temporaries_and_single_entry() {
+        use swfdec_abc::model::{ClassInfo, InstanceInfo, Multiname, Namespace, Trait};
+        let mut abc = Abc::default();
+        abc.pool.strings.extend(["Counter".into(), "count".into(), "int".into()]);
+        abc.pool.namespaces.push(Namespace { kind: ns_kind::PACKAGE, name: 0 });
+        for name in 1..=3 {
+            abc.pool.multinames.push(Multiname {
+                kind: mn_kind::QNAME, name, ns: 1, ns_set: 0, qname: 0, params: vec![],
+            });
+        }
+        abc.instances.push(InstanceInfo {
+            name: 1, super_index: 0, flags: 0, protected_ns: 0, interfaces: vec![],
+            iinit: 0, traits: vec![],
+        });
+        abc.classes.push(ClassInfo {
+            cinit: 0,
+            traits: vec![Trait {
+                kind: trait_kind::SLOT, name: 2,
+                data: TraitData::Slot { slot_id: 1, type_index: 3, value_index: 0, value_kind: 0 },
+                metadata: vec![],
+            }],
+        });
+        let body = MethodBody {
+            method: 0, max_stack: 2, local_count: 3, init_scope_depth: 0,
+            max_scope_depth: 0, exceptions: vec![], traits: vec![],
+            code: vec![0x5d,2,0x2a,0xd5,0x66,2,0xc0,0xd6,0xd1,0xd2,0x61,2,0x08,2,0x08,1],
+        };
+        let locals = HashMap::new();
+        let temps = Rc::new(RefCell::new(0));
+        let mut ctx = Ctx::new(&abc, Names::new(&abc), &body, 0, 0, false, 0, -1, &locals, temps.clone());
+        let mut insns = crate::insn::decode_insns(&body.code).unwrap();
+        let output = Output::default();
+        let mut stack = Stack::new(temps);
+        stack.set_connected_output(0, output.clone());
+        let mut visited = vec![false; insns.len()];
+        to_source_output(&mut ctx, &mut stack, &output, &insns, 0, insns.len() - 1, &mut visited).unwrap();
+        assert!(stack.is_empty());
+        let text = crate::fd::render::body_to_source(&output.borrow(), &Default::default()).unwrap();
+        assert_eq!(text.trim(), "count = count + 1;");
+        insns[9].values[0] = 1;
+        assert!(!cached_static_update(&ctx, &insns, &insns));
+        insns[9].values[0] = 2;
+        let target = insns[4].offset;
+        insns[0].targets.push(target);
+        assert!(!cached_static_update(&ctx, &insns, &insns));
     }
 
     #[test]

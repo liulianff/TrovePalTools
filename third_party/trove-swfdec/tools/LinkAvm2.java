@@ -19,6 +19,7 @@ class LinkAvm2 {
     }
 
     private static void visit(SWF movie, Map<String, String> expected, boolean linking) {
+        var matched = new HashSet<String>();
         var found = new HashSet<String>();
         for (var tag : movie.getAbcList()) {
             var abc = tag.getABC();
@@ -32,6 +33,7 @@ class LinkAvm2 {
                     if (!(trait instanceof TraitMethodGetterSetter method)) continue;
                     String site = prefix + pool.getString(pool.getMultiname(trait.name_index).name_index);
                     if (!expected.containsKey(site)) continue;
+                    if (!matched.add(site)) throw new IllegalStateException("Ambiguous method " + site);
                     var body = abc.bodies.get(abc.findBodyIndex(method.method_info));
                     var ops = body.getCode().code;
                     String kind = expected.get(site);
@@ -119,6 +121,10 @@ class LinkAvm2 {
         for (String line : Files.readAllLines(Path.of(args[2]))) {
             var parts = line.split(" ", 2);
             if (sites.put(parts[0], parts[1]) != null) throw new IllegalStateException(line);
+        }
+        if (args.length == 4) {
+            System.out.println("Checking original AVM2");
+            visit(read(Path.of(args[3])), sites, false);
         }
         var movie = read(Path.of(args[0]));
         visit(movie, sites, true);
