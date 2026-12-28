@@ -1,0 +1,135 @@
+"""Build full, distinct Compc libraries from a version 1 DoABC source export."""
+
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+import ntpath
+from pathlib import Path, PureWindowsPath
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from verify_compc import layout_definitions
+
+
+def reserved(part):
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()
+
+
+def relative(name):
+    """A manifest path must stay portable even when validated on another OS."""
+    if (not isinstance(name, str) or not name or "\\" in name or ":" in name
+            or PureWindowsPath(name).anchor or any(
+                not part or part in (".", "..") or part.endswith((" ", "."))
+                or reserved(part) for part in name.split("/"))):
+        raise ValueError(f"unsafe manifest path {name!r}")
+    return Path(name)
+
+
+def plans(source):
+    manifest = json.loads((source / "doabc.json").read_text(encoding="utf-8-sig"))
+    if manifest["version"] != 1:
+        raise ValueError("unsupported doabc.json version")
+    files = defaultdict(dict)
+    tags = set()
+    packages = set()
+    for root in manifest["roots"]:
+        tag = root["tagIndex"]
+        if type(tag) is not int or tag < 0 or tag in tags:
+            raise ValueError(f"invalid or duplicate tag {tag}")
+        tags.add(tag)
+        expected = f"doabc/{tag:06}/src"
+        if root["sourceRoot"] != expected:
+            raise ValueError(f"unexpected source root for tag {tag}")
+        directory = source / expected
+        if not directory.is_dir() or not directory.resolve().is_relative_to(source.resolve()):
+            raise ValueError(f"invalid source root {directory}")
+        for package in root["packageDirs"]:
+            folder = directory / relative(package)
+            if not folder.is_dir() or not folder.resolve().is_relative_to(directory.resolve()):
+                raise ValueError(f"invalid package directory {package}")
+            packages.add(package)
+        paths = root["files"]
+        aliases = root["originalPaths"]
+        if (len(set(paths)) != len(paths) or not set(aliases) <= set(paths)
+                or set(paths) != {p.relative_to(directory).as_posix() for p in directory.rglob("*.as")}):
+            raise ValueError(f"source list mismatch for tag {tag}")
+        for disk in paths:
+            path = directory / relative(disk)
+            original = aliases.get(disk, disk)
+            if (not path.resolve().is_relative_to(directory.resolve()) or not path.is_file()
+                    or relative(original).suffix != ".as" or tag in files[original]):
+                raise ValueError(f"invalid source {disk} for tag {tag}")
+            files[original][tag] = path
+    duplicates = {name: sorted(owners) for name, owners in files.items() if len(owners) > 1}
+    if not files or duplicates != manifest["duplicatePaths"]:
+        raise ValueError("empty export or inconsistent duplicatePaths")
+    # Never mix implementations belonging to different sets of owners.
+    groups = {tuple(owners) for owners in duplicates.values()}
+    if len(groups) > 1:
+        raise ValueError("independent collision groups need an explicit binding order")
+    for tag in next(iter(groups), (None,)):
+        yield tag, sorted(packages), {name: next(iter(owners.values())) if len(owners) == 1 else owners[tag]
+                    for name, owners in files.items()}
+
+
+def build(source, output, animate, dependency=None, external=()):
+    if output.exists() or output.is_relative_to(source):
+        raise ValueError("choose a new output directory outside the export")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".compc-") as tmp:
+        result = Path(tmp) / "result"
+        result.mkdir()
+        report = []
+        for tag, packages, files in plans(source):
+            name = "movie" if tag is None else f"tag-{tag:06}"
+            tree = Path(tmp) / name
+            for package in packages:
+                (tree / relative(package)).mkdir(parents=True, exist_ok=True)
+            hashes = {}
+            for label, original in files.items():
+                dest = tree / relative(label)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.exists():
+                    # A case-folding file system cannot store both spellings.
+                    # Compc accepts individual units without source-path indexing.
+                    dest = tree / f"__unit_{len(hashes)}.as"
+                    if dest.exists():
+                        raise ValueError(f"ambiguous staging path {dest}")
+                data = original.read_bytes()
+                dest.write_bytes(data)
+                hashes[original.relative_to(source).as_posix()] = hashlib.sha256(data).hexdigest()
+            case, _, declared = layout_definitions(tree)
+            swc = result / (name + ".swc")
+            cmd = [sys.executable, "-B", Path(__file__).with_name("verify_compc.py"),
+                   tree, swc, "--animate", animate, "--check-all"]
+            if dependency or not case:
+                cmd.extend(["--source-path", dependency or tree])
+            for library in external:
+                cmd.extend(["--external-swc", library])
+            subprocess.run(cmd, check=True)
+            report.append(dict(tagIndex=tag, output=swc.name, sources=hashes, packageDirs=packages,
+                               publicDefinitions=sorted(declared), caseFolded=bool(case),
+                               dependency=str(dependency) if dependency else None,
+                               external=list(map(str, external))))
+        (result / "build.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        result.rename(output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--animate", type=Path, required=True)
+    parser.add_argument("--source-path", type=Path)
+    parser.add_argument("--external-swc", type=Path, action="append", default=[])
+    options = parser.parse_args()
+    try:
+        build(options.source.resolve(), options.output.resolve(), options.animate,
+              options.source_path, options.external_swc)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))

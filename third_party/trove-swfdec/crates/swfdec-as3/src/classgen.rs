@@ -1782,6 +1782,10 @@ struct PlayerMemberTypes {
 }
 
 impl PlayerTraits {
+    pub(crate) fn known_class(&self, name: &str) -> bool {
+        self.movie_types.contains(name) || self.classes.contains_key(name)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -2589,6 +2593,17 @@ fn render_class_with(
         || class_uses_mx_internal_namespace(abc, &body_ixs, &trait_mns);
     // the namespace lives in this package (mx.core) — no import there
     let needs_mx_import = (has_mx || body.contains("mx_internal::")) && pkg != "mx.core";
+    // A host class used only as a dynamic call receiver no longer needs a
+    // static import. Keep the import if a signature or another use needs it.
+    if !legacy_initializers && body.contains("flash.utils.getDefinitionByName(") {
+        explicit_deps.insert("flash.utils.getDefinitionByName".into());
+        let spans = code_spans(&body);
+        explicit_deps.retain(|q| {
+            let Some((pkg, name)) = q.rsplit_once('.') else { return true };
+            !body.contains(&format!("flash.utils.getDefinitionByName(\"{pkg}::{name}\")"))
+                || spans.iter().any(|&(a,b)| body[a..b].contains(name))
+        });
+    }
     let mut import_deps = explicit_deps;
     if !legacy_initializers {
         import_deps.extend(trait_mns.iter().filter_map(|mn| player.custom_members.get(mn))

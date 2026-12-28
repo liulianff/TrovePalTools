@@ -169,6 +169,7 @@ def main():
     parser.add_argument("source", type=Path, help="root containing all exported .as files")
     parser.add_argument("output", type=Path, help="new SWC file")
     parser.add_argument("--animate", type=Path, required=True, help="Animate installation")
+    parser.add_argument("--check-all", action="store_true", help="require every local public class and interface in the catalog")
     parser.add_argument("--player", default="10.3", help="installed playerglobal version")
     parser.add_argument("--source-path", type=Path, help="optional dependency source tree")
     parser.add_argument("--external-swc", action="append", default=[], type=Path)
@@ -263,7 +264,7 @@ def main():
         sys.exit("empty SWC catalog")
     # An external SWC can silently suppress a local class with the same
     # QName. Require each local public class to remain in the output.
-    expected = declared if opts.external_swc or opts.late_binding or opts.airglobal else case_sensitive
+    expected = declared if opts.check_all or opts.external_swc or opts.late_binding or opts.airglobal else case_sensitive
     missing = (expected | embedded | set(opts.require_def)) - definitions
     if missing:
         sys.exit(f"missing SWC definitions {sorted(missing)}")

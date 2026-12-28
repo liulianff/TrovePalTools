@@ -1141,6 +1141,42 @@ fn player_lookup(ctx: &Ctx, obj: &It, prop: &It, index: u32, call: bool) {
     bracket_key(prop, key);
 }
 
+// Resolve a missing public static receiver in the current application
+// domain. A partial package in the same ABC distinguishes host extensions
+// from arbitrary package names. Never erase a slot or parameter type.
+fn host_receiver(ctx: &Ctx, receiver: &It, method: u32) -> Option<It> {
+    public_key(ctx, method)?;
+    let K::GetLex { property_name, .. } = receiver.borrow().k else { return None };
+    let pool = &ctx.abc.pool;
+    let mn = pool.multiname(property_name as u32)?;
+    let ns = pool.namespace(mn.ns)?;
+    if mn.kind != mn_kind::QNAME || ns.kind != ns_kind::PACKAGE { return None; }
+    let pkg = pool.string(ns.name)?;
+    let name = pool.string(mn.name)?;
+    if pkg.is_empty() || !name.starts_with(char::is_uppercase)
+        || matches!(pkg.split('.').next()?, "flash" | "flashx" | "mx" | "spark" | "fl" | "air")
+        || ctx.player_traits.known_class(&format!("{pkg}.{name}"))
+    {
+        return None;
+    }
+    let mut sibling = false;
+    for instance in &ctx.abc.instances {
+        let Some(other) = pool.multiname(instance.name) else { continue };
+        if pool.namespace(other.ns).and_then(|n| pool.string(n.name)) != Some(pkg) { continue; }
+        if pool.string(other.name) == Some(name) { return None; }
+        sibling = true;
+    }
+    if !sibling { return None; }
+    let function = item::mk(K::GetLex {
+        property_name: -1, raw: "flash.utils.getDefinitionByName".into(),
+        ty: Some(behav::type_function()), call_ty: None, is_static: false,
+    }, None, None, prec::PRIMARY, None);
+    let key = item::mk(K::Str { value: format!("{pkg}::{name}"), number_value: None },
+        None, None, prec::PRIMARY, None);
+    Some(item::mk(K::Call { receiver: None, function, args: vec![key] },
+        None, None, prec::PRIMARY, None))
+}
+
 fn needs_bound_call(ctx: &Ctx, obj: &It, mn: u32, args: &[It]) -> bool {
     if ctx.is_static || !matches!(obj.borrow().k, K::This { .. } | K::GetProperty { .. }) { return false; }
     let field_owner = || {
@@ -2856,6 +2892,9 @@ pub fn translate_insn(
             }
             if name == "callpropvoid" {
                 player_lookup(ctx, &obj, &mn, mn_index, true);
+                if let Some(host) = host_receiver(ctx, &obj, mn_index) {
+                    obj = host;
+                }
             }
             // Some ABCs invoke a bound method with an argument list that
             // ASC rejects statically. Keep the original receiver and arguments
@@ -4889,6 +4928,39 @@ mod return_coerce_tests {
         let from_player = player_trait_type("Vector.<flash.geom.Vector3D>");
         assert!(behav::type_equals(&from_opcode, &from_player));
         assert!(!behav::type_equals(&ctx.multiname_to_type(5), &from_player));
+    }
+
+    #[test]
+    fn host_lookup_requires_an_absent_owner_and_public_method_in_a_partial_package() {
+        use swfdec_abc::model::{InstanceInfo, Multiname, Namespace};
+        let mut abc = Abc::default();
+        abc.pool.strings.extend(["host.util", "Local", "External", "run", "other"]
+            .into_iter().map(str::to_owned));
+        for name in [0, 1, 5] {
+            abc.pool.namespaces.push(Namespace { kind: ns_kind::PACKAGE, name });
+        }
+        for (name, ns) in [(2, 2), (3, 2), (4, 1), (4, 2), (3, 3)] {
+            abc.pool.multinames.push(Multiname {
+                kind: mn_kind::QNAME, name, ns, ns_set: 0, qname: 0, params: vec![],
+            });
+        }
+        abc.instances.push(InstanceInfo {
+            name: 1, super_index: 0, flags: 0, protected_ns: 0, interfaces: vec![],
+            iinit: 0, traits: vec![],
+        });
+        let body = MethodBody {
+            method: 0, max_stack: 2, local_count: 1, init_scope_depth: 0,
+            max_scope_depth: 0, exceptions: vec![], traits: vec![], code: vec![],
+        };
+        let locals = HashMap::new();
+        let ctx = Ctx::new(&abc, Names::new(&abc), &body, 0, 0, true, -1, -1,
+            &locals, Rc::new(RefCell::new(0)));
+        for (property_name, method, expected) in [(2, 3, true), (1, 3, false), (2, 4, false), (5, 3, false)] {
+            let receiver = item::mk(K::GetLex {
+                property_name, raw: String::new(), ty: None, call_ty: None, is_static: true,
+            }, None, None, prec::PRIMARY, None);
+            assert_eq!(host_receiver(&ctx, &receiver, method).is_some(), expected);
+        }
     }
 
     #[test]

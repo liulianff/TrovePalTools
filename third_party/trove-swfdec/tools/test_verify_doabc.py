@@ -1,0 +1,73 @@
+"""Regression tests for full DoABC compilation units."""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from verify_doabc import build, plans, relative
+
+
+class DoAbcTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.source = self.base / "export"
+        self.out = self.base / "out"
+        self.manifest = {"version": 1, "roots": [], "duplicatePaths": {"p/A.as": [1, 3]}}
+        for tag, file in [(1, "p/A.as"), (2, "Common.as"), (3, "p/A.as")]:
+            root = f"doabc/{tag:06}/src"
+            folder = self.source / root
+            (folder / "p/empty").mkdir(parents=True)
+            (folder / file).write_text(f"// tag {tag}")
+            self.manifest["roots"].append(dict(tagIndex=tag, sourceRoot=root, files=[file],
+                                               originalPaths={}, packageDirs=["p/empty"]))
+        self.save()
+
+    def save(self):
+        (self.source / "doabc.json").write_text(json.dumps(self.manifest))
+
+    def test_both_implementations_get_shared_files_and_package_dirs(self):
+        compiled = []
+
+        def run(cmd, check):
+            self.assertTrue(check)
+            root = cmd[3]
+            self.assertIn("--check-all", cmd)
+            self.assertEqual(cmd[cmd.index("--source-path") + 1], root)
+            self.assertTrue((root / "p/empty").is_dir())
+            self.assertEqual((root / "Common.as").read_text(), "// tag 2")
+            compiled.append((root / "p/A.as").read_text())
+
+        with patch("verify_doabc.subprocess.run", side_effect=run):
+            build(self.source, self.out, self.base)
+        self.assertEqual(compiled, ["// tag 1", "// tag 3"])
+        self.assertEqual([v["tagIndex"] for v in json.loads((self.out / "build.json").read_text())], [1, 3])
+
+    def test_failure_does_not_publish_first_variant(self):
+        with patch("verify_doabc.subprocess.run", side_effect=[None, OSError("failure")]):
+            with self.assertRaises(OSError):
+                build(self.source, self.out, self.base)
+        self.assertFalse(self.out.exists())
+
+    def test_incomplete_manifest_and_missing_files_are_rejected(self):
+        self.manifest["duplicatePaths"].clear()
+        self.save()
+        with self.assertRaises(ValueError):
+            list(plans(self.source))
+        self.manifest["duplicatePaths"]["p/A.as"] = [1, 3]
+        self.save()
+        (self.source / "doabc/000002/src/Common.as").unlink()
+        with self.assertRaises(ValueError):
+            list(plans(self.source))
+
+    def test_manifest_cannot_escape_staging_or_overwrite_a_file(self):
+        for name in ["../A.as", "p/../A.as", "C:/A.as", r"p\A.as", "/A.as", "p//A.as", "con.as"]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                relative(name)
+        self.manifest["roots"][0]["originalPaths"]["p/A.as"] = "../A.as"
+        self.save()
+        with self.assertRaises(ValueError):
+            list(plans(self.source))

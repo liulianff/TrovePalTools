@@ -2,6 +2,8 @@
 /docs
 /tools/*
 !/tools/verify_compc.py
+!/tools/verify_doabc.py
+!/tools/test_verify_doabc.py
 Cargo.lock
 *.swf
 *.png

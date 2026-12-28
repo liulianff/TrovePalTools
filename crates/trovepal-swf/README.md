@@ -50,6 +50,28 @@ Compc 会根据源码路径上的目录解析通配导入。某些包仅出现�
 不会生成占位类。打包或复制源码时请保留空目录。如工具忽略了空目录，可按清单中的
 `packageDirs` 在各自的 `sourceRoot` 下重建。实际引用的外部类型仍需提供相应依赖。
 
+## 验证完整的 DoABC 源码集
+
+将按 DoABC 导出的清单所在目录作为输入，指定尚不存在的输出目录。以下命令从仓库根目录运行。
+
+```powershell
+python -B third_party/trove-swfdec/tools/verify_doabc.py $export $output --animate $animate
+```
+
+当多个标签定义相同的公开类时，工具为每个冲突标签分别编译一份 SWC。每一份都包含
+其他标签中无冲突的源码和清单中的空包目录。标签 52 和 65 的两个同名实现会分别生成
+`tag-000052.swc` 和 `tag-000065.swc`。两者保留同一个 QName，应分别加载，不能在同一
+应用域内用先后加载顺序验证两份实现。若多组重复路径的所属标签集合不同，工具停止并
+报告需要明确绑定顺序，避免拼出未经验证的组合。
+
+工具不改写源文件。它在临时目录编译，校验 SWC 的 CRC 和本地公开类及接口的目录项，
+全部通过后才发布输出。`build.json` 记录每份 SWC 的标签、输入文件哈希、外部依赖和
+大小写冲突。按标签产生的多份 SWC 和单目录标准回编应分开计数。
+
+在没有路径冲突和外部依赖时，工具同时使用 `-source-path` 和 `-include-sources`。
+目录或文件名因大小写折叠而冲突时，仅把本地源码列入 `-include-sources`，保持严格类型检查。
+可用 `--source-path` 指定真实的依赖目录，或用 `--external-swc` 提供外部库。
+
 ## 大小写冲突和嵌入类的回编
 
 在 Windows 上，`XpMeter.as` 和 `xpMeter.as` 会占用同一路径。导出器保留两个类名，为后一个
@@ -67,8 +89,9 @@ FD 遇到默认包内由编译器生成的嵌入类（美元符号、32 位十�
 例如，视频皮肤引用 `fl.video.UIManager` 时，可向验证工具传入
 `--external-swc "<Animate>/Common/Configuration/Components/Video/FLVPlaybackAS3_2.5.swc"`。
 游戏按钮可用 `--source-path` 指向原版 `uixbshared.swf` 的导出目录。若把整个按钮库作为外部 SWC，
-同名定义可能覆盖本地类。验证工具会检查本地公开类是否仍在输出目录中。库存模组所需的
-`_kiwi.Util.HighlightUtil` 可从原版 `inventory.swf` 单独编成 SWC，再用 `--external-swc` 引入。
+同名定义可能覆盖本地类。验证工具会检查本地公开类是否仍在输出目录中。背包模组调用
+`_kiwi.Util.HighlightUtil` 时，FD 可通过 `getDefinitionByName` 在运行时解析缺失的静态
+调用接收者。宿主仍需提供该类。字段和参数声明中的外部类型仍需在编译时提供。
 
 ## AIR、运行时名称与 AVM2 链接
 
