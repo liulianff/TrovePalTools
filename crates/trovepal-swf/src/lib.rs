@@ -2,7 +2,7 @@
 mod doabc;
 mod svg;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
@@ -98,10 +98,30 @@ pub enum AssetPreview {
     },
 }
 
+pub enum ThumbnailPreview {
+    Rgba {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        ext: &'static str,
+        has_alpha: bool,
+        byte_len: usize,
+    },
+    Svg {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        byte_len: usize,
+    },
+}
+
 #[derive(Clone)]
 pub struct Document {
     swf: Arc<Swf>,
     abcs: Arc<Vec<(usize, Abc)>>,
+    symbol_names: Arc<BTreeMap<u16, String>>,
+    font_codes: Arc<OnceLock<BTreeMap<u16, Vec<u16>>>>,
+    info_line: String,
     metadata: SwfMovieMetadata,
     pub name: String,
     pub engine: Engine,
@@ -207,8 +227,7 @@ fn classify_asset(tag_code: u16) -> Option<AssetKind> {
     }
 }
 
-fn index_assets(swf: &Swf) -> Vec<AssetInfo> {
-    let names = symbol_names(swf);
+fn index_assets(swf: &Swf, names: &BTreeMap<u16, String>) -> Vec<AssetInfo> {
     let mut assets = Vec::new();
     for (tag_idx, tag) in swf.timeline.tags.iter().enumerate() {
         let Some(kind) = classify_asset(tag.code) else {
@@ -261,6 +280,23 @@ fn format_hex_dump(data: &[u8], limit: usize) -> String {
     out
 }
 
+fn build_info_line(metadata: &SwfMovieMetadata, file_count: usize, assets: &[AssetInfo]) -> String {
+    let images = assets.iter().filter(|a| a.kind == AssetKind::Image).count();
+    let sprites = assets.iter().filter(|a| a.kind == AssetKind::Sprite).count();
+    let mut parts = vec![
+        format!("{} × {}", metadata.width, metadata.height),
+        format!("{} fps", metadata.frame_rate),
+        format!("{file_count} AS3"),
+    ];
+    if images > 0 {
+        parts.push(format!("{images} IMG"));
+    }
+    if sprites > 0 {
+        parts.push(format!("{sprites} SPR"));
+    }
+    parts.join(" · ")
+}
+
 impl Document {
     pub fn open(name: String, bytes: Vec<u8>, engine: Engine) -> Result<Self> {
         if bytes.len() > MAX_BYTES
@@ -301,9 +337,13 @@ impl Document {
             background_color: swf.background_color().map(|c| (c.r, c.g, c.b)),
             frame_rate: swf.frame_rate,
         };
-        let assets = index_assets(&swf);
+        let names = symbol_names(&swf);
+        let assets = index_assets(&swf, &names);
         let mut doc = Self {
             swf: Arc::new(swf),
+            symbol_names: Arc::new(names),
+            font_codes: Arc::new(OnceLock::new()),
+            info_line: String::new(),
             metadata,
             abcs: Arc::new(abcs),
             name,
@@ -327,22 +367,83 @@ impl Document {
             );
         }
         self.files.sort();
+        self.info_line = build_info_line(&self.metadata, self.files.len(), &self.assets);
     }
-    pub fn info(&self) -> String {
-        let images = self.assets.iter().filter(|a| a.kind == AssetKind::Image).count();
-        let sprites = self.assets.iter().filter(|a| a.kind == AssetKind::Sprite).count();
-        let mut parts = vec![
-            format!("{} × {}", self.metadata.width, self.metadata.height),
-            format!("{} fps", self.metadata.frame_rate),
-            format!("{} AS3", self.files.len()),
-        ];
-        if images > 0 {
-            parts.push(format!("{images} IMG"));
+    pub fn info(&self) -> &str {
+        &self.info_line
+    }
+
+    fn font_codes(&self) -> &BTreeMap<u16, Vec<u16>> {
+        self.font_codes.get_or_init(|| {
+            let mut map: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+            for t in &self.swf.timeline.tags {
+                if matches!(t.code, code::DEFINE_FONT2 | code::DEFINE_FONT3) {
+                    if let Ok(f) = decode_font_tag(t.code, &t.body, self.swf.header.version) {
+                        map.insert(f.char_id, f.codes);
+                    }
+                }
+            }
+            map
+        })
+    }
+
+    /// Returns decoded RGBA pixels (or SVG bytes) directly for gallery
+    /// thumbnails without re-encoding or decoding raw JPEG/PNG bytes twice.
+    pub fn preview_thumbnail(&self, asset: &AssetInfo) -> Result<Option<ThumbnailPreview>> {
+        let tag = self
+            .swf
+            .timeline
+            .tags
+            .get(asset.tag)
+            .ok_or_else(|| format!("Tag {} not found", asset.tag))?;
+        match asset.kind {
+            AssetKind::Image => {
+                let jpeg_tables = self.swf.timeline.tags[..asset.tag]
+                    .iter()
+                    .rev()
+                    .find(|t| t.code == code::JPEG_TABLES)
+                    .map(|t| t.body.as_slice());
+                let decoded = decode_image_tag(tag.code, &tag.body, jpeg_tables).map_err(err)?;
+                let ext = match decoded.kind {
+                    ImageKind::Jpeg if decoded.has_alpha => ".png",
+                    ImageKind::Jpeg if !decoded.raw.is_empty() => ".jpg",
+                    ImageKind::Gif if !decoded.raw.is_empty() => ".gif",
+                    _ => ".png",
+                };
+                let byte_len = if decoded.raw.is_empty() || (matches!(decoded.kind, ImageKind::Jpeg) && decoded.has_alpha) {
+                    asset.byte_len
+                } else {
+                    decoded.raw.len()
+                };
+                let width = decoded.rgba.width();
+                let height = decoded.rgba.height();
+                Ok(Some(ThumbnailPreview::Rgba {
+                    width,
+                    height,
+                    rgba: decoded.rgba.into_raw(),
+                    ext,
+                    has_alpha: decoded.has_alpha,
+                    byte_len,
+                }))
+            }
+            AssetKind::Shape => Ok(svg::render_shape_svg(&self.swf, asset.id).map(
+                |(width, height, bytes)| ThumbnailPreview::Svg {
+                    width,
+                    height,
+                    byte_len: bytes.len(),
+                    bytes,
+                },
+            )),
+            AssetKind::Sprite => Ok(svg::render_sprite_svg(&self.swf, asset.id).map(
+                |(width, height, bytes)| ThumbnailPreview::Svg {
+                    width,
+                    height,
+                    byte_len: bytes.len(),
+                    bytes,
+                },
+            )),
+            _ => Ok(None),
         }
-        if sprites > 0 {
-            parts.push(format!("{sprites} SPR"));
-        }
-        parts.join(" · ")
     }
 
     pub fn preview_asset(&self, asset: &AssetInfo) -> Result<AssetPreview> {
@@ -410,7 +511,7 @@ impl Document {
                         bytes,
                     });
                 }
-                let names = symbol_names(&self.swf);
+                let names = self.symbol_names.as_ref();
                 let frame_count = read_u16_le(&tag.body, 2).unwrap_or(0);
                 let mut text = format!(
                     "// Sprite #{id} ({name})\n// Tag: {tag_name} · {len} bytes · {frame_count} frame(s)\n\n",
@@ -514,15 +615,7 @@ impl Document {
                         return Ok(AssetPreview::Text { text });
                     }
                 } else if let Ok(dt) = decode_text_tag(tag.code, &tag.body) {
-                    // Build glyph lookup tables from fonts in this SWF to reconstruct static text.
-                    let mut font_codes: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
-                    for t in &self.swf.timeline.tags {
-                        if matches!(t.code, code::DEFINE_FONT2 | code::DEFINE_FONT3) {
-                            if let Ok(f) = decode_font_tag(t.code, &t.body, self.swf.header.version) {
-                                font_codes.insert(f.char_id, f.codes);
-                            }
-                        }
-                    }
+                    let font_codes = self.font_codes();
                     let mut text = format!(
                         "// StaticText #{id} ({name})\n// Bounds: {w:.1} × {h:.1} px · Runs: {runs}\n\n",
                         id = asset.id,
@@ -608,7 +701,7 @@ impl Document {
             }
             AssetKind::Button => {
                 if let Ok(btn) = decode_button_tag(tag.code, &tag.body, self.swf.header.version) {
-                    let names = symbol_names(&self.swf);
+                    let names = self.symbol_names.as_ref();
                     let mut text = format!(
                         "// Button #{id} ({name})\n// Tag: {tag_name} · {len} bytes · Records: {n}\n\n",
                         id = asset.id,
@@ -704,6 +797,7 @@ impl Document {
         &self,
         selected: Option<&Source>,
         split: bool,
+        crlf: bool,
         mut emit: impl FnMut(usize, &str, String) -> Result<()>,
     ) -> Result<String> {
         let player = swfdec_xfl::player_traits();
@@ -727,7 +821,7 @@ impl Document {
                 diagnostics.push_str(&format!("ABC {tag}\n{}\n", result.diagnostics))
             }
             for (path, text) in result.files {
-                let text = if self.engine == Engine::Fd {
+                let text = if crlf && self.engine == Engine::Fd {
                     swfdec_as3::fd::writer::export_crlf(&text).to_string()
                 } else {
                     text
@@ -739,7 +833,7 @@ impl Document {
     }
     pub fn preview(&self, file: &Source) -> Result<Preview> {
         let mut source = None;
-        let diagnostics = self.render(Some(file), false, |_, _, text| {
+        let diagnostics = self.render(Some(file), false, false, |_, _, text| {
             source = Some(text);
             Ok(())
         })?;
@@ -796,7 +890,7 @@ impl Document {
             let mut seen = HashSet::new();
             let split = matches!(output, Output::ByDoAbc);
             let mut packages = doabc::PackageDirs::default();
-            let diagnostics = self.render(one, split, |tag, path, text| {
+            let diagnostics = self.render(one, split, true, |tag, path, text| {
                 safe(path)?;
                 if matches!(output, Output::ByDoAbc | Output::All) {
                     packages.collect(tag, &text);

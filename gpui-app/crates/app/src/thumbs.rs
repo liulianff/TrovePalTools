@@ -35,6 +35,30 @@ pub fn decode_preview(src: &[u8], max_w: f32, max_h: f32) -> Option<(Arc<RenderI
     Some((to_render_image(resized), tw, th))
 }
 
+/// 将已解码的 RGBA 像素等比缩放为 BGRA `RenderImage`，避免二次编解码。
+pub fn downsample_rgba(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    max_w: f32,
+    max_h: f32,
+) -> Option<Arc<RenderImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut img = image::RgbaImage::from_raw(width, height, rgba)?;
+    let (w, h) = (width as f32, height as f32);
+    let scale = (max_w / w).min(max_h / h).min(1.0);
+    let (tw, th) = (((w * scale).max(1.0)) as u32, ((h * scale).max(1.0)) as u32);
+    if tw != width || th != height {
+        img = image::imageops::resize(&img, tw, th, image::imageops::FilterType::Triangle);
+    }
+    for pixel in img.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
+}
+
 /// 解码 + 中心裁正方形 + 降采样为直接可上传纹理的 BGRA 帧。
 /// 返回 `None` 表示这张预览图无法解码（模组可能没有预览或被截断）。
 pub fn decode_thumb(src: &[u8]) -> Option<Arc<RenderImage>> {

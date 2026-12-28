@@ -11,12 +11,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::Arc,
+    time::{Duration, Instant},
 };
 use trovepal_core::{i18n::{t, tf}, tmod};
-use trovepal_swf::{AssetInfo, AssetKind, AssetPreview, Document, Engine, Output, Preview, Source};
+use trovepal_swf::{
+    AssetInfo, AssetKind, AssetPreview, Document, Engine, Output, Preview, Source, ThumbnailPreview,
+};
 
 #[derive(Default)]
 struct Folder {
@@ -91,6 +94,120 @@ fn asset_key(a: &AssetInfo) -> String {
     format!("asset:{}:{}", a.tag, a.id)
 }
 
+/// Gallery thumbnails are downsampled to ~2x the 164x108 card area so huge
+/// SWF bitmaps never allocate full-resolution textures in the grid view.
+const GALLERY_MAX_W: f32 = 296.;
+const GALLERY_MAX_H: f32 = 192.;
+
+#[derive(Clone)]
+enum PreviewImage {
+    Encoded(Arc<gpui_kit::Image>),
+    Rendered(Arc<gpui_kit::gpui::RenderImage>),
+}
+
+impl PreviewImage {
+    fn same_image(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Encoded(a), Self::Encoded(b)) => Arc::ptr_eq(a, b) || a.id() == b.id(),
+            (Self::Rendered(a), Self::Rendered(b)) => Arc::ptr_eq(a, b) || a.id == b.id,
+            _ => false,
+        }
+    }
+
+    fn into_img(self) -> gpui_kit::Img {
+        match self {
+            Self::Encoded(image) => gpui_kit::img(image),
+            Self::Rendered(image) => gpui_kit::img(image),
+        }
+    }
+
+    fn release(self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Encoded(image) => {
+                if let Some(render) = image.clone().get_render_image(window, cx) {
+                    let _ = window.drop_image(render);
+                }
+                image.remove_asset(cx);
+            }
+            Self::Rendered(render) => {
+                let _ = window.drop_image(render);
+            }
+        }
+    }
+}
+
+fn image_format(ext: &str) -> gpui_kit::ImageFormat {
+    match ext {
+        ".jpg" => gpui_kit::ImageFormat::Jpeg,
+        ".gif" => gpui_kit::ImageFormat::Gif,
+        ".svg" => gpui_kit::ImageFormat::Svg,
+        _ => gpui_kit::ImageFormat::Png,
+    }
+}
+
+fn build_gallery_image_from_thumb(thumb: ThumbnailPreview) -> Option<ImagePreview> {
+    match thumb {
+        ThumbnailPreview::Rgba {
+            width,
+            height,
+            rgba,
+            ext,
+            has_alpha,
+            byte_len,
+        } => {
+            let render = crate::thumbs::downsample_rgba(rgba, width, height, GALLERY_MAX_W, GALLERY_MAX_H)?;
+            Some(ImagePreview {
+                width,
+                height,
+                ext,
+                has_alpha,
+                byte_len,
+                image: PreviewImage::Rendered(render),
+            })
+        }
+        ThumbnailPreview::Svg {
+            width,
+            height,
+            bytes,
+            byte_len,
+        } => Some(ImagePreview {
+            width,
+            height,
+            ext: ".svg",
+            has_alpha: true,
+            byte_len,
+            image: PreviewImage::Encoded(Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Svg,
+                bytes,
+            ))),
+        }),
+    }
+}
+
+type AssetNav = (usize, usize, Option<AssetInfo>, Option<AssetInfo>);
+
+fn compute_asset_nav(doc: &Document, cur: &AssetInfo) -> Option<AssetNav> {
+    let mut total = 0usize;
+    let mut pos = None;
+    let mut prev = None;
+    let mut next = None;
+    let mut last = None;
+    for a in doc.assets.iter().filter(|a| a.kind == cur.kind) {
+        if let Some(p) = pos {
+            if total == p + 1 && next.is_none() {
+                next = Some(a.clone());
+            }
+        }
+        if a == cur {
+            pos = Some(total);
+            prev = last.map(Clone::clone);
+        }
+        last = Some(a);
+        total += 1;
+    }
+    pos.map(|p| (p + 1, total, prev, next))
+}
+
 #[derive(Clone)]
 struct ImagePreview {
     width: u32,
@@ -98,7 +215,7 @@ struct ImagePreview {
     ext: &'static str,
     has_alpha: bool,
     byte_len: usize,
-    image: Arc<gpui_kit::Image>,
+    image: PreviewImage,
 }
 
 #[derive(Clone)]
@@ -130,19 +247,26 @@ fn category_from_id(id: &str) -> Option<(AssetKind, &'static str)> {
 
 pub struct Workspace {
     doc: Option<Arc<Document>>,
+    file_index: HashMap<String, Source>,
+    asset_index: HashMap<String, AssetInfo>,
+    file_search_keys: Vec<(String, String)>,
+    asset_search_keys: Vec<(String, String)>,
     choices: Option<(PathBuf, Vec<tmod::FileInfo>)>,
     tree: Entity<TreeState>,
     search: Entity<InputState>,
     editor: Entity<EditorState>,
     selected: Option<Source>,
     selected_asset: Option<AssetInfo>,
+    selected_asset_nav: Option<AssetNav>,
     selected_category: Option<(AssetKind, &'static str)>,
     last_tree_id: Option<SharedString>,
     gallery_items: Vec<GalleryItem>,
     image_preview: Option<ImagePreview>,
     cache: VecDeque<(Source, Arc<Preview>)>,
     asset_cache: VecDeque<(AssetInfo, CachedAsset)>,
+    gallery_cache: VecDeque<(AssetInfo, ImagePreview)>,
     revision: u64,
+    search_rev: u64,
     loading: bool,
     exporting: bool,
     scripts: bool,
@@ -159,7 +283,20 @@ impl Workspace {
         let subs = vec![
             cx.subscribe(&search, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.refresh(cx)
+                    this.search_rev = this.search_rev.wrapping_add(1);
+                    let rev = this.search_rev;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if this.search_rev == rev {
+                                this.refresh(cx);
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
                 }
             }),
             cx.observe_in(&tree, window, |this, state, window, cx| {
@@ -176,23 +313,16 @@ impl Workspace {
                             this.request(path.clone(), Some(entry.clone()), window, cx)
                         }
                     }
-                } else if let Some(doc) = &this.doc {
+                } else if this.doc.is_some() {
                     if let Some(cat) = category_from_id(id.as_ref()) {
                         if this.selected_category != Some(cat) || this.selected_asset.is_some() {
                             this.select_category(cat.0, cat.1, window, cx)
                         }
-                    } else if let Some(file) =
-                        doc.files.iter().find(|f| key(f) == id.as_ref()).cloned()
-                    {
+                    } else if let Some(file) = this.file_index.get(id.as_ref()).cloned() {
                         if this.selected.as_ref() != Some(&file) {
                             this.select(file, window, cx)
                         }
-                    } else if let Some(asset) = doc
-                        .assets
-                        .iter()
-                        .find(|a| asset_key(a) == id.as_ref())
-                        .cloned()
-                    {
+                    } else if let Some(asset) = this.asset_index.get(id.as_ref()).cloned() {
                         if this.selected_asset.as_ref() != Some(&asset) {
                             this.select_asset(asset, window, cx)
                         }
@@ -202,19 +332,26 @@ impl Workspace {
         ];
         Self {
             doc: None,
+            file_index: HashMap::new(),
+            asset_index: HashMap::new(),
+            file_search_keys: Vec::new(),
+            asset_search_keys: Vec::new(),
             choices: None,
             tree,
             search,
             editor,
             selected: None,
             selected_asset: None,
+            selected_asset_nav: None,
             selected_category: None,
             last_tree_id: None,
             gallery_items: Vec::new(),
             image_preview: None,
             cache: VecDeque::new(),
             asset_cache: VecDeque::new(),
+            gallery_cache: VecDeque::new(),
             revision: 0,
+            search_rev: 0,
             loading: false,
             exporting: false,
             scripts: true,
@@ -224,12 +361,40 @@ impl Workspace {
             _subscriptions: subs,
         }
     }
+    fn rebuild_indexes(&mut self, doc: &Document) {
+        self.file_index = doc.files.iter().map(|f| (key(f), f.clone())).collect();
+        self.asset_index = doc
+            .assets
+            .iter()
+            .map(|a| (asset_key(a), a.clone()))
+            .collect();
+        self.file_search_keys = doc
+            .files
+            .iter()
+            .map(|f| {
+                let lower = f.path.to_lowercase();
+                let dotted = lower.replace('/', ".");
+                (lower, dotted)
+            })
+            .collect();
+        self.asset_search_keys = doc
+            .assets
+            .iter()
+            .map(|a| {
+                let label = a.label();
+                let lower = label.to_lowercase();
+                (label, lower)
+            })
+            .collect();
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let q = self.search.read(cx).value().trim().to_lowercase();
+        let has_q = !q.is_empty();
         let items: Vec<TreeItem> = if let Some((_, files)) = &self.choices {
             let mut root = Folder::default();
             for (i, file) in files.iter().enumerate() {
-                if file.path.to_lowercase().contains(&q) {
+                if !has_q || file.path.to_lowercase().contains(&q) {
                     root.files
                         .push(TreeItem::new(i.to_string(), file.path.clone()))
                 }
@@ -237,7 +402,7 @@ impl Workspace {
             root.items("")
         } else if let Some(doc) = &self.doc {
             let mut cats: Vec<TreeItem> = Vec::new();
-            let auto_expand = !q.is_empty();
+            let auto_expand = has_q;
             let asset_cats: &[(AssetKind, &str, &str)] = &[
                 (AssetKind::Shape, "shapes", "swf.cat.shapes"),
                 (AssetKind::Sprite, "sprites", "swf.cat.sprites"),
@@ -250,13 +415,17 @@ impl Workspace {
             ];
             for &(kind, cat_id, label_key) in asset_cats {
                 let label = t(label_key);
+                let cat_matches = has_q && label.to_lowercase().contains(q.as_str());
                 let mut children = Vec::new();
-                for asset in doc.assets.iter().filter(|a| a.kind == kind) {
-                    let item_label = asset.label();
-                    if !q.is_empty()
-                        && !label.to_lowercase().contains(q.as_str())
-                        && !matches_query(&item_label, &q)
-                    {
+                for (ix, asset) in doc.assets.iter().enumerate() {
+                    if asset.kind != kind {
+                        continue;
+                    }
+                    let (item_label, item_lower) = match self.asset_search_keys.get(ix) {
+                        Some((l, low)) => (l.clone(), low.as_str()),
+                        None => continue,
+                    };
+                    if has_q && !cat_matches && !item_lower.contains(q.as_str()) {
                         continue;
                     }
                     children.push(TreeItem::new(asset_key(asset), item_label));
@@ -271,13 +440,17 @@ impl Workspace {
             }
 
             let scripts_label = t("swf.cat.scripts");
+            let scripts_cat_matches = has_q && scripts_label.to_lowercase().contains(q.as_str());
             let mut scripts = Folder::default();
-            for file in &doc.files {
-                if !q.is_empty()
-                    && !scripts_label.to_lowercase().contains(q.as_str())
-                    && !matches_query(&file.path, &q)
-                {
-                    continue;
+            for (ix, file) in doc.files.iter().enumerate() {
+                if has_q && !scripts_cat_matches {
+                    let hit = self
+                        .file_search_keys
+                        .get(ix)
+                        .is_some_and(|(low, dot)| low.contains(q.as_str()) || dot.contains(q.as_str()));
+                    if !hit {
+                        continue;
+                    }
                 }
                 let mut parts = file.path.split('/').peekable();
                 let mut folder = &mut scripts;
@@ -315,8 +488,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
         cx.new(|cx| {
+            let value = if text.contains('\r') {
+                text.replace("\r\n", "\n")
+            } else {
+                text.to_owned()
+            };
             let mut state = EditorState::new(window, cx)
-                .default_value(text.replace("\r\n", "\n"))
+                .default_value(value)
                 .line_number(true)
                 .folding(true);
             let palette = crate::theme::palette(
@@ -336,21 +514,99 @@ impl Workspace {
     fn set_text(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
         self.editor = Self::source_editor(text, w, cx);
     }
+    fn is_image_referenced(&self, candidate: &PreviewImage) -> bool {
+        if self
+            .image_preview
+            .as_ref()
+            .is_some_and(|p| p.image.same_image(candidate))
+        {
+            return true;
+        }
+        if self.gallery_items.iter().any(|item| {
+            item.preview
+                .as_ref()
+                .is_some_and(|p| p.image.same_image(candidate))
+        }) {
+            return true;
+        }
+        if self.asset_cache.iter().any(|(_, cached)| match cached {
+            CachedAsset::Image(p) => p.image.same_image(candidate),
+            CachedAsset::Text(_) => false,
+        }) {
+            return true;
+        }
+        self.gallery_cache
+            .iter()
+            .any(|(_, p)| p.image.same_image(candidate))
+    }
+
+    fn release_unused_image(&self, image: PreviewImage, w: &mut Window, cx: &mut App) {
+        if !self.is_image_referenced(&image) {
+            image.release(w, cx);
+        }
+    }
+
+    fn clear_gallery_items(&mut self, w: &mut Window, cx: &mut App) {
+        let old = std::mem::take(&mut self.gallery_items);
+        for item in old {
+            if let Some(preview) = item.preview {
+                self.release_unused_image(preview.image, w, cx);
+            }
+        }
+    }
+
+    fn set_image_preview(&mut self, next: Option<ImagePreview>, w: &mut Window, cx: &mut App) {
+        if let Some(old) = self.image_preview.take() {
+            let keep = next
+                .as_ref()
+                .is_some_and(|p| p.image.same_image(&old.image));
+            if !keep {
+                self.release_unused_image(old.image, w, cx);
+            }
+        }
+        self.image_preview = next;
+    }
+
     fn reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.revision += 1;
+        self.search_rev = self.search_rev.wrapping_add(1);
         self.loading = false;
         self.doc = None;
+        let _ = std::mem::take(&mut self.file_index);
+        let _ = std::mem::take(&mut self.asset_index);
+        let _ = std::mem::take(&mut self.file_search_keys);
+        let _ = std::mem::take(&mut self.asset_search_keys);
         self.selected = None;
         self.selected_asset = None;
+        self.selected_asset_nav = None;
         self.selected_category = None;
         self.last_tree_id = None;
-        self.gallery_items.clear();
-        self.image_preview = None;
+        let old_gallery = std::mem::take(&mut self.gallery_items);
+        let old_preview = self.image_preview.take();
         self.choices = None;
-        self.cache.clear();
-        self.asset_cache.clear();
-        self.diagnostics.clear();
-        self.status.clear();
+        let _ = std::mem::take(&mut self.cache);
+        let old_asset_cache = std::mem::take(&mut self.asset_cache);
+        let old_gallery_cache = std::mem::take(&mut self.gallery_cache);
+        self.diagnostics = String::new();
+        self.status = String::new();
+
+        for item in old_gallery {
+            if let Some(preview) = item.preview {
+                preview.image.release(w, cx);
+            }
+        }
+        if let Some(preview) = old_preview {
+            preview.image.release(w, cx);
+        }
+        for (_, cached) in old_asset_cache {
+            if let CachedAsset::Image(preview) = cached {
+                preview.image.release(w, cx);
+            }
+        }
+        for (_, preview) in old_gallery_cache {
+            preview.image.release(w, cx);
+        }
+
         self.search
             .update(cx, |s, cx| s.set_value(String::new(), w, cx));
         self.set_text("", w, cx);
@@ -384,6 +640,7 @@ impl Workspace {
                     Ok(Opened::Choose(p, list)) => this.choices = Some((p, list)),
                     Ok(Opened::Movie(doc)) => {
                         this.diagnostics = doc.warnings.join("\n");
+                        this.rebuild_indexes(&doc);
                         this.doc = Some(Arc::new(doc))
                     }
                     Err(e) => this.status = e,
@@ -400,10 +657,11 @@ impl Workspace {
         let ticket = self.revision;
         self.selected = Some(file.clone());
         self.selected_asset = None;
+        self.selected_asset_nav = None;
         self.selected_category = None;
         self.last_tree_id = None;
-        self.gallery_items.clear();
-        self.image_preview = None;
+        self.clear_gallery_items(w, cx);
+        self.set_image_preview(None, w, cx);
         self.loading = true;
         self.status.clear();
         self.set_text("", w, cx);
@@ -461,8 +719,9 @@ impl Workspace {
         let ticket = self.revision;
         self.selected = None;
         self.selected_asset = None;
+        self.selected_asset_nav = None;
         self.selected_category = Some((kind, label));
-        self.image_preview = None;
+        self.set_image_preview(None, w, cx);
         self.status.clear();
 
         let assets: Vec<AssetInfo> = doc
@@ -473,19 +732,14 @@ impl Workspace {
             .collect();
         let mut to_decode = Vec::new();
         let is_visual = matches!(kind, AssetKind::Image | AssetKind::Shape | AssetKind::Sprite);
-        self.gallery_items = assets
+        let new_gallery: Vec<GalleryItem> = assets
             .into_iter()
             .enumerate()
             .map(|(ix, asset)| {
                 let preview = if is_visual {
-                    match self
-                        .asset_cache
-                        .iter()
-                        .find(|(a, _)| a == &asset)
-                        .map(|(_, c)| c)
-                    {
-                        Some(CachedAsset::Image(p)) => Some(p.clone()),
-                        _ => {
+                    match self.gallery_cache.iter().find(|(a, _)| a == &asset) {
+                        Some((_, p)) => Some(p.clone()),
+                        None => {
                             to_decode.push((ix, asset.clone()));
                             None
                         }
@@ -501,6 +755,12 @@ impl Workspace {
                 }
             })
             .collect();
+        let old_gallery = std::mem::replace(&mut self.gallery_items, new_gallery);
+        for item in old_gallery {
+            if let Some(preview) = item.preview {
+                self.release_unused_image(preview.image, w, cx);
+            }
+        }
         self.loading = !to_decode.is_empty();
         cx.notify();
 
@@ -508,51 +768,44 @@ impl Workspace {
             return;
         }
         cx.spawn_in(w, async move |this, cx| {
+            let mut dirty = 0usize;
+            let mut last_notify = Instant::now();
             for (ix, asset) in to_decode {
                 let doc = doc.clone();
                 let asset_for_bg = asset.clone();
                 let res = cx
                     .background_executor()
-                    .spawn(async move { guard(|| doc.preview_asset(&asset_for_bg)) })
+                    .spawn(async move {
+                        guard(|| {
+                            doc.preview_thumbnail(&asset_for_bg)
+                                .map(|opt| opt.and_then(build_gallery_image_from_thumb))
+                        })
+                    })
                     .await;
                 let keep_going = this
-                    .update_in(cx, |this, _, cx| {
+                    .update_in(cx, |this, w, cx| {
                         if this.revision != ticket {
+                            if let Ok(Some(preview)) = res {
+                                preview.image.release(w, cx);
+                            }
                             return false;
                         }
-                        if let Ok(AssetPreview::Image {
-                            width,
-                            height,
-                            ext,
-                            has_alpha,
-                            bytes,
-                            byte_len,
-                        }) = res
-                        {
-                            let format = match ext {
-                                ".jpg" => gpui_kit::ImageFormat::Jpeg,
-                                ".gif" => gpui_kit::ImageFormat::Gif,
-                                ".svg" => gpui_kit::ImageFormat::Svg,
-                                _ => gpui_kit::ImageFormat::Png,
-                            };
-                            let image = Arc::new(gpui_kit::Image::from_bytes(format, bytes));
-                            let preview = ImagePreview {
-                                width,
-                                height,
-                                ext,
-                                has_alpha,
-                                byte_len,
-                                image,
-                            };
+                        if let Ok(Some(preview)) = res {
                             if let Some(item) = this.gallery_items.get_mut(ix) {
                                 item.preview = Some(preview.clone());
                             }
-                            this.asset_cache
-                                .push_back((asset, CachedAsset::Image(preview)));
-                            while this.asset_cache.len() > 64 {
-                                this.asset_cache.pop_front();
+                            this.gallery_cache.push_back((asset, preview));
+                            while this.gallery_cache.len() > 64 {
+                                if let Some((_, evicted)) = this.gallery_cache.pop_front() {
+                                    this.release_unused_image(evicted.image, w, cx);
+                                }
                             }
-                            cx.notify();
+                            dirty += 1;
+                            if dirty >= 8 || last_notify.elapsed() >= Duration::from_millis(48) {
+                                dirty = 0;
+                                last_notify = Instant::now();
+                                cx.notify();
+                            }
                         }
                         true
                     })
@@ -576,8 +829,9 @@ impl Workspace {
         let ticket = self.revision;
         self.selected = None;
         self.selected_asset = Some(asset.clone());
+        self.selected_asset_nav = compute_asset_nav(&doc, &asset);
         self.selected_category = None;
-        self.gallery_items.clear();
+        self.clear_gallery_items(w, cx);
         self.status.clear();
         let item_id: SharedString = asset_key(&asset).into();
         if self.last_tree_id.as_ref() != Some(&item_id) {
@@ -595,10 +849,10 @@ impl Workspace {
             self.loading = false;
             match &cached {
                 CachedAsset::Image(preview) => {
-                    self.image_preview = Some(preview.clone());
+                    self.set_image_preview(Some(preview.clone()), w, cx);
                 }
                 CachedAsset::Text(text) => {
-                    self.image_preview = None;
+                    self.set_image_preview(None, w, cx);
                     self.set_text(text, w, cx);
                 }
             }
@@ -627,13 +881,10 @@ impl Workspace {
                         bytes,
                         byte_len,
                     }) => {
-                        let format = match ext {
-                            ".jpg" => gpui_kit::ImageFormat::Jpeg,
-                            ".gif" => gpui_kit::ImageFormat::Gif,
-                            ".svg" => gpui_kit::ImageFormat::Svg,
-                            _ => gpui_kit::ImageFormat::Png,
-                        };
-                        let image = Arc::new(gpui_kit::Image::from_bytes(format, bytes));
+                        let image = PreviewImage::Encoded(Arc::new(gpui_kit::Image::from_bytes(
+                            image_format(ext),
+                            bytes,
+                        )));
                         let preview = ImagePreview {
                             width,
                             height,
@@ -642,26 +893,28 @@ impl Workspace {
                             byte_len,
                             image,
                         };
-                        this.image_preview = Some(preview.clone());
+                        this.set_image_preview(Some(preview.clone()), w, cx);
                         if let Some(a) = this.selected_asset.clone() {
                             this.asset_cache
                                 .push_back((a, CachedAsset::Image(preview)));
                         }
                     }
                     Ok(AssetPreview::Text { text }) => {
-                        this.image_preview = None;
+                        this.set_image_preview(None, w, cx);
                         this.set_text(&text, w, cx);
                         if let Some(a) = this.selected_asset.clone() {
                             this.asset_cache.push_back((a, CachedAsset::Text(text)));
                         }
                     }
                     Err(e) => {
-                        this.image_preview = None;
+                        this.set_image_preview(None, w, cx);
                         this.status = e;
                     }
                 }
                 while this.asset_cache.len() > 48 {
-                    this.asset_cache.pop_front();
+                    if let Some((_, CachedAsset::Image(evicted))) = this.asset_cache.pop_front() {
+                        this.release_unused_image(evicted.image, w, cx);
+                    }
                 }
                 cx.notify()
             })
@@ -745,8 +998,7 @@ fn guard<T>(job: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 impl Render for Workspace {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let p = crate::theme::palette(crate::theme::Skin::Refined, theme.is_dark());
+        let p = crate::theme::palette(crate::theme::Skin::Refined, cx.theme().is_dark());
         let doc = self.doc.as_ref();
         let has_files = doc.is_some_and(|d| !d.files.is_empty());
         let scripts = has_files && self.scripts;
@@ -1079,7 +1331,9 @@ impl Render for Workspace {
                                                     .p(px(8.))
                                                     .when_some(preview.as_ref(), |el, pv| {
                                                         el.child(
-                                                            gpui_kit::img(pv.image.clone())
+                                                            pv.image
+                                                                .clone()
+                                                                .into_img()
                                                                 .max_w_full()
                                                                 .max_h_full()
                                                                 .object_fit(gpui_kit::ObjectFit::Contain),
@@ -1153,20 +1407,11 @@ impl Render for Workspace {
                     )
                 })
                 .when_some(self.image_preview.as_ref(), |el, preview| {
-                    let nav = self.selected_asset.as_ref().and_then(|cur| {
-                        let d = doc?;
-                        let list: Vec<&AssetInfo> =
-                            d.assets.iter().filter(|a| a.kind == cur.kind).collect();
-                        let pos = list.iter().position(|a| *a == cur)?;
-                        let prev = pos.checked_sub(1).map(|i| list[i].clone());
-                        let next = list.get(pos + 1).map(|&a| a.clone());
-                        Some((pos + 1, list.len(), prev, next))
-                    });
-                    let (idx_label, prev_asset, next_asset) = match nav {
+                    let (idx_label, prev_asset, next_asset) = match &self.selected_asset_nav {
                         Some((cur_i, total, prev, next)) => (
                             format!("{cur_i} / {total} · "),
-                            prev,
-                            next,
+                            prev.clone(),
+                            next.clone(),
                         ),
                         None => (String::new(), None, None),
                     };
@@ -1214,7 +1459,10 @@ impl Render for Workspace {
                                             .bg(p.bg2)
                                             .p(px(12.))
                                             .child(
-                                                gpui_kit::img(preview.image.clone())
+                                                preview
+                                                    .image
+                                                    .clone()
+                                                    .into_img()
                                                     .max_w_full()
                                                     .max_h_full()
                                                     .object_fit(gpui_kit::ObjectFit::Contain),
@@ -1282,7 +1530,7 @@ impl Render for Workspace {
                 div()
                     .font_family(crate::widgets::MONO_FONT)
                     .text_color(p.ink2)
-                    .child(doc.map(|d| d.info()).unwrap_or_default()),
+                    .child(doc.map(|d| d.info().to_owned()).unwrap_or_default()),
             )
             .child(
                 div()
