@@ -40,3 +40,23 @@ Compc 会根据源码路径上的目录解析通配导入。某些包仅出现�
 例如视频预览组件的 `fl.stage.util.*`。全部源码和按 DoABC 导出会保留导入并创建对应目录，
 不会生成占位类。打包或复制源码时请保留空目录。如工具忽略了空目录，可按清单中的
 `packageDirs` 在各自的 `sourceRoot` 下重建。实际引用的外部类型仍需提供相应依赖。
+
+## 大小写冲突和嵌入类的回编
+
+在 Windows 上，`XpMeter.as` 和 `xpMeter.as` 会占用同一路径。导出器保留两个类名，为后一个
+文件分配数字后缀。两个包名仅大小写不同时，目录也可能合并。此时对每个根单独使用
+`-include-sources`，不要再把该根加入 `-source-path`。后者会让 Compc 按磁盘路径校验类名和包名。
+`third_party/trove-swfdec/tools/verify_compc.py` 会根据声明检测这两类冲突，并核对 SWC 中的
+区分大小写的定义。依赖目录仍可通过 `--source-path` 传入，外部库用可重复的 `--external-swc`。
+
+FD 遇到默认包内由编译器生成的嵌入类（美元符号、32 位十六进制摘要和负十进制后缀）
+时，把减号转义成 `$minus`，遇到已有标识符时追加 `$`。原始 QName 保留在文件首行的
+`// Original AVM2 QName: ` 注释和导出诊断中。类声明、构造器、同一 ABC 中的 QName 引用
+和文件名使用相同的转义。原始 ABC 字符串和 Legacy 输出不变。重新编译的 SWC 使用转义名，
+按原名动态查找类或重新链接资源前需要核对该映射。
+
+例如，视频皮肤引用 `fl.video.UIManager` 时，可向验证工具传入
+`--external-swc "<Animate>/Common/Configuration/Components/Video/FLVPlaybackAS3_2.5.swc"`。
+游戏按钮可用 `--source-path` 指向原版 `uixbshared.swf` 的导出目录。若把整个按钮库作为外部 SWC，
+同名定义可能覆盖本地类。验证工具会检查本地公开类是否仍在输出目录中。库存模组所需的
+`_kiwi.Util.HighlightUtil` 可从原版 `inventory.swf` 单独编成 SWC，再用 `--external-swc` 引入。

@@ -1085,7 +1085,9 @@ fn needs_bound_call(ctx: &Ctx, obj: &It, mn: u32, args: &[It]) -> bool {
         else { return false };
     let TraitData::Method { method_info, .. } = t.data else { return false };
     let Some(method) = ctx.abc.methods.get(method_info as usize) else { return false };
+    // NEED_REST and NEED_ARGUMENTS both allow additional actual arguments.
     args.len() < method.params.len().saturating_sub(method.options.len())
+        || (args.len() > method.params.len() && method.flags & 0x05 == 0)
         || args.iter().zip(&method.params).any(|(arg, &ty)| {
             if crate::classgen::type_name(ctx.abc, ty) != "String" { return false; }
             // A reference may be null. String(x) would change null into "null".

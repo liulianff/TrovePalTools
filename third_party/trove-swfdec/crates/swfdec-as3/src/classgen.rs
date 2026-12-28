@@ -1681,9 +1681,15 @@ fn multiname_uses_mx_internal(abc: &Abc, mn_index: u32, depth: usize) -> bool {
 }
 
 fn class_uses_mx_internal_namespace(abc: &Abc, body_ixs: &[usize], trait_mns: &[u32]) -> bool {
+    class_uses_name(abc, body_ixs, trait_mns, |mn| multiname_uses_mx_internal(abc, mn, 0))
+}
+
+const FLV_INTERNAL: &str = "http://www.adobe.com/2007/flash/flvplayback/internal";
+
+fn class_uses_name(abc: &Abc, body_ixs: &[usize], trait_mns: &[u32], uses: impl Fn(u32) -> bool) -> bool {
     if trait_mns
         .iter()
-        .any(|mn| multiname_uses_mx_internal(abc, *mn, 0))
+        .any(|mn| uses(*mn))
     {
         return true;
     }
@@ -1703,7 +1709,7 @@ fn class_uses_mx_internal_namespace(abc: &Abc, body_ixs: &[usize], trait_mns: &[
                     && ins.values.get(oi).is_some_and(|mn| {
                         u32::try_from(*mn)
                             .ok()
-                            .is_some_and(|mn| multiname_uses_mx_internal(abc, mn, 0))
+                            .is_some_and(&uses)
                     })
             })
         })
@@ -2298,6 +2304,7 @@ fn render_class_with(
         "   {visibility}{final_kw}{dynamic_kw}{kind_word} {name}{extends}{impls}\n   {{\n      \n"
     ));
 
+    let members_start = body.len();
     // FFDec ScriptPackager order: statics, instance fields, constructor,
     // instance methods. Creation expressions assigned in iinit/cinit
     // (`new Array()`, object literals, …) fold into the declarations
@@ -2576,6 +2583,25 @@ fn render_class_with(
     }
     if needs_mx_import {
         import_deps.insert("mx.core.mx_internal".into());
+    }
+    // A standalone skin only imports the FLVPlayback SWC. Its internal
+    // namespace is referenced via QName operands, not an explicit getlex.
+    if !legacy_initializers && !is_interface && pkg != "fl.video"
+        && abc.pool.namespaces.iter().any(|ns| abc.pool.string(ns.name) == Some(FLV_INTERNAL))
+        && class_uses_name(abc, &body_ixs, &trait_mns, |index| {
+            abc.pool.multiname(index).filter(|m| m.kind == swfdec_abc::model::mn_kind::QNAME)
+                .and_then(|m| abc.pool.namespace(m.ns))
+                .is_some_and(|ns| matches!(ns.kind, 0x08 | 0x19)
+                    && abc.pool.string(ns.name) == Some(FLV_INTERNAL))
+        })
+    {
+        // Bind the original URI locally even when no namespace declaration
+        // is exported by the dependency. Do not widen access to other files.
+        let mut alias = String::from("flvplayback_internal");
+        while body.contains(&alias) { alias.push('$'); }
+        body.insert_str(members_start, &format!(
+            "      private namespace {alias} = \"{FLV_INTERNAL}\";\n      use namespace {alias};\n      \n"
+        ));
     }
     prepend_class_namespaces(&mut body, has_proxy, has_mx);
     let source = fold_imports(

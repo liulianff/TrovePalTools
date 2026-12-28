@@ -69,6 +69,58 @@ pub(super) fn source_path(pkg: &str, name: &str) -> String {
     }
 }
 
+// ASC appends a signed decimal hash to generated embed class names.
+// Only a declared public default-package QName is eligible. Never rewrite
+// the underlying string: it can also be loaded by pushstring or metadata.
+fn embed_identifier(name: &str) -> Option<String> {
+    let (stem, tail) = name.rsplit_once('-')?;
+    let (base, digest) = stem.rsplit_once('$')?;
+    let digits = tail.strip_suffix("ByteArray").unwrap_or(tail);
+    if base.is_empty() || base.as_bytes()[0].is_ascii_digit()
+        || !base.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        || digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit())
+        || digits.parse::<u32>().ok()? > 2147483648
+    {
+        return None;
+    }
+    Some(format!("{stem}$minus{tail}"))
+}
+
+pub(super) fn embed_view(abc: &Abc) -> Option<(Abc, HashMap<usize, String>)> {
+    let public = |mn: &swfdec_abc::model::Multiname| {
+        mn.kind == swfdec_abc::model::mn_kind::QNAME
+            && abc.pool.namespace(mn.ns).is_some_and(|ns|
+                ns.kind == swfdec_abc::model::ns_kind::PACKAGE
+                    && abc.pool.string(ns.name) == Some(""))
+    };
+    let mut names = HashMap::new();
+    let mut originals = HashMap::new();
+    for (ix, inst) in abc.instances.iter().enumerate() {
+        let Some(mn) = abc.pool.multiname(inst.name).filter(|m| public(m)) else { continue };
+        let Some(raw) = abc.pool.string(mn.name) else { continue };
+        let Some(mut escaped) = embed_identifier(raw) else { continue };
+        while abc.pool.strings.iter().any(|s| s.eq_ignore_ascii_case(&escaped)) {
+            escaped.push('$');
+        }
+        names.insert(raw, escaped);
+        originals.insert(ix, raw.to_owned());
+    }
+    if names.is_empty() { return None; }
+    let mut view = abc.clone();
+    let mut ids = HashMap::new();
+    for mn in view.pool.multinames.iter_mut().filter(|m| public(m)) {
+        let Some(raw) = abc.pool.string(mn.name) else { continue };
+        if let Some(alias) = names.get(raw) {
+            mn.name = *ids.entry(raw).or_insert_with(|| {
+                view.pool.strings.push(alias.clone());
+                view.pool.strings.len() as u32
+            });
+        }
+    }
+    Some((view, originals))
+}
+
 #[derive(Default)]
 pub(super) struct Layout {
     pub classes: HashMap<usize, String>,
@@ -78,6 +130,8 @@ pub(super) struct Layout {
 
 impl Layout {
     pub fn new(abc: &Abc, engine: As3Engine) -> Self {
+        let embedded = (engine == As3Engine::Fd).then(|| embed_view(abc)).flatten();
+        let abc = embedded.as_ref().map_or(abc, |(view, _)| view);
         let mut paths = Paths::default();
         let mut layout = Self::default();
         let mut add = |index, raw: String, class| {
@@ -221,6 +275,50 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn embed_escape_preserves_pool_literals_namespace_and_preview() {
+        let mut abc = private_function_fixture();
+        let raw = "file_swf$1234567890abcdef1234567890abcdef-123ByteArray";
+        let alias = raw.replace('-', "$minus");
+        abc.scripts[0].traits.truncate(1);
+        abc.bodies[0].code = vec![0xd0, 0x30, 0x65, 0, 0x60, 2, 0x2a, 0x30, 0x58, 0, 0x1d, 0x68, 1, 0x47];
+        abc.bodies[1].code = vec![0xd0, 0x30, 0xd0, 0x49, 0, 0x47];
+        abc.pool.strings[1] = raw.into();
+        assert!(embed_view(&abc).is_none()); // named package
+        abc.pool.multinames[0].ns = 2;
+        let mut private = abc.pool.multinames[2].clone();
+        private.name = 2; // same string, private namespace
+        abc.pool.multinames.push(private);
+        abc.pool.strings.push(alias.clone());
+        let (view, original) = embed_view(&abc).unwrap();
+        assert_eq!(original[&0], raw);
+        assert_eq!(view.pool.string(2), Some(raw));
+        assert_eq!(view.pool.multinames.last().unwrap().name, 2);
+        assert_eq!(abc.pool.multinames[0].name, 2);
+        let path = format!("{alias}$.as");
+        assert!(source_paths(&abc, As3Engine::Legacy).contains(&format!("{raw}.as")));
+        assert_eq!(source_path_for_class(&abc, As3Engine::Fd, 0), Some(path.clone()));
+        let player = PlayerTraits::new();
+        let preview = render_source_file(&abc, &player, As3Engine::Fd, &[&abc], None, &path);
+        let full = render_abc_sources(&abc, &player, As3Engine::Fd, &[&abc], None, None);
+        assert_eq!(full.files, preview.files);
+        assert_eq!(full.files[0].0, path);
+        let source = &full.files[0].1;
+        assert!(source.starts_with(&format!("// Original AVM2 QName: {raw}")));
+        assert!(source.contains(&format!("class {alias}$")), "{source}");
+        assert!(source.contains(&format!("function {alias}$(")), "{source}");
+    }
+
+    #[test]
+    fn embed_escape_rejects_non_compiler_names() {
+        let prefix = "asset$1234567890abcdef1234567890abcdef";
+        for tail in ["", "-", "-x", "-1Other", "-2147483649", "-12-34"] {
+            assert!(embed_identifier(&format!("{prefix}{tail}")).is_none());
+        }
+        assert!(embed_identifier("price$123-1").is_none());
+        assert!(embed_identifier(&format!("{prefix}-2147483648")).is_some());
     }
 
     #[test]

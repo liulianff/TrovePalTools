@@ -2330,6 +2330,8 @@ pub(super) fn render_abc_fd_filtered(
     namespace_aliases: &crate::classgen::NamespaceAliases,
     filter: Option<&dyn Fn(&str) -> bool>,
 ) -> FdClassExport {
+    let embedded = super::source_layout::embed_view(abc);
+    let abc = embedded.as_ref().map_or(abc, |(view, _)| view);
     let private_view = disambiguate_private_methods(abc, player);
     let abc = private_view.as_ref().map_or(abc, |(view, _)| view);
     let mut probe = Probe::new_with_movie_metadata(
@@ -2376,6 +2378,10 @@ pub(super) fn render_abc_fd_filtered(
                     helpers.push(probe.private_declaration(f, script_index, &relative, &all_classes));
                 }
                 append_private_class_sources(&mut source, &helpers);
+            }
+            if let Some(original) = embedded.as_ref().and_then(|(_, map)| map.get(&primary)) {
+                source.insert_str(0, &format!("// Original AVM2 QName: {original}\n"));
+                writeln!(probe.diagnostics, "EMBED {original} -> {relative}").unwrap();
             }
             if files.insert(relative.clone(), source).is_some() {
                 writeln!(

@@ -56,6 +56,39 @@ def flex_inputs(source, sdk, locale, work):
     return source, options
 
 
+def layout_definitions(source):
+    """Verify case-sensitive symbols even when the host merged their paths."""
+    symbols = {}
+    required = set()
+    embedded = set()
+    package = re.compile(r"^package(?:[ \t]+([\w$.]+))?\s*\{", re.M)
+    declaration = re.compile(
+        r"^[ \t]*public\s+(?:(?:dynamic|final)\s+)*(?:class|interface)\s+([\w$]+)(?=[\s{])",
+        re.M)
+    for path in source.rglob("*.as"):
+        text = path.read_text(encoding="utf-8-sig")
+        pkg = package.search(text)
+        if not pkg:
+            continue
+        cls = declaration.search(text, pkg.end())
+        if not cls:
+            continue
+        name = cls[1]
+        namespace = pkg[1] or ""
+        symbol = f"{namespace}:{name}" if namespace else name
+        disk = path.relative_to(source)
+        directory = ".".join(disk.parts[:-1])
+        if directory != namespace and directory.casefold() == namespace.casefold():
+            required.add(symbol)
+        key = symbol.casefold()
+        previous = symbols.setdefault(key, symbol)
+        if previous != symbol:
+            required.update((previous, symbol))
+        if text.startswith("// Original AVM2 QName: "):
+            embedded.add(symbol)
+    return required, embedded, set(symbols.values()) | required
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="root containing all exported .as files")
@@ -89,6 +122,7 @@ def main():
     for path in [java, jar, player, tlf, *opts.external_swc]:
         if not path.is_file():
             parser.error(f"missing dependency {path}")
+    case_sensitive, embedded, declared = layout_definitions(source)
     args = [
         java, "-Xmx900m", "-XX:ActiveProcessorCount=2", "-Duser.language=en",
         "-Duser.country=US", "-Dfile.encoding=UTF-8", "-cp", jar, "flex2.tools.Compc",
@@ -104,9 +138,14 @@ def main():
                                            opts.locale or "en_US", Path(work))
             except (ValueError, OSError) as exc:
                 parser.error(str(exc))
+            # Compc checks package and filename against -source-path even
+            # for explicitly included sources. Keep the dependency and
+            # resource roots, but avoid indexing a case-folded tree twice.
+            if case_sensitive:
+                flags.remove(f"-source-path={source}")
             args.extend(flags)
         if opts.source_path:
-            op = "+=" if opts.flex_sdk else "="
+            op = "+=" if opts.flex_sdk and any(s.startswith("-source-path") for s in flags) else "="
             args.append(f"-source-path{op}{opts.source_path.resolve()}")
         args.extend([f"-include-sources={source}", f"-output={output}"])
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -123,7 +162,10 @@ def main():
                        if node.tag.split("}")[-1] == "def"}
     if not definitions:
         sys.exit("empty SWC catalog")
-    missing = set(opts.require_def) - definitions
+    # An external SWC can silently suppress a local class with the same
+    # QName. Require each local public class to remain in the output.
+    expected = declared if opts.external_swc else case_sensitive
+    missing = (expected | embedded | set(opts.require_def)) - definitions
     if missing:
         sys.exit(f"missing SWC definitions {sorted(missing)}")
     print(f"{len(definitions)} catalog definitions, CRC OK")
