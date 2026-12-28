@@ -41,6 +41,7 @@ impl Folder {
 }
 enum Opened {
     Movie(Document),
+    Binary(String, String),
     Choose(PathBuf, Vec<tmod::FileInfo>),
 }
 fn load(path: PathBuf, entry: Option<tmod::FileInfo>, engine: Engine) -> Result<Opened, String> {
@@ -87,6 +88,9 @@ fn load(path: PathBuf, entry: Option<tmod::FileInfo>, engine: Engine) -> Result<
     } else {
         return Err(t("swf.bad"));
     };
+    if let Some(text) = trovepal_swf::binary_preview(&bytes) {
+        return Ok(Opened::Binary(format!("{name} · {} B", bytes.len()), text));
+    }
     Document::open(name, bytes, engine).map(Opened::Movie)
 }
 
@@ -247,6 +251,7 @@ fn category_from_id(id: &str) -> Option<(AssetKind, &'static str)> {
 
 pub struct Workspace {
     doc: Option<Arc<Document>>,
+    binary: Option<String>,
     file_index: HashMap<String, Source>,
     asset_index: HashMap<String, AssetInfo>,
     file_search_keys: Vec<(String, String)>,
@@ -332,6 +337,7 @@ impl Workspace {
         ];
         Self {
             doc: None,
+            binary: None,
             file_index: HashMap::new(),
             asset_index: HashMap::new(),
             file_search_keys: Vec::new(),
@@ -572,6 +578,7 @@ impl Workspace {
         self.search_rev = self.search_rev.wrapping_add(1);
         self.loading = false;
         self.doc = None;
+        self.binary = None;
         let _ = std::mem::take(&mut self.file_index);
         let _ = std::mem::take(&mut self.asset_index);
         let _ = std::mem::take(&mut self.file_search_keys);
@@ -631,13 +638,18 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move { guard(|| load(path, entry, engine)) })
                 .await;
-            this.update_in(cx, |this, _, cx| {
+            this.update_in(cx, |this, w, cx| {
                 if ticket != this.revision {
                     return;
                 }
                 this.loading = false;
                 match result {
                     Ok(Opened::Choose(p, list)) => this.choices = Some((p, list)),
+                    Ok(Opened::Binary(label, text)) => {
+                        this.binary = Some(label);
+                        this.status = t("swf.binaryPreview");
+                        this.set_text(&text, w, cx);
+                    }
                     Ok(Opened::Movie(doc)) => {
                         this.diagnostics = doc.warnings.join("\n");
                         this.rebuild_indexes(&doc);
@@ -676,7 +688,7 @@ impl Workspace {
                 Ok(p)
             } else {
                 cx.background_executor()
-                    .spawn(async move { guard(|| doc.preview(&file).map(Arc::new)) })
+                    .spawn(async move { guard(|| doc.preview_for_editor(&file).map(Arc::new)) })
                     .await
             };
             this.update_in(cx, |this, w, cx| {
@@ -984,6 +996,7 @@ impl Workspace {
         .detach()
     }
 }
+#[cfg(test)]
 fn matches_query(path: &str, query: &str) -> bool {
     let path = path.to_lowercase();
     path.contains(query) || path.replace('/', ".").contains(query)
@@ -1012,6 +1025,8 @@ impl Render for Workspace {
         };
         let heading = if self.loading {
             t("common.loading")
+        } else if let Some(label) = &self.binary {
+            label.clone()
         } else if self.choices.is_some() {
             t("swf.choose")
         } else if let Some(file) = &self.selected {
@@ -1501,7 +1516,9 @@ impl Render for Workspace {
                 })
                 .when(
                     self.image_preview.is_none()
-                        && (self.selected.is_some() || self.selected_asset.is_some()),
+                        && (self.selected.is_some()
+                            || self.selected_asset.is_some()
+                            || self.binary.is_some()),
                     |el| {
                         el.child(
                             div()
@@ -1590,6 +1607,22 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::{load, matches_query, tmod, Engine, Opened};
+
+    #[test]
+    #[ignore = "set SWF_LOADER_FIXTURES to FFDec testdata/as3_loader/bin"]
+    fn distinguish_binary_resource_from_loader_movies() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SWF_LOADER_FIXTURES").unwrap());
+        let open = |file: &str| load(dir.join(file), None, Engine::Fd).unwrap();
+        let Opened::Binary(label, text) = open("inside_xored.swf") else {
+            panic!("expected binary preview");
+        };
+        assert!(label.contains("27330 B"));
+        assert!(text.starts_with("00000000  02 16 12"));
+        assert!(text.contains("00000ff0  "));
+        for file in ["inside.swf", "as3_loader.swf"] {
+            assert!(matches!(open(file), Opened::Movie(_)));
+        }
+    }
 
     #[test]
     fn package_and_class_search() {

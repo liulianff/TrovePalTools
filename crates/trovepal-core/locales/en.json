@@ -3,6 +3,7 @@
   "swf.beta": "Beta",
   "swf.subtitle": "AS3 and FLA",
   "swf.open": "Open",
+  "swf.binaryPreview": "Unrecognized SWF signature. Binary preview limited to 4 KiB.",
   "swf.empty": "Open or drop an SWF or TMOD file",
   "swf.choose": "Select an SWF",
   "swf.search": "Find package or class",

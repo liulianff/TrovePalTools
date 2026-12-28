@@ -3,6 +3,7 @@
   "swf.beta": "测试",
   "swf.subtitle": "源码与工程",
   "swf.open": "打开",
+  "swf.binaryPreview": "未识别到 SWF 文件头，按二进制资源预览，最多显示前 4 KiB",
   "swf.empty": "打开或拖入 SWF 或 TMOD 文件",
   "swf.choose": "选择 SWF 文件",
   "swf.search": "搜索包名或类名",

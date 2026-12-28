@@ -249,6 +249,26 @@ fn index_assets(swf: &Swf, names: &BTreeMap<u16, String>) -> Vec<AssetInfo> {
     assets
 }
 
+/// Preview opaque resources without hiding decode errors for recognized containers.
+pub fn binary_preview(bytes: &[u8]) -> Option<String> {
+    if !(8..=MAX_BYTES).contains(&bytes.len())
+        || swfdec_core::container::is_signature([bytes[0], bytes[1], bytes[2]])
+    {
+        return None;
+    }
+    Some(format_hex_dump(bytes, 4096))
+}
+
+#[test]
+fn binary_preview_is_bounded_and_keeps_movie_errors() {
+    assert!(binary_preview(b"short").is_none());
+    assert!(binary_preview(b"CWSbroken").is_none());
+    assert!(binary_preview(b"CFXbroken").is_none());
+    let dump = binary_preview(&[0xff; 8192]).unwrap();
+    assert!(dump.contains("00000ff0  ff"));
+    assert!(!dump.contains("00001000  ff"));
+}
+
 fn format_hex_dump(data: &[u8], limit: usize) -> String {
     let slice = &data[..data.len().min(limit)];
     let mut out = String::new();
@@ -832,8 +852,17 @@ impl Document {
         Ok(diagnostics)
     }
     pub fn preview(&self, file: &Source) -> Result<Preview> {
+        self.preview_source(file, true)
+    }
+
+    /// Keep native line endings in the editor without a round trip through export CRLF.
+    pub fn preview_for_editor(&self, file: &Source) -> Result<Preview> {
+        self.preview_source(file, false)
+    }
+
+    fn preview_source(&self, file: &Source, crlf: bool) -> Result<Preview> {
         let mut source = None;
-        let diagnostics = self.render(Some(file), false, false, |_, _, text| {
+        let diagnostics = self.render(Some(file), false, crlf, |_, _, text| {
             source = Some(text);
             Ok(())
         })?;

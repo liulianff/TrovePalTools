@@ -79,17 +79,9 @@ pub fn signature_for(compression: Compression, gfx: bool) -> [u8; 3] {
     }
 }
 
-/// Decodes the header and decompresses the body. The body is *all* remaining
-/// bytes after the 8-byte header — nothing is truncated, so re-saving an
-/// unmodified file is byte-exact even when the declared size is wrong
-/// (a known quirk of some old GFX files).
-pub fn decode(data: &[u8]) -> Result<Decoded> {
-    if data.len() < 8 {
-        return Err(Error::TooShort { got: data.len() });
-    }
-
-    let sig = [data[0], data[1], data[2]];
-    let valid = matches!(
+/// Checks only the three signature bytes accepted by the container decoder.
+pub fn is_signature(sig: [u8; 3]) -> bool {
+    matches!(
         (sig[0], sig[1], sig[2]),
         (b'F', b'W', b'S')
             | (b'C', b'W', b'S')
@@ -100,8 +92,20 @@ pub fn decode(data: &[u8]) -> Result<Decoded> {
             | (b'f', b'W', b'S')
             | (b'c', b'W', b'S')
             | (b'z', b'W', b'S')
-    );
-    if !valid {
+    )
+}
+
+/// Decodes the header and decompresses the body. The body is *all* remaining
+/// bytes after the 8-byte header — nothing is truncated, so re-saving an
+/// unmodified file is byte-exact even when the declared size is wrong
+/// (a known quirk of some old GFX files).
+pub fn decode(data: &[u8]) -> Result<Decoded> {
+    if data.len() < 8 {
+        return Err(Error::TooShort { got: data.len() });
+    }
+
+    let sig = [data[0], data[1], data[2]];
+    if !is_signature(sig) {
         return Err(Error::BadSignature {
             sig: sig.iter().map(|b| char::from(*b)).collect(),
         });

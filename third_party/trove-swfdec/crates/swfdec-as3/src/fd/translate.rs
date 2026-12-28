@@ -632,6 +632,10 @@ fn dynamic_public_access(ctx: &Ctx, obj: &It, prop: &It, index: u32, ty: Option<
     } else if !behav::type_equals(&behav::return_type(obj), &behav::type_named("flash.text.TextField")) {
         return;
     }
+    bracket_key(prop, key);
+}
+
+fn bracket_key(prop: &It, key: &str) {
     if let K::FullMultiname { name, .. } = &mut prop.borrow_mut().k {
         *name = Some(item::mk(K::Str { value: key.to_owned(), number_value: None },
             None, None, prec::PRIMARY, None));
@@ -1078,17 +1082,78 @@ fn signature_coercion(value: &It, target: &str) -> It {
         prec::PRIMARY, Some(value.clone()))
 }
 
+// Only a single empty public namespace can be represented by obj["key"]
+// without changing the lookup order or exposing a private member.
+fn public_key<'a>(ctx: &'a Ctx, index: u32) -> Option<&'a str> {
+    let pool = &ctx.abc.pool;
+    let mn = pool.multiname(index)?;
+    let ns = match mn.kind {
+        mn_kind::QNAME => mn.ns,
+        mn_kind::MULTINAME => {
+            let [ns] = pool.ns_set(mn.ns_set)?.ns.as_slice() else { return None };
+            *ns
+        }
+        _ => return None,
+    };
+    let ns = pool.namespace(ns)?;
+    if ns.kind != ns_kind::PACKAGE || !pool.string(ns.name).unwrap_or_default().is_empty() {
+        return None;
+    }
+    pool.string(mn.name)
+}
+
+fn this_slot_type(ctx: &Ctx, obj: &It) -> Option<u32> {
+    let borrowed = obj.borrow();
+    let K::GetProperty { object: Some(owner), prop, .. } = &borrowed.k else { return None };
+    if !matches!(owner.borrow().k, K::This { .. }) { return None; }
+    let K::FullMultiname { mn, .. } = prop.borrow().k else { return None };
+    let t = ctx.abc.instances.get(ctx.class_index as usize)?.traits.iter().find(|t| t.name == mn as u32)?;
+    let TraitData::Slot { type_index, .. } = t.data else { return None };
+    Some(type_index)
+}
+
+// Player 11 APIs are absent from the 10.3 compiler library. Retain the
+// actual runtime lookup, including errors on a player without that API.
+fn player_lookup(ctx: &Ctx, obj: &It, prop: &It, index: u32, call: bool) {
+    let Some(key) = public_key(ctx, index) else { return };
+    match (call, key) {
+        (false, "RIGHT_CLICK" | "RIGHT_MOUSE_UP" | "RIGHT_MOUSE_DOWN") => {
+            let K::GetLex { property_name, .. } = obj.borrow().k else { return };
+            if crate::classgen::type_name(ctx.abc, property_name as u32) != "flash.events.MouseEvent" {
+                return;
+            }
+        }
+        (true, "removeChildren") => {
+            let Some(mut ty) = this_slot_type(ctx, obj) else { return };
+            for _ in 0..64 {
+                if matches!(crate::classgen::type_name(ctx.abc, ty).as_str(),
+                    "flash.display.Sprite" | "flash.display.MovieClip" | "flash.display.DisplayObjectContainer") {
+                    return bracket_key(prop, key);
+                }
+                let Some(inst) = ctx.abc.instances.iter().find(|i| i.name == ty) else { return };
+                if inst.traits.iter().any(|t| public_key(ctx, t.name) == Some(key)) { return; }
+                ty = inst.super_index;
+            }
+            return;
+        }
+        _ => return,
+    }
+    bracket_key(prop, key);
+}
+
 fn needs_bound_call(ctx: &Ctx, obj: &It, mn: u32, args: &[It]) -> bool {
     if ctx.is_static || !matches!(obj.borrow().k, K::This { .. } | K::GetProperty { .. }) { return false; }
     let field_owner = || {
-        let borrowed = obj.borrow();
-        let K::GetProperty { object: Some(owner), prop, .. } = &borrowed.k else { return None };
-        if !matches!(owner.borrow().k, K::This { .. }) { return None; }
-        let K::FullMultiname { mn, .. } = prop.borrow().k else { return None };
-        let t = ctx.abc.instances.get(ctx.class_index as usize)?.traits.iter().find(|t| t.name == mn as u32)?;
-        let TraitData::Slot { type_index, .. } = t.data else { return None };
-        ctx.abc.instances.iter().position(|i| i.name == type_index).map(|i| (i, false))
+        let ty = this_slot_type(ctx, obj)?;
+        ctx.abc.instances.iter().position(|i| i.name == ty).map(|i| (i, false))
     };
+    if let (Some(ty), Some(key)) = (this_slot_type(ctx, obj), public_key(ctx, mn)) {
+        if let Some(allowed) = ctx.player_traits.movie_arity.get(&crate::classgen::type_name(ctx.abc, ty))
+            .and_then(|methods| methods.get(key))
+        {
+            return !allowed.contains(&args.len());
+        }
+    }
     let Some((index, false)) = field_owner().or_else(|| receiver_class(ctx, obj)) else { return false };
     let Some(inst) = ctx.abc.instances.get(index) else { return false };
     let Some(t) = inst.traits.iter().find(|t| t.name == mn && t.kind & 7 == trait_kind::METHOD)
@@ -2552,6 +2617,7 @@ pub fn translate_insn(
             let obj = super::item::through_register(&objinreg);
             let (is_static, ty, call_ty) = resolve_property_type(ctx, &obj, mn_index);
             dynamic_public_access(ctx, &obj, &mn, mn_index, ty.as_ref());
+            player_lookup(ctx, &obj, &mn, mn_index, false);
             // Keep an explicit local as the rendered receiver. `through_register`
             // is still needed for type and trait lookup, but substituting a
             // local's computed constructor/duplicate value here can re-run
@@ -2787,6 +2853,9 @@ pub fn translate_insn(
                         }
                     }
                 }
+            }
+            if name == "callpropvoid" {
+                player_lookup(ctx, &obj, &mn, mn_index, true);
             }
             // Some ABCs invoke a bound method with an argument list that
             // ASC rejects statically. Keep the original receiver and arguments
@@ -4820,6 +4889,44 @@ mod return_coerce_tests {
         let from_player = player_trait_type("Vector.<flash.geom.Vector3D>");
         assert!(behav::type_equals(&from_opcode, &from_player));
         assert!(!behav::type_equals(&ctx.multiname_to_type(5), &from_player));
+    }
+
+    #[test]
+    fn player_constant_lookup_requires_the_platform_owner_and_public_key() {
+        use swfdec_abc::model::{Multiname, Namespace};
+        let mut abc = Abc::default();
+        abc.pool.strings.extend(["flash.events", "fixture", "MouseEvent", "RIGHT_CLICK", "CLICK"]
+            .into_iter().map(str::to_owned));
+        for name in [0, 1, 2] {
+            abc.pool.namespaces.push(Namespace { kind: ns_kind::PACKAGE, name });
+        }
+        for (name, ns) in [(3, 2), (3, 3), (4, 1), (5, 1), (4, 3)] {
+            abc.pool.multinames.push(Multiname {
+                kind: mn_kind::QNAME, name, ns, ns_set: 0, qname: 0, params: vec![],
+            });
+        }
+        for (owner, key, dynamic) in [(1, 3, true), (2, 3, false), (1, 4, false), (1, 5, false)] {
+            let code = vec![0x60, owner, 0x66, key, 0x48];
+            let body = MethodBody {
+                method: 0, max_stack: 2, local_count: 2, init_scope_depth: 0,
+                max_scope_depth: 0, exceptions: vec![], traits: vec![], code,
+            };
+            let locals = HashMap::new();
+            let insns = crate::insn::decode_insns(&body.code).unwrap();
+            let temps = Rc::new(RefCell::new(0));
+            let mut ctx = Ctx::new(
+                &abc, Names::new(&abc), &body, 0, 0, true, -1, -1, &locals, temps.clone(),
+            );
+            let mut stack = Stack::new(temps);
+            let output = Output::default();
+            stack.set_connected_output(0, output.clone());
+            let mut visited = vec![false; insns.len()];
+            to_source_output(
+                &mut ctx, &mut stack, &output, &insns, 0, insns.len() - 1, &mut visited,
+            ).unwrap();
+            let text = crate::fd::render::body_to_source(&output.borrow(), &Default::default()).unwrap();
+            assert_eq!(text.contains(r#"["RIGHT_CLICK"]"#), dynamic, "{text}");
+        }
     }
 
     #[test]

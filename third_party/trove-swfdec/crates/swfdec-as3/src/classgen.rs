@@ -486,6 +486,7 @@ pub fn render_abc_sources(
                 let referenced: std::collections::HashSet<_> = abc.pool.strings.iter().map(String::as_str).collect();
                 let types = std::sync::Arc::make_mut(&mut player.movie_types);
                 let methods = std::sync::Arc::make_mut(&mut player.movie_returns);
+                let arity = std::sync::Arc::make_mut(&mut player.movie_arity);
                 for source in all_abcs {
                     for inst in &source.instances {
                         if !source.pool.multiname(inst.name)
@@ -498,6 +499,7 @@ pub fn render_abc_sources(
                         }
                         if !seen.insert(name.clone()) {
                             methods.remove(&name);
+                            arity.remove(&name);
                             continue;
                         }
                         if std::ptr::eq(*source, abc) { continue; }
@@ -510,6 +512,14 @@ pub fn render_abc_sources(
                                 continue;
                             }
                             let Some(method) = source.methods.get(method_info as usize) else { continue };
+                            if source.pool.multiname(t.name).and_then(|mn| source.pool.namespace(mn.ns))
+                                .is_some_and(|ns| source.pool.string(ns.name).unwrap_or_default().is_empty())
+                                && referenced.contains(simple_name(source, t.name).as_str())
+                            {
+                                let min = method.params.len().saturating_sub(method.options.len());
+                                let max = if method.flags & 0x05 == 0 { method.params.len() } else { usize::MAX };
+                                arity.entry(name.clone()).or_default().insert(simple_name(source, t.name), min..=max);
+                            }
                             let ty = type_name(source, method.return_type);
                             if matches!(ty.as_str(), "int" | "uint" | "Number" | "Boolean") {
                                 methods.entry(name.clone()).or_default().insert(simple_name(source, t.name), ty);
@@ -1741,12 +1751,14 @@ fn class_uses_name(abc: &Abc, body_ixs: &[usize], trait_mns: &[u32], uses: impl 
     })
 }
 
+type MovieArity = std::collections::HashMap<String, std::collections::HashMap<String, std::ops::RangeInclusive<usize>>>;
 type MovieReturns = std::collections::HashMap<String, std::collections::HashMap<String, String>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct PlayerTraits {
     movie_types: std::sync::Arc<std::collections::HashSet<String>>,
     pub(crate) custom_members: std::sync::Arc<std::collections::HashMap<u32, String>>,
+    pub(crate) movie_arity: std::sync::Arc<MovieArity>,
     pub(crate) movie_returns: std::sync::Arc<MovieReturns>,
     // Interface definitions frequently live in a different DoABC from
     // their callers. Keep movie traits separate from playerglobal.
@@ -3102,6 +3114,7 @@ fn fd_keeps_qualified_class_when_wildcard_exposes_same_short_name() {
     let player = PlayerTraits {
         movie_types: Default::default(),
         custom_members: Default::default(),
+        movie_arity: Default::default(),
         movie_returns: Default::default(),
         movie_interfaces: Default::default(),
         classes: std::sync::Arc::new(
