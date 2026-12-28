@@ -233,9 +233,7 @@ impl AppShell {
             let p = p.clone();
             let theme = theme.clone();
             let list_ixs = list.clone();
-            let shell = cx.entity();
-            let scroll = self.mods_scroll.clone();
-            let previous_width = scroll.viewport_bounds().size.width;
+            let item_sizes = self.mods_item_sizes.clone();
             panel = panel.child(
                 div()
                     .relative()
@@ -248,35 +246,27 @@ impl AppShell {
                             .size_full()
                             .pr(px(SB_STRIP_W))
                             .child(
-                                gpui_kit::gpui::list(self.mods_scroll.clone(), move |ix, _, cx| {
-                                    shell.update(cx, |this, cx| {
-                                        let index = list_ixs[ix];
-                                        let m = &this.mods[index];
-                                        this.row_text.entry(index).or_insert_with(|| RowText::new(m));
-                                        this.mod_row(index, m, &p, &theme, cx)
-                                    })
-                                })
-                                .size_full(),
+                                gpui_kit::base::v_virtual_list(
+                                    cx.entity(),
+                                    "mod-rows-virtual",
+                                    item_sizes,
+                                    move |this, visible_range, _window, cx| {
+                                        visible_range
+                                            .filter_map(|ix| {
+                                                let index = *list_ixs.get(ix)?;
+                                                let m = this.mods.get(index)?;
+                                                this.row_text
+                                                    .entry(index)
+                                                    .or_insert_with(|| RowText::new(m));
+                                                Some(this.mod_row(index, m, &p, &theme, cx))
+                                            })
+                                            .collect::<Vec<_>>()
+                                    },
+                                )
+                                .track_scroll(&self.mods_scroll),
                             ),
                     )
-                    .child(self.mods_scrollbar_overlay())
-                    .child(
-                        gpui_kit::canvas(
-                            |_, _, _| (),
-                            move |_, _, window, cx| {
-                                // GPUI 首次布局或宽度变化时会清空未测量行的高度估值。
-                                if scroll.viewport_bounds().size.width != previous_width {
-                                    let scroll = scroll.clone();
-                                    window.defer(cx, move |window, _| {
-                                        scroll.with_uniform_item_height(px(MOD_ROW_H_BASE));
-                                        window.refresh();
-                                    });
-                                }
-                            },
-                        )
-                        .absolute()
-                        .size(px(0.)),
-                    ),
+                    .child(self.mods_scrollbar_overlay()),
             );
         }
         panel

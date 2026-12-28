@@ -1,6 +1,6 @@
-//! 文件工具页：TFA 存档解包/打包、语言文件 (.binfab) 解包/打包。
+//! 游戏文件提取页：TFA 存档解包 / 打包（`index.tfi` + `archiveN.tfa`）。
 //!
-//! 模组（.tmod）解包/打包已移至「模组 → 模组工具」([`crate::pages::mod_tools`])。
+//! 语言文件（`.binfab`）浏览、导出 JSON 与打包已整合到「语言解析」([`crate::pages::lang_parser`])。
 //! 所有路径默认自动从当前设置的游戏目录推导。
 
 use std::path::PathBuf;
@@ -11,39 +11,15 @@ use gpui_kit::{
     AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use trovepal_core::{dialog, game_binfab, game_tfa, i18n};
+use trovepal_core::{dialog, game_tfa, i18n};
 
 use crate::overlay::Tone;
 use crate::pages::{page_header, page_scrollbar, stagger};
 use crate::shell::AppShell;
 use crate::theme::Palette;
-use crate::widgets::{self, BtnKind, seg_opt};
-
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ToolsTab {
-    #[default]
-    Tfa,
-    Lang,
-}
-
-impl ToolsTab {
-    fn id(self) -> &'static str {
-        match self {
-            ToolsTab::Tfa => "tfa",
-            ToolsTab::Lang => "lang",
-        }
-    }
-
-    fn from_id(id: &str) -> Self {
-        match id {
-            "lang" => ToolsTab::Lang,
-            _ => ToolsTab::Tfa,
-        }
-    }
-}
+use crate::widgets::{self, BtnKind};
 
 pub(crate) struct ToolsUiState {
-    pub tab: ToolsTab,
     pub busy: bool,
     pub warnings: Vec<String>,
     pub last_output_dir: Option<String>,
@@ -55,12 +31,6 @@ pub(crate) struct ToolsUiState {
     pub tfa_pack_src: Entity<InputState>,
     pub tfa_pack_out: Entity<InputState>,
     pub tfa_chunk_mb: Entity<InputState>,
-
-    // 语言文件 (.binfab) 解包 / 打包
-    pub binfab_unpack_src: Entity<InputState>,
-    pub binfab_unpack_out: Entity<InputState>,
-    pub binfab_pack_src: Entity<InputState>,
-    pub binfab_pack_out: Entity<InputState>,
 }
 
 impl ToolsUiState {
@@ -77,7 +47,6 @@ impl ToolsUiState {
             })
         };
         Self {
-            tab: ToolsTab::Tfa,
             busy: false,
             warnings: Vec::new(),
             last_output_dir: None,
@@ -87,12 +56,7 @@ impl ToolsUiState {
             tfa_unpack_out: mk(i18n::t("tools.tfaOutputPh"), "", window, cx),
             tfa_pack_src: mk(i18n::t("tools.tfaPackSourcePh"), "", window, cx),
             tfa_pack_out: mk(i18n::t("tools.tfaOutputPh"), "", window, cx),
-            tfa_chunk_mb: mk("50".to_string(), "50", window, cx),
-
-            binfab_unpack_src: mk(i18n::t("tools.binfabSrcPh"), "", window, cx),
-            binfab_unpack_out: mk(i18n::t("tools.binfabOutPh"), "", window, cx),
-            binfab_pack_src: mk(i18n::t("tools.binfabJsonPh"), "", window, cx),
-            binfab_pack_out: mk(i18n::t("tools.tfaOutputPh"), "", window, cx),
+            tfa_chunk_mb: mk("4".to_string(), "4", window, cx),
         }
     }
 }
@@ -178,7 +142,7 @@ fn fmt_bytes(bytes: u64) -> String {
 }
 
 impl AppShell {
-    /// 自动填充 TFA 与语言文件的默认路径（基于已配置的游戏根目录，仅补空）。
+    /// 自动填充 TFA 默认路径（基于已配置的游戏根目录，仅补空）。
     pub(crate) fn ensure_tools_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tools.defaults_applied {
             return;
@@ -187,13 +151,12 @@ impl AppShell {
             return;
         };
 
-        // TFA 解包源：优先含 index.tfi 的 languages/en 或 languages/zh-Hans，否则游戏根目录
         let lang_en = game_dir.join("languages").join("en");
         let lang_zh = game_dir.join("languages").join("zh-Hans");
         let tfa_src = if lang_en.join("index.tfi").is_file() {
-            lang_en.clone()
+            lang_en
         } else if lang_zh.join("index.tfi").is_file() {
-            lang_zh.clone()
+            lang_zh
         } else {
             game_dir.clone()
         };
@@ -209,63 +172,13 @@ impl AppShell {
         Self::fill_if_empty(&ps, &tfa_unpacked, window, cx);
         Self::fill_if_empty(&po, &tfa_packed, window, cx);
 
-        // 语言 (.binfab) 默认路径
-        let binfab_src = if lang_zh.is_dir() {
-            lang_zh
-        } else if lang_en.is_dir() {
-            lang_en
-        } else if game_dir.join("languages").is_dir() {
-            game_dir.join("languages")
-        } else {
-            game_dir.clone()
-        };
-        let binfab_json_dir = game_dir.join("binfab_json");
-        let binfab_json_file = if binfab_json_dir.join("zh-Hans.json").is_file() {
-            binfab_json_dir.join("zh-Hans.json")
-        } else if binfab_json_dir.join("en.json").is_file() {
-            binfab_json_dir.join("en.json")
-        } else {
-            binfab_json_dir.join("export.json")
-        };
-        let binfab_out = game_dir.join("binfab_out");
-
-        let bs = self.tools.binfab_unpack_src.clone();
-        let bo = self.tools.binfab_unpack_out.clone();
-        let bjs = self.tools.binfab_pack_src.clone();
-        let bpo = self.tools.binfab_pack_out.clone();
-        Self::fill_if_empty(&bs, &binfab_src, window, cx);
-        Self::fill_if_empty(&bo, &binfab_json_dir, window, cx);
-        Self::fill_if_empty(&bjs, &binfab_json_file, window, cx);
-        Self::fill_if_empty(&bpo, &binfab_out, window, cx);
-
         self.tools.defaults_applied = true;
     }
 
     pub(crate) fn page_tools(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        let tab = self.tools.tab;
         let busy = self.tools.busy;
-
-        let tabs = widgets::segmented(
-            &p,
-            "tools-tab",
-            vec![
-                seg_opt("tfa", i18n::t("tools.tabTfa")),
-                seg_opt("lang", i18n::t("tools.tabLang")),
-            ],
-            tab.id(),
-            false,
-            |this: &mut Self, id, _, cx| {
-                this.tools.tab = ToolsTab::from_id(id);
-                cx.notify();
-            },
-            cx,
-        );
-
-        let body: Div = match tab {
-            ToolsTab::Tfa => self.tools_tfa_view(&p, busy, cx),
-            ToolsTab::Lang => self.tools_lang_view(&p, busy, cx),
-        };
+        let body = self.tools_tfa_view(&p, busy, cx);
 
         div()
             .relative()
@@ -292,8 +205,7 @@ impl AppShell {
                             "tools",
                         ),
                     ))
-                    .child(stagger("tools", 1, h_flex().items_center().child(tabs)))
-                    .child(stagger("tools", 2, body)),
+                    .child(stagger("tools", 1, body)),
             )
             .child(page_scrollbar(&self.page_scroll, "tools-scrollbar"))
     }
@@ -384,120 +296,6 @@ impl AppShell {
                                     .render(p)
                                     .on_click(cx.listener(|this, _, _, cx| this.run_tfa_pack(cx))),
                             ),
-                    ),
-            )
-    }
-
-    fn tools_lang_view(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> Div {
-        let unpack_src = self.tools.binfab_unpack_src.clone();
-        let unpack_out = self.tools.binfab_unpack_out.clone();
-        let pack_src = self.tools.binfab_pack_src.clone();
-        let pack_out = self.tools.binfab_pack_out.clone();
-
-        v_flex()
-            .w_full()
-            .gap(px(14.))
-            .child(
-                tool_card(p)
-                    .child(card_head(
-                        p,
-                        "download",
-                        i18n::t("tools.binfabUnpackTitle"),
-                        i18n::t("tools.binfabUnpackDesc"),
-                    ))
-                    .child(path_row(
-                        p,
-                        i18n::t("tools.sourceFile"),
-                        &unpack_src,
-                        vec![
-                            self.pick_file_btn(
-                                p,
-                                "binfab-unpack-file-btn",
-                                busy,
-                                unpack_src.clone(),
-                                "BinFab",
-                                "*.binfab",
-                                cx,
-                            ),
-                            self.pick_folder_btn(
-                                p,
-                                "binfab-unpack-dir-btn",
-                                busy,
-                                unpack_src.clone(),
-                                cx,
-                            ),
-                        ],
-                    ))
-                    .child(path_row(
-                        p,
-                        i18n::t("tools.outputDir"),
-                        &unpack_out,
-                        vec![self.pick_folder_btn(
-                            p,
-                            "binfab-unpack-out-btn",
-                            busy,
-                            unpack_out.clone(),
-                            cx,
-                        )],
-                    ))
-                    .child(
-                        h_flex().justify_end().child(
-                            widgets::button("binfab-unpack-run")
-                                .label(i18n::t(if busy { "tools.running" } else { "tools.unpack" }))
-                                .icon("download")
-                                .kind(BtnKind::Primary)
-                                .busy(busy)
-                                .disabled(busy)
-                                .render(p)
-                                .on_click(cx.listener(|this, _, _, cx| this.run_binfab_unpack(cx))),
-                        ),
-                    ),
-            )
-            .child(
-                tool_card(p)
-                    .child(card_head(
-                        p,
-                        "upload",
-                        i18n::t("tools.binfabPackTitle"),
-                        i18n::t("tools.binfabPackDesc"),
-                    ))
-                    .child(path_row(
-                        p,
-                        i18n::t("tools.sourceFile"),
-                        &pack_src,
-                        vec![self.pick_file_btn(
-                            p,
-                            "binfab-pack-file-btn",
-                            busy,
-                            pack_src.clone(),
-                            "JSON",
-                            "*.json",
-                            cx,
-                        )],
-                    ))
-                    .child(path_row(
-                        p,
-                        i18n::t("tools.outputDir"),
-                        &pack_out,
-                        vec![self.pick_folder_btn(
-                            p,
-                            "binfab-pack-out-btn",
-                            busy,
-                            pack_out.clone(),
-                            cx,
-                        )],
-                    ))
-                    .child(
-                        h_flex().justify_end().child(
-                            widgets::button("binfab-pack-run")
-                                .label(i18n::t(if busy { "tools.running" } else { "tools.pack" }))
-                                .icon("upload")
-                                .kind(BtnKind::Primary)
-                                .busy(busy)
-                                .disabled(busy)
-                                .render(p)
-                                .on_click(cx.listener(|this, _, _, cx| this.run_binfab_pack(cx))),
-                        ),
                     ),
             )
     }
@@ -646,7 +444,7 @@ impl AppShell {
             .parse::<usize>()
             .ok()
             .filter(|&v| v > 0)
-            .unwrap_or(50);
+            .unwrap_or(4);
         self.tools_begin(cx);
         let out_dir = out.clone();
         let task = cx.spawn(async move |weak, cx| {
@@ -677,84 +475,6 @@ impl AppShell {
                         this.tools.warnings = sum.warnings;
                         this.tools.last_output_dir = Some(out_dir);
                         this.push_toast(msg, tone, cx);
-                    }
-                    Err(e) => this.tools_set_error(e, cx),
-                }
-                cx.notify();
-            });
-        });
-        self.push_task(task);
-    }
-
-    fn run_binfab_unpack(&mut self, cx: &mut Context<Self>) {
-        if self.tools.busy {
-            return;
-        }
-        let src = self.tools.binfab_unpack_src.read(cx).value().trim().to_string();
-        let out = self.tools.binfab_unpack_out.read(cx).value().trim().to_string();
-        if src.is_empty() || out.is_empty() {
-            self.tools_set_error(i18n::t("tools.needPaths"), cx);
-            return;
-        }
-        self.tools_begin(cx);
-        let task = cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    game_binfab::unpack_binfab_to_json(&PathBuf::from(src), &PathBuf::from(out))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                this.tools.busy = false;
-                match res {
-                    Ok(sum) => {
-                        let msg = i18n::tf(
-                            "tools.binfabUnpackDone",
-                            &[sum.files.to_string(), sum.entries.to_string()],
-                        );
-                        let out_parent = PathBuf::from(&sum.output_path)
-                            .parent()
-                            .map(|p| p.to_string_lossy().to_string());
-                        this.tools.last_output_dir = out_parent;
-                        this.push_toast(format!("{msg} → {}", sum.output_path), Tone::Success, cx);
-                    }
-                    Err(e) => this.tools_set_error(e, cx),
-                }
-                cx.notify();
-            });
-        });
-        self.push_task(task);
-    }
-
-    fn run_binfab_pack(&mut self, cx: &mut Context<Self>) {
-        if self.tools.busy {
-            return;
-        }
-        let src = self.tools.binfab_pack_src.read(cx).value().trim().to_string();
-        let out = self.tools.binfab_pack_out.read(cx).value().trim().to_string();
-        if src.is_empty() || out.is_empty() {
-            self.tools_set_error(i18n::t("tools.needPaths"), cx);
-            return;
-        }
-        self.tools_begin(cx);
-        let out_dir = out.clone();
-        let task = cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    game_binfab::pack_json_to_binfab(&PathBuf::from(src), &PathBuf::from(out))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                this.tools.busy = false;
-                match res {
-                    Ok(sum) => {
-                        let msg = i18n::tf(
-                            "tools.binfabPackDone",
-                            &[sum.files.to_string(), sum.entries.to_string()],
-                        );
-                        this.tools.last_output_dir = Some(out_dir);
-                        this.push_toast(msg, Tone::Success, cx);
                     }
                     Err(e) => this.tools_set_error(e, cx),
                 }

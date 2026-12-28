@@ -18,8 +18,8 @@ use flate2::Compression;
 
 use crate::tmod::trove_file_hash_value;
 
-/// 默认单个 `archiveN.tfa` 未压缩体积上限（50 MB，与 TrovePacker.cs 一致）。
-pub const DEFAULT_ARCHIVE_SIZE_LIMIT: usize = 50 * 1024 * 1024;
+/// 默认单个 `archiveN.tfa` 未压缩体积上限（4 MB，与官方 Trove 分片大小一致）。
+pub const DEFAULT_ARCHIVE_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct TfiEntry {
@@ -166,6 +166,43 @@ pub fn extract_from_tfa(lang_dir: &Path, name: &str) -> Result<Option<Vec<u8>>, 
         };
     }
     Ok(Some(raw[ent.offset..ent.offset + ent.size].to_vec()))
+}
+
+/// 从 TFA 目录中按扩展名筛选并读取全部文件到内存（如 `".binfab"`），不落盘。
+pub fn read_all_from_tfa(lang_dir: &Path, ext_filter: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !lang_dir.is_dir() {
+        return Err(format!("源目录不存在: {}", lang_dir.display()));
+    }
+    let entries = read_tfi(lang_dir)?;
+    let filter = ext_filter.to_ascii_lowercase();
+    let mut archive_cache: HashMap<i64, (Vec<u8>, Option<String>)> = HashMap::new();
+    let mut out = Vec::new();
+
+    for ent in &entries {
+        if !filter.is_empty() && !ent.name.to_ascii_lowercase().ends_with(&filter) {
+            continue;
+        }
+        if !archive_cache.contains_key(&ent.archive_index) {
+            let arch_path = lang_dir.join(format!("archive{}.tfa", ent.archive_index));
+            archive_cache.insert(ent.archive_index, decode_archive(&arch_path)?);
+        }
+        let (raw, read_err) = archive_cache
+            .get(&ent.archive_index)
+            .ok_or("缓存异常")?;
+        let end = ent
+            .offset
+            .checked_add(ent.size)
+            .ok_or_else(|| format!("文件偏移溢出: {}", ent.name))?;
+        if end > raw.len() {
+            return match read_err {
+                Some(e) => Err(format!("解压 {} 时失败: {e}", ent.name)),
+                None => Err(format!("tfa 内偏移越界: {}", ent.name)),
+            };
+        }
+        out.push((ent.name.clone(), raw[ent.offset..end].to_vec()));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 /// 完整解包 `source_dir` 下的 `index.tfi` + `archiveN.tfa` 到 `output_dir`。

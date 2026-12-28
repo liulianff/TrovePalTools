@@ -7,6 +7,7 @@ pub(crate) mod catalog;
 pub(crate) mod feedback;
 mod home;
 mod launch;
+pub(crate) mod lang_parser;
 pub(crate) mod mod_tools;
 pub(crate) mod mods;
 mod settings;

@@ -31,6 +31,99 @@ pub struct BinFabPackSummary {
     pub entries: usize,
 }
 
+/// 单个已解析的语言文件及其条目。
+#[derive(Debug, Clone)]
+pub struct ParsedLangFile {
+    pub name: String,
+    pub entries: Vec<BinFabEntry>,
+}
+
+/// 从 TFA 目录、binfab 目录或单个 `.binfab` 文件直接加载到内存的语言内容。
+#[derive(Debug, Clone)]
+pub struct LoadedLanguage {
+    pub source_kind: &'static str,
+    pub files: Vec<ParsedLangFile>,
+    pub total_entries: usize,
+    pub warnings: Vec<String>,
+}
+
+/// 直接从 `.binfab` 文件、`.binfab` 目录或包含 `index.tfi` 的 TFA 语言目录加载全部键值条目。
+pub fn load_language_source(path: &Path) -> Result<LoadedLanguage, String> {
+    let (source_kind, raw_files): (&'static str, Vec<(String, Vec<u8>)>) = if path.is_file() {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let data = fs::read(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+        ("binfab", vec![(name, data)])
+    } else if path.is_dir() {
+        if path.join("index.tfi").is_file() {
+            let list = crate::game_tfa::read_all_from_tfa(path, ".binfab")?;
+            ("tfa", list)
+        } else {
+            let rd = fs::read_dir(path).map_err(|e| format!("读取目录失败: {e}"))?;
+            let mut list = Vec::new();
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("binfab"))
+                        .unwrap_or(false)
+                {
+                    let name = p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let data = fs::read(&p)
+                        .map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
+                    list.push((name, data));
+                }
+            }
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            ("binfab", list)
+        }
+    } else {
+        return Err(format!("路径不存在: {}", path.display()));
+    };
+
+    if raw_files.is_empty() {
+        return Err("未找到任何 .binfab 语言文件".to_string());
+    }
+
+    let mut files = Vec::new();
+    let mut total_entries = 0usize;
+    let mut warnings = Vec::new();
+    for (name, data) in raw_files {
+        match parse_binfab(&data) {
+            Ok(entries) => {
+                total_entries += entries.len();
+                files.push(ParsedLangFile { name, entries });
+            }
+            Err(e) => {
+                warnings.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err(format!(
+            "未能解析任何语言文件{}",
+            warnings
+                .first()
+                .map(|w| format!("（{w}）"))
+                .unwrap_or_default()
+        ));
+    }
+    Ok(LoadedLanguage {
+        source_kind,
+        files,
+        total_entries,
+        warnings,
+    })
+}
+
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,

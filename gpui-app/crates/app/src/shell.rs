@@ -84,6 +84,7 @@ pub enum Page {
     Catalog,
     ModTools,
     Tools,
+    LangParser,
     Swf,
     Settings,
     Feedback,
@@ -230,6 +231,8 @@ pub struct AppShell {
     pub(crate) feedback: crate::pages::feedback::FeedbackUiState,
     /// 文件工具（TFA / 语言）状态
     pub(crate) tools: crate::pages::tools::ToolsUiState,
+    /// 语言解析（直接浏览 TFA / binfab）状态
+    pub(crate) lang_parser: crate::pages::lang_parser::LangParserUiState,
     /// 模组工具（打包 / 解包）状态
     pub(crate) mod_tools: crate::pages::mod_tools::ModToolsUiState,
     pub(crate) custom_live: Entity<InputState>,
@@ -261,10 +264,11 @@ pub struct AppShell {
     thumb_loading: bool,
     pub(crate) preview_cache: Arc<crate::thumbs::PreviewCache>,
     preview_request: u64,
-    /// 虚拟列表和滚动条共享位置，行高由列表测量。
-    pub(crate) mods_scroll: gpui_kit::gpui::ListState,
+    /// 虚拟列表和滚动条共享位置，每行高度按普通行 / 冲突展开行预先计算。
+    pub(crate) mods_scroll: gpui_kit::base::VirtualListScrollHandle,
+    pub(crate) mods_item_sizes: std::rc::Rc<Vec<gpui_kit::gpui::Size<gpui_kit::Pixels>>>,
     mods_scroll_override: Option<gpui_kit::Pixels>,
-    mods_measured_conflicts: (Option<String>, Option<usize>),
+    mods_conflicts_sizes_for: Option<String>,
     /// 页面级滚动位置（主页 / 设置 / 关于 共用）。
     /// 共用一个句柄是有意的：切页时统一归顶，避免"进设置页还停在上次的位置"。
     pub(crate) page_scroll: gpui_kit::ScrollHandle,
@@ -546,6 +550,7 @@ impl AppShell {
         let catalog = crate::pages::catalog::CatalogState::new(window, cx);
         let feedback = crate::pages::feedback::FeedbackUiState::new(&cfg.backend_url, window, cx);
         let tools = crate::pages::tools::ToolsUiState::new(window, cx);
+        let lang_parser = crate::pages::lang_parser::LangParserUiState::new(window, cx);
         let mod_tools = crate::pages::mod_tools::ModToolsUiState::new(window, cx);
         let catalog_sub = cx.subscribe_in(&catalog.search, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -602,13 +607,10 @@ impl AppShell {
                     ModViewport(shell.downgrade())
                 })
             },
-            mods_scroll: gpui_kit::gpui::ListState::new(
-                0,
-                gpui_kit::gpui::ListAlignment::Top,
-                gpui_kit::px(160.),
-            ),
+            mods_scroll: gpui_kit::base::VirtualListScrollHandle::new(),
+            mods_item_sizes: std::rc::Rc::new(Vec::new()),
             mods_scroll_override: None,
-            mods_measured_conflicts: (None, None),
+            mods_conflicts_sizes_for: None,
             page_scroll: gpui_kit::ScrollHandle::default(),
             game_running: false,
             legacy: Vec::new(),
@@ -701,6 +703,7 @@ impl AppShell {
             captcha_residual: false,
             feedback,
             tools,
+            lang_parser,
             mod_tools,
             ui_langs: Vec::new(),
             app_update: None,
@@ -747,6 +750,9 @@ impl AppShell {
             "tools" => {
                 this.page = Page::Tools;
             }
+            "langparser" => {
+                this.page = Page::LangParser;
+            }
             "modtools" => {
                 this.page = Page::ModTools;
             }
@@ -759,6 +765,7 @@ impl AppShell {
 
         // 默认填充文件工具与模组工具的路径（基于当前设置的游戏目录）
         this.ensure_tools_defaults(window, cx);
+        this.ensure_lang_parser_defaults(window, cx);
         this.ensure_mod_tools_defaults(window, cx);
 
         // 旧版安装探测在启动即拉一次(主页「旧版安装」横幅要用;有 TTL 与在途
@@ -3013,8 +3020,28 @@ impl AppShell {
         let sig = self.mods_view_signature(cx);
         if sig != self.mods_view_sig {
             self.mods_view_sig = sig;
-            self.mods_scroll.scroll_to(gpui_kit::gpui::ListOffset::default());
+            self.mods_scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
         }
+    }
+
+    fn compute_mods_item_sizes(&self, list: &[usize]) -> Vec<gpui_kit::gpui::Size<gpui_kit::Pixels>> {
+        let base_h = crate::pages::mods::MOD_ROW_H_BASE;
+        let open = self.mods_conflicts_open.as_deref();
+        list.iter()
+            .map(|&ix| {
+                let h = if let Some(m) = self.mods.get(ix) {
+                    if open == Some(m.file_name.as_str()) && !m.conflicts.is_empty() {
+                        let rows = m.conflicts.len().div_ceil(3);
+                        base_h + 20. + (rows as f32) * 28.
+                    } else {
+                        base_h
+                    }
+                } else {
+                    base_h
+                };
+                gpui_kit::gpui::Size::new(gpui_kit::px(0.), gpui_kit::px(h))
+            })
+            .collect()
     }
 
     /// 按需重算「过滤 + 排序」后的列表。
@@ -3032,7 +3059,7 @@ impl AppShell {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.mods_view_sig.hash(&mut h);
         self.mods_rev.hash(&mut h);
-        // 只有启用/禁用筛选依赖开关状态。普通视图沿用已测量的行高和滚动锚点。
+        // 只有启用/禁用筛选依赖开关状态。普通视图沿用滚动锚点。
         if self.mods_status != 0 {
             self.mods_toggle_revision.hash(&mut h);
         }
@@ -3042,32 +3069,18 @@ impl AppShell {
         let sig = h.finish();
         if sig != self.mods_list_sig {
             self.mods_list_sig = sig;
-            let top = self.mods_scroll.logical_scroll_top();
             let list = self.mod_list_indices(cx);
-            self.mods_scroll.reset_with_uniform_height(
-                list.len(),
-                gpui_kit::px(crate::pages::mods::MOD_ROW_H_BASE),
-            );
-            if top.item_ix < list.len() {
-                self.mods_scroll.scroll_to(top);
-            }
+            let sizes = self.compute_mods_item_sizes(&list);
             self.mods_list_cache = std::rc::Rc::new(list);
-            self.mods_measured_conflicts = (None, None);
-        }
-        let (measured_name, measured_ix) = &self.mods_measured_conflicts;
-        if measured_name != &self.mods_conflicts_open {
-            let expanded_ix = self.mods_conflicts_open.as_ref().and_then(|name| {
-                self.mods_list_cache
-                    .iter()
-                    .position(|&ix| self.mods[ix].file_name == *name)
-            });
-            for ix in [*measured_ix, expanded_ix].into_iter().flatten() {
-                self.mods_scroll.remeasure_items(ix..ix + 1);
-            }
-            self.mods_measured_conflicts = (self.mods_conflicts_open.clone(), expanded_ix);
+            self.mods_item_sizes = std::rc::Rc::new(sizes);
+            self.mods_conflicts_sizes_for = self.mods_conflicts_open.clone();
+        } else if self.mods_conflicts_sizes_for != self.mods_conflicts_open {
+            let sizes = self.compute_mods_item_sizes(&self.mods_list_cache);
+            self.mods_item_sizes = std::rc::Rc::new(sizes);
+            self.mods_conflicts_sizes_for = self.mods_conflicts_open.clone();
         }
         if let Some(offset) = self.mods_scroll_override.take() {
-            self.mods_scroll.set_offset_from_scrollbar(gpui_kit::point(gpui_kit::px(0.), -offset));
+            self.mods_scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), -offset));
         }
     }
 
@@ -3443,8 +3456,9 @@ impl AppShell {
         if !self.window_visible || self.page != Page::Mods || self.thumb_loading || self.mods_loading {
             return;
         }
-        let top = self.mods_scroll.logical_scroll_top().item_ix;
-        let height = f32::from(self.mods_scroll.viewport_bounds().size.height);
+        let scroll_top = (-f32::from(self.mods_scroll.offset().y)).max(0.);
+        let top = (scroll_top / crate::pages::mods::MOD_ROW_H_BASE).floor() as usize;
+        let height = f32::from(self.mods_scroll.bounds().size.height);
         let range = thumb_range(top, height, self.mods_list_cache.len());
         let visible = &self.mods_list_cache[range.clone()];
         if self.thumbs.len() > 96 {
@@ -4775,6 +4789,7 @@ impl AppShell {
         let page_name = match self.page {
             Page::ModTools => i18n::t("modtools.title"),
             Page::Tools => i18n::t("tools.title"),
+            Page::LangParser => i18n::t("langparser.title"),
             Page::Swf => i18n::t("swf.title"),
             Page::Main => i18n::t("nav.main"),
             Page::Launch => i18n::t("nav.launch"),
@@ -5039,6 +5054,17 @@ impl AppShell {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.ensure_tools_defaults(window, cx);
                             this.switch_page(Page::Tools, cx);
+                        })),
+                    )
+                    .child(
+                        crate::shared_ui::nav_entry(
+                            &p, 8, "nav-langparser", "infoCircle",
+                            i18n::t("nav.langParser"), i18n::t("nav.langParserTagline"), "",
+                            self.page == Page::LangParser, 0, false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.ensure_lang_parser_defaults(window, cx);
+                            this.switch_page(Page::LangParser, cx);
                         })),
                     )
                     .when(cfg!(feature = "swf"), |el| {
@@ -5523,6 +5549,7 @@ impl AppShell {
             #[cfg(feature = "swf")]
             Page::ModTools => self.page_mod_tools(window, cx).into_any_element(),
             Page::Tools => self.page_tools(window, cx).into_any_element(),
+            Page::LangParser => self.page_lang_parser(window, cx).into_any_element(),
             Page::Swf => self.swf.clone().into_any_element(),
             #[cfg(not(feature = "swf"))]
             Page::Swf => div().into_any_element(),
@@ -5877,6 +5904,9 @@ impl Render for AppShell {
         self.refresh_mods_list(cx);
         if self.page == Page::Catalog {
             self.refresh_catalog_list(cx);
+        }
+        if self.page == Page::LangParser {
+            self.refresh_lang_parser_cache(cx);
         }
         let theme = cx.theme().clone();
         let p_chrome = crate::theme::palette(self.skin, self.cfg.theme != "light");
