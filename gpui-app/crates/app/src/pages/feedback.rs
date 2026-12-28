@@ -2131,6 +2131,7 @@ impl AppShell {
         let next_gen = self.feedback.account_gen.wrapping_add(1);
         // 重建输入实体，同时丢弃撤销历史、附件、快照和所有旧账号的加载标记。
         self.feedback = FeedbackUiState::for_session(session, next_gen, window, cx);
+        self.fill_mod_tools_author(window, cx);
         self.load_account_avatar(false, cx);
         cx.notify();
     }

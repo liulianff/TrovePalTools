@@ -2965,6 +2965,24 @@ impl AppShell {
 
     /// 主题切换:直接应用(用户拍板不要扩散动画——GPUI 做不出 web View
     /// Transition 的双主题圆形裁切,半透明幽灵盘方案也被否了)
+    fn cycle_ui_lang(&mut self, cx: &mut Context<Self>) {
+        if self.ui_langs.is_empty() {
+            self.ui_langs = i18n::langs();
+        }
+        if self.ui_langs.len() < 2 {
+            return;
+        }
+        let cur = self.cfg.ui_lang.as_str();
+        let next_ix = self
+            .ui_langs
+            .iter()
+            .position(|l| l.code == cur)
+            .map(|i| (i + 1) % self.ui_langs.len())
+            .unwrap_or(0);
+        let next_code = self.ui_langs[next_ix].code.clone();
+        self.switch_ui_lang(&next_code, cx);
+    }
+
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         // 当前是暗色就切亮色,反之亦然(apply_theme 的参数语义是「切到亮色?」)
         let light = self.cfg.theme != "light";
@@ -3863,10 +3881,12 @@ impl AppShell {
             return;
         }
         if self.accel_active() {
-            if self.captcha_active() {
-                // 两项都由 helper 启动时，helper 退出会撤 CDN + 验证码
+            let game_on = self.game_update_active();
+            let captcha_on = self.captcha_active();
+            if captcha_on {
                 self.accelerate_off_bg(cx);
-            } else {
+            }
+            if game_on {
                 self.hosts_remove_bg(cx);
             }
             return;
@@ -4868,6 +4888,58 @@ impl AppShell {
                 .items_center()
                 .gap(px(1.))
                 .child({
+                    let cur_code = self.cfg.ui_lang.as_str();
+                    let next_label = if self.ui_langs.len() >= 2 {
+                        let next_ix = self
+                            .ui_langs
+                            .iter()
+                            .position(|l| l.code == cur_code)
+                            .map(|i| (i + 1) % self.ui_langs.len())
+                            .unwrap_or(0);
+                        self.ui_langs[next_ix].name.clone()
+                    } else if cur_code.starts_with("zh") {
+                        "English".to_string()
+                    } else {
+                        "简体中文".to_string()
+                    };
+                    let tip = if cur_code.starts_with("zh") {
+                        format!("切换语言 → {next_label}")
+                    } else {
+                        format!("Switch language → {next_label}")
+                    };
+                    let mut el = div()
+                        .id("cap-lang")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(if prism { 30. } else { 26. }))
+                        .rounded(px(if prism { 8. } else { 5. }))
+                        .cursor_pointer()
+                        .occlude();
+                    if prism {
+                        el = el
+                            .h(px(28.))
+                            .border_2()
+                            .border_color(p.line2)
+                            .bg(p.panel)
+                            .shadow(crate::widgets::hard_shadow(&p, 2.))
+                            .text_color(p.ink2);
+                    } else {
+                        el = el.text_color(p.ink3).hover(move |s| {
+                            s.bg(p.hover).text_color(p.ink)
+                        });
+                    }
+                    let el = crate::widgets::with_tip(el, tip);
+                    el.child(
+                        crate::widgets::icon("globe", !prism, 14.).text_color(if prism {
+                            p.ink2
+                        } else {
+                            p.ink3
+                        }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_ui_lang(cx)))
+                })
+                .child({
                     // 主题钮（prism：30×28 描边硬阴影，图标随明暗换色）
                     // web Shell.tsx：暗色显示月亮（点击去亮色），亮色显示太阳
                     let (theme_ico, theme_tip) = if dark {
@@ -5012,8 +5084,27 @@ impl AppShell {
                             &p, 4, "nav-launch", "spark",
                             i18n::t("nav.launch"), i18n::t("nav.launchTagline"), "",
                             self.page == Page::Launch, 0,
-                            self.game_update_active() || self.captcha_active(),
+                            false,
                         )
+                        .when(self.game_update_active() || self.captcha_active(), |el| {
+                            el.child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(p.good.opacity(0.32))
+                                    .bg(p.good.opacity(0.10))
+                                    .text_size(px(10.))
+                                    .font_weight(crate::widgets::W600)
+                                    .text_color(p.good_text)
+                                    .child(div().size(px(4.)).rounded_full().bg(p.good))
+                                    .child(i18n::t("nav.launchActive")),
+                            )
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.switch_page(Page::Launch, cx))),
                     )
                     .child(crate::shared_ui::nav_group_label(&p, i18n::t("nav.groupMods")))
@@ -5039,57 +5130,79 @@ impl AppShell {
                             i18n::t("nav.modTools"), i18n::t("nav.modToolsTagline"), "",
                             self.page == Page::ModTools, 0, false,
                         )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.32))
+                                .bg(p.accent_soft)
+                                .text_size(px(10.))
+                                .font_weight(crate::widgets::W600)
+                                .text_color(p.accent_text)
+                                .child(i18n::t("swf.beta")),
+                        )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.ensure_mod_tools_defaults(window, cx);
                             this.switch_page(Page::ModTools, cx);
                         })),
                     )
                     .child(crate::shared_ui::nav_group_label(&p, i18n::t("nav.groupTools")))
-                    .child(
-                        crate::shared_ui::nav_entry(
-                            &p, 6, "nav-tools", "box",
-                            i18n::t("nav.tools"), i18n::t("nav.toolsTagline"), "",
-                            self.page == Page::Tools, 0, false,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.ensure_tools_defaults(window, cx);
-                            this.switch_page(Page::Tools, cx);
-                        })),
-                    )
-                    .child(
-                        crate::shared_ui::nav_entry(
-                            &p, 8, "nav-langparser", "infoCircle",
-                            i18n::t("nav.langParser"), i18n::t("nav.langParserTagline"), "",
-                            self.page == Page::LangParser, 0, false,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.ensure_lang_parser_defaults(window, cx);
-                            this.switch_page(Page::LangParser, cx);
-                        })),
-                    )
-                    .when(cfg!(feature = "swf"), |el| {
-                        el.child(
-                            crate::shared_ui::nav_entry(
-                                &p, 5, "nav-swf", "folder",
-                                i18n::t("swf.title"), i18n::t("swf.subtitle"), "",
-                                self.page == Page::Swf, 0, false,
+                    .child({
+                        let beta_badge = || {
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.32))
+                                .bg(p.accent_soft)
+                                .text_size(px(10.))
+                                .font_weight(crate::widgets::W600)
+                                .text_color(p.accent_text)
+                                .child(i18n::t("swf.beta"))
+                        };
+                        v_flex()
+                            .w_full()
+                            .gap(px(2.))
+                            .child(
+                                crate::shared_ui::nav_entry(
+                                    &p, 6, "nav-tools", "box",
+                                    i18n::t("nav.tools"), i18n::t("nav.toolsTagline"), "",
+                                    self.page == Page::Tools, 0, false,
+                                )
+                                .child(beta_badge())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ensure_tools_defaults(window, cx);
+                                    this.switch_page(Page::Tools, cx);
+                                })),
                             )
                             .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(p.accent.opacity(0.32))
-                                    .bg(p.accent_soft)
-                                    .text_size(px(10.))
-                                    .font_weight(crate::widgets::W600)
-                                    .text_color(p.accent_text)
-                                    .child(i18n::t("swf.beta")),
+                                crate::shared_ui::nav_entry(
+                                    &p, 8, "nav-langparser", "infoCircle",
+                                    i18n::t("nav.langParser"), i18n::t("nav.langParserTagline"), "",
+                                    self.page == Page::LangParser, 0, false,
+                                )
+                                .child(beta_badge())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ensure_lang_parser_defaults(window, cx);
+                                    this.switch_page(Page::LangParser, cx);
+                                })),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.switch_page(Page::Swf, cx))),
-                        )
+                            .when(cfg!(feature = "swf"), |el| {
+                                el.child(
+                                    crate::shared_ui::nav_entry(
+                                        &p, 5, "nav-swf", "folder",
+                                        i18n::t("swf.title"), i18n::t("swf.subtitle"), "",
+                                        self.page == Page::Swf, 0, false,
+                                    )
+                                    .child(beta_badge())
+                                    .on_click(cx.listener(|this, _, _, cx| this.switch_page(Page::Swf, cx))),
+                                )
+                            })
                     }),
             )
             .child(div().flex_1())

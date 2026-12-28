@@ -32,6 +32,87 @@ impl AppShell {
         }
     }
 
+    fn target_lang_name(&self) -> String {
+        let code = self.cfg.language.trim();
+        if code.is_empty() {
+            return String::new();
+        }
+        if let Some(lang) = self.ui_langs.iter().find(|l| l.code == code) {
+            if !lang.name.is_empty() {
+                return lang.name.clone();
+            }
+        }
+        match code {
+            "zh-Hans" => "简体中文".to_string(),
+            "zh-Hant" => "繁體中文".to_string(),
+            "en" => "English".to_string(),
+            _ => self
+                .langs
+                .iter()
+                .find(|l| l.name == code && !l.display_name.is_empty())
+                .map(|l| l.display_name.clone())
+                .unwrap_or_else(|| code.to_string()),
+        }
+    }
+
+    fn hero_kicker(&self) -> String {
+        let name = self.target_lang_name();
+        let base = i18n::t("main.heroKicker");
+        if name.is_empty() {
+            base
+        } else if i18n::current().starts_with("zh") {
+            format!("{name}{base}")
+        } else {
+            format!("{name} {base}")
+        }
+    }
+
+    fn switch_lang_label(&self, lang_code: &str) -> String {
+        let display = self
+            .langs
+            .iter()
+            .find(|l| l.name == lang_code && !l.display_name.is_empty())
+            .map(|l| l.display_name.clone())
+            .unwrap_or_else(|| self.target_lang_name());
+        if display.is_empty() {
+            i18n::t("main.langSwitchBtn")
+        } else if i18n::current().starts_with("zh") {
+            format!("切换到 {display}")
+        } else {
+            format!("Switch to {display}")
+        }
+    }
+
+    fn hero_switch_lang_btn(
+        &self,
+        p: &Palette,
+        d: &MainDerived,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Stateful<Div>> {
+        let lang_name = self
+            .langs
+            .iter()
+            .find(|l| !l.empty && !l.current && l.name == self.cfg.language)
+            .map(|l| l.name.clone())?;
+        let label = self.switch_lang_label(&lang_name);
+        Some(
+            widgets::button("hero-switch-lang")
+                .small()
+                .icon("globe")
+                .label(label)
+                .disabled(d.actions_disabled)
+                .render(p)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let n = lang_name.clone();
+                    this.run_if_game_closed(
+                        "gamerun.actionLanguage",
+                        Box::new(move |this, cx| this.switch_language(n.clone(), cx)),
+                        cx,
+                    );
+                })),
+        )
+    }
+
     pub(super) fn hero_actions(&self, p: &Palette, d: &MainDerived, cx: &mut Context<Self>) -> Div {
         let mut row = h_flex().gap(px(7.)).mt(px(1.));
         if d.offer_update {
@@ -269,7 +350,7 @@ impl AppShell {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(p.ink3)
-                                            .child(i18n::t("main.heroKicker")),
+                                            .child(self.hero_kicker()),
                                     ),
                             )
                             .child(
@@ -292,7 +373,11 @@ impl AppShell {
                                             .child(d.hero_title.clone()),
                                     ),
                             )
-                            .when(!d.is_latest, |el| el.child(self.version_pills(&p, &d))),
+                            .when(
+                                !d.is_latest
+                                    && self.state.current_version != self.state.latest_version,
+                                |el| el.child(self.version_pills(&p, &d)),
+                            ),
                     )
                     .child(self.hero_actions(&p, &d, cx)),
             );
@@ -300,18 +385,27 @@ impl AppShell {
         if d.show_progress {
             card = card.child(self.hero_progress(&p, &d));
         }
+        let switch_btn = self.hero_switch_lang_btn(&p, &d, cx);
         card.child(
             h_flex()
                 .w_full()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .mt(px(12.))
                 .pt(px(10.))
                 .border_t_1()
                 .border_color(p.line)
                 .text_color(p.ink3)
-                .child(widgets::icon("infoCircle", true, 12.).text_color(p.ink3))
-                .child(div().text_size(px(11.5)).child(d.hero_tip.clone())),
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(widgets::icon("infoCircle", true, 12.).text_color(p.ink3))
+                        .child(div().text_size(px(11.5)).child(d.hero_tip.clone())),
+                )
+                .when_some(switch_btn, |el, btn| el.child(btn)),
         )
     }
 
@@ -403,11 +497,11 @@ impl AppShell {
                             div()
                                 .text_size(px(11.))
                                 .font_weight(widgets::W800)
-                                .child(i18n::t("main.heroKicker")),
+                                .child(self.hero_kicker()),
                         ),
                 ))
                 .child(title_row);
-            if !d.is_latest {
+            if !d.is_latest && self.state.current_version != self.state.latest_version {
                 let arrow = if d.newer_pill { p.ink_sun } else { p.ink3 };
                 left = left.child(
                     h_flex()
@@ -449,13 +543,23 @@ impl AppShell {
         if d.show_progress {
             left = left.child(self.hero_progress(&p, &d));
         }
+        let switch_btn = self.hero_switch_lang_btn(&p, &d, cx);
         left = left.child(
             h_flex()
+                .w_full()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .text_color(p.ink2)
-                .child(widgets::icon("infoCircle", false, 12.).text_color(p.ink2))
-                .child(div().text_size(px(11.5)).child(d.hero_tip.clone())),
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(widgets::icon("infoCircle", false, 12.).text_color(p.ink2))
+                        .child(div().text_size(px(11.5)).child(d.hero_tip.clone())),
+                )
+                .when_some(switch_btn, |el, btn| el.child(btn)),
         );
 
         // 装饰栏：62px 图标块 + 贴纸徽章 + 7 积木

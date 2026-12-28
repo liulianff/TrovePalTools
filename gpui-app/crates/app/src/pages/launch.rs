@@ -111,14 +111,14 @@ impl AppShell {
                     .small()
                     .danger()
                     .icon("trash")
-                    .label("停止抓拍")
+                    .label(i18n::t("launch.diag.stopCapture"))
                     .render(p)
                     .on_click(cx.listener(|this, _, _, cx| this.launch_etw_stop(cx)))
             } else {
                 widgets::button("launch-etw-run")
                     .small()
                     .icon("spark")
-                    .label("实时抓拍启动过程")
+                    .label(i18n::t("launch.diag.runCapture"))
                     .render(p)
                     .on_click(cx.listener(|this, _, _, cx| this.launch_etw_capture_bg(cx)))
             })
@@ -127,13 +127,13 @@ impl AppShell {
                     .small()
                     .primary()
                     .icon("refresh")
-                    .label(if self.launch_diag_busy {
-                        "检测中..."
+                    .label(i18n::t(if self.launch_diag_busy {
+                        "launch.diag.running"
                     } else if report.is_some() {
-                        "重新检测"
+                        "launch.diag.recheck"
                     } else {
-                        "一键检测"
-                    })
+                        "launch.diag.check"
+                    }))
                     .busy(self.launch_diag_busy)
                     .disabled(self.launch_diag_busy)
                     .render(p)
@@ -144,11 +144,15 @@ impl AppShell {
                     p,
                     "launch-diag-copy",
                     "copy",
-                    "复制全部报告",
+                    i18n::t("launch.diag.copyAll"),
                     false,
                     move |this, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(txt.clone()));
-                        this.push_toast("已复制全部自检报告", crate::overlay::Tone::Success, cx);
+                        this.push_toast(
+                            i18n::t("launch.diag.copiedAll"),
+                            crate::overlay::Tone::Success,
+                            cx,
+                        );
                     },
                     cx,
                 ))
@@ -158,7 +162,7 @@ impl AppShell {
                     p,
                     "launch-diag-clear",
                     "trash",
-                    "清空自检与抓拍记录",
+                    i18n::t("launch.diag.clear"),
                     false,
                     |this, _, cx| this.launch_diag_clear(cx),
                     cx,
@@ -181,7 +185,7 @@ impl AppShell {
                             .min_w_0()
                             .text_size(px(11.5))
                             .text_color(p.ink3)
-                            .child("遇到点「游玩」没反应或反作弊报错时，先点「一键检测」；仍无法定位时，使用「实时抓拍启动过程」记录启动链路。"),
+                            .child(i18n::t("launch.diag.intro")),
                     )
                     .child(header_actions),
             )
@@ -200,11 +204,11 @@ impl AppShell {
                     })
                     .text_size(px(11.))
                     .text_color(if self.launch_etw_busy { p.sky } else { p.ink3 })
-                    .child(if self.launch_etw_busy {
-                        "正在记录中… 请现在切回 Glyph 点击「游玩」；游戏启动或失败退出后会自动停止，也可点右上角「停止抓拍」。"
+                    .child(i18n::t(if self.launch_etw_busy {
+                        "launch.diag.capturing"
                     } else {
-                        "抓拍步骤：① 点「实时抓拍启动过程」并允许管理员授权 → ② 切回 Glyph 点「游玩」 → ③ 自动停止后点「复制报告」发给开发者排查。"
-                    }),
+                        "launch.diag.steps"
+                    })),
             );
 
         if let Some(rep) = report {
@@ -268,7 +272,7 @@ impl AppShell {
                                     } else {
                                         p.warn
                                     })
-                                    .child(format!("建议：{hint}")),
+                                    .child(i18n::tf("launch.diag.hint", &[hint])),
                             )
                         }),
                 );
@@ -279,9 +283,15 @@ impl AppShell {
         if let Some(etw) = etw {
             let summary = match etw.error.as_deref() {
                 Some(err) => err.to_string(),
-                None => format!(
-                    "启动过程抓拍（{}，耗时 {}s，{}）：共 {} 条相关事件（系统总事件 {}）",
-                    etw.captured_at, etw.duration_secs, etw.stop_reason, etw.matched_events, etw.total_events
+                None => i18n::tf(
+                    "launch.diag.etwSummary",
+                    &[
+                        etw.captured_at.clone(),
+                        etw.duration_secs.to_string(),
+                        etw.stop_reason.clone(),
+                        etw.matched_events.to_string(),
+                        etw.total_events.to_string(),
+                    ],
                 ),
             };
             let etw_copy = etw.to_report_text();
@@ -317,15 +327,15 @@ impl AppShell {
                                     .small()
                                     .quiet()
                                     .label(if expanded {
-                                        "收起".to_string()
+                                        i18n::t("launch.diag.collapse")
                                     } else {
-                                        format!("展开 ({line_count})")
+                                        i18n::tf("launch.diag.expand", &[line_count.to_string()])
                                     })
-                                    .tip(if expanded {
-                                        "折叠抓拍明细"
+                                    .tip(i18n::t(if expanded {
+                                        "launch.diag.collapseTip"
                                     } else {
-                                        "展开抓拍明细（支持鼠标划选复制）"
-                                    })
+                                        "launch.diag.expandTip"
+                                    }))
                                     .render(p)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.launch_etw_expanded = !this.launch_etw_expanded;
@@ -340,18 +350,23 @@ impl AppShell {
                             p,
                             "launch-etw-copy",
                             "copy",
-                            "复制抓拍记录",
+                            i18n::t("launch.diag.copyCapture"),
                             false,
                             move |this, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(etw_copy.clone()));
-                                this.push_toast("已复制抓拍记录", crate::overlay::Tone::Success, cx);
+                                this.push_toast(
+                                    i18n::t("launch.diag.copiedCapture"),
+                                    crate::overlay::Tone::Success,
+                                    cx,
+                                );
                             },
                             cx,
                         )),
                 )
                 .when(!etw.conclusion.is_empty(), |el| {
                     let is_ok = etw.conclusion.contains("成功启动");
-                    let conclusion_copy = format!("结论：{}", etw.conclusion);
+                    let conclusion_copy =
+                        i18n::tf("launch.diag.conclusion", &[etw.conclusion.clone()]);
                     el.child(
                         h_flex()
                             .w_full()
@@ -385,12 +400,12 @@ impl AppShell {
                                     widgets::button("launch-verify-conclusion")
                                         .small()
                                         .icon("power")
-                                        .label(if self.launch_verify_busy {
-                                            "验证中..."
+                                        .label(i18n::t(if self.launch_verify_busy {
+                                            "launch.diag.verifying"
                                         } else {
-                                            "验证能否直接启动"
-                                        })
-                                        .tip("尝试直接启动 Trove_x64.exe（观察 5 秒后自动关闭），验证游戏本体是否完好")
+                                            "launch.diag.verify"
+                                        }))
+                                        .tip(i18n::t("launch.diag.verifyTip"))
                                         .busy(self.launch_verify_busy)
                                         .disabled(self.launch_verify_busy)
                                         .render(p)
@@ -472,23 +487,29 @@ impl AppShell {
                                     .text_size(px(11.5))
                                     .font_weight(widgets::W600)
                                     .text_color(if ver.trove_can_start { p.good } else { p.warn })
-                                    .child(format!(
-                                        "验证结果（{}）| Trove_x64.exe：{} | 近 24h 服务报错：{} 次 | 应用崩溃：{} 次",
-                                        ver.checked_at,
-                                        ver.trove_exit_info,
-                                        ver.service_errors.len(),
-                                        ver.app_crashes.len()
+                                    .child(i18n::tf(
+                                        "launch.diag.verifySummary",
+                                        &[
+                                            ver.checked_at.clone(),
+                                            ver.trove_exit_info.clone(),
+                                            ver.service_errors.len().to_string(),
+                                            ver.app_crashes.len().to_string(),
+                                        ],
                                     )),
                             )
                             .child(widgets::icon_button(
                                 p,
                                 "launch-verify-copy",
                                 "copy",
-                                "复制验证结果",
+                                i18n::t("launch.diag.copyVerify"),
                                 false,
                                 move |this, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(ver_copy.clone()));
-                                    this.push_toast("已复制验证结果", crate::overlay::Tone::Success, cx);
+                                    this.push_toast(
+                                        i18n::t("launch.diag.copiedVerify"),
+                                        crate::overlay::Tone::Success,
+                                        cx,
+                                    );
                                 },
                                 cx,
                             )),
@@ -502,7 +523,7 @@ impl AppShell {
             );
         }
 
-        self.settings_group(p, "infoCircle", "无法启动游戏自检".to_string(), body)
+        self.settings_group(p, "infoCircle", i18n::t("launch.diag.title"), body)
     }
 
     /// 账号注册与玩家社区入口（浏览器打开）。

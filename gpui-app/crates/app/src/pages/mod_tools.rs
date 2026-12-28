@@ -355,8 +355,27 @@ impl AppShell {
         }
     }
 
+    /// 已登录时把账号用户名自动填入空的作者输入框（不覆盖用户手动输入）。
+    pub(crate) fn fill_mod_tools_author(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(username) = self
+            .feedback
+            .session
+            .as_ref()
+            .map(|s| s.username.trim().to_string())
+            .filter(|u| !u.is_empty())
+        else {
+            return;
+        };
+        if self.mod_tools.author.read(cx).value().trim().is_empty() {
+            self.mod_tools
+                .author
+                .update(cx, |st, cx| st.set_value(username, window, cx));
+        }
+    }
+
     /// 进入模组工具页时自动填充基于游戏目录的默认路径（仅补空，不覆盖用户修改）。
     pub(crate) fn ensure_mod_tools_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_mod_tools_author(window, cx);
         if self.mod_tools.defaults_applied {
             return;
         }

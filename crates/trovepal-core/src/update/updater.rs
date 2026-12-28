@@ -236,6 +236,22 @@ impl Drop for TimedInnerGuard<'_> {
     }
 }
 
+/// 校验游戏目录中对应汉化语言包是否实际存在且非空。
+/// 当游戏目录尚未解析或语言为空时返回 `true`，不阻断「已是最新」判定。
+fn has_installed_language(game_dir: &str, language: &str) -> bool {
+    if game_dir.is_empty() || language.is_empty() {
+        return true;
+    }
+    if !game::installed_language_version(game_dir, language).is_empty() {
+        return true;
+    }
+    let dir = game::language_dir(game_dir, language);
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => entries.flatten().any(|e| !e.path().is_dir()),
+        Err(_) => false,
+    }
+}
+
 /// 从目标槽位读缓存检查结果(启动 / 切目标零后端调用)
 pub fn cached_state(cfg: &Config) -> State {
     let mut st = cached_state_without_dir(cfg);
@@ -245,6 +261,11 @@ pub fn cached_state(cfg: &Config) -> State {
             st.via = via;
             st.game_dir = dir;
         }
+    }
+    if st.phase == "uptodate" && !has_installed_language(&st.game_dir, &cfg.language) {
+        st.phase = "deferred".to_string();
+        st.text_key = "state.deferred".to_string();
+        st.text_args = Some(vec![st.latest_version.clone()]);
     }
     st
 }
@@ -905,10 +926,19 @@ impl Updater {
             return Outcome::new("deferred", msg);
         }
         if info.version == cfg.active_current_version() {
-            let d = format!("up-to-date: v{}", info.version);
-            write_status(&d);
-            self.set_state("uptodate", "state.uptodateShort", &[]);
-            return Outcome::new("uptodate", d);
+            if has_installed_language(&game_dir, &cfg.language) {
+                let d = format!("up-to-date: v{}", info.version);
+                write_status(&d);
+                self.set_state("uptodate", "state.uptodateShort", &[]);
+                return Outcome::new("uptodate", d);
+            }
+            diag::warn(
+                "update",
+                format!(
+                    "配置版本已是 v{}，但本地语言目录缺失或为空 target={} lang={} game_dir={}",
+                    info.version, cfg.active_target, cfg.language, game_dir
+                ),
+            );
         }
 
         // 2. 检测到新汉化 → 系统通知(同版本去重)
@@ -1619,5 +1649,27 @@ mod scheduling_tests {
         assert!(!is_due(Some(Duration::from_secs(3599)), hour));
         assert!(is_due(Some(hour), hour));
         assert!(is_due(Some(Duration::from_secs(7200)), hour));
+    }
+
+    #[test]
+    fn installed_language_presence_check() {
+        let root = std::env::temp_dir().join(format!("trovepal-lang-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lang_dir = root.join("languages").join("zh-Hans");
+        std::fs::create_dir_all(&root.join("languages").join("zh")).unwrap();
+        let root_str = root.to_string_lossy();
+
+        // 游戏目录未解析时不阻断判定
+        assert!(has_installed_language("", "zh-Hans"));
+        // 仅有游戏自带 zh，缺失 zh-Hans
+        assert!(!has_installed_language(&root_str, "zh-Hans"));
+        // 空的 zh-Hans 目录也不算已安装
+        std::fs::create_dir_all(&lang_dir).unwrap();
+        assert!(!has_installed_language(&root_str, "zh-Hans"));
+        // 含文件后视为存在
+        std::fs::write(lang_dir.join("dummy.tfa"), b"ok").unwrap();
+        assert!(has_installed_language(&root_str, "zh-Hans"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
