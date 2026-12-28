@@ -68,8 +68,25 @@ python -B third_party/trove-swfdec/tools/verify_doabc.py $export $output --anima
 全部通过后才发布输出。`build.json` 记录每份 SWC 的标签、输入文件哈希、外部依赖和
 大小写冲突。按标签产生的多份 SWC 和单目录标准回编应分开计数。
 
-在没有路径冲突和外部依赖时，工具同时使用 `-source-path` 和 `-include-sources`。
-目录或文件名因大小写折叠而冲突时，仅把本地源码列入 `-include-sources`，保持严格类型检查。
+同名类或大小写冲突时，输出目录中的 `sources` 会保留可再次编译的完整源码集。
+`compilerRoots` 列出每份 SWC 使用的本地源码根，`sourceBindings` 把原始标签内的磁盘路径
+映射到该实现的编译文件，两者都相对于输出目录。没有冲突时这两项为空。
+每个实现单独使用自己的全部根，同时传给 `-source-path` 和 `-include-sources`。
+例如在 PowerShell 中读取每份实现的根路径
+
+```powershell
+$builds = Get-Content -Raw (Join-Path $output 'build.json') | ConvertFrom-Json
+foreach ($build in $builds) {
+    $roots = @($build.compilerRoots | ForEach-Object { Join-Path $output $_ })
+    if ($roots.Count) {
+        $paths = $roots -join ','
+        Write-Output "$($build.output) -source-path=$paths -include-sources=$paths"
+    }
+}
+```
+
+同一实现的多个根仍编译成一份 SWC，与单根构建、按标签分离构建分别统计。
+SDK 资源和 AVM2 临时链接视图不会写入这些可编辑源码。
 可用 `--source-path` 指定真实的依赖目录，或用 `--external-swc` 提供外部库。
 
 ## 为完整源码集提供 SDK 与依赖
@@ -91,8 +108,9 @@ FD 对 Player 库缺少的 System 公开静态方法保留运行时查找。直�
 ## 大小写冲突和嵌入类的回编
 
 在 Windows 上，`XpMeter.as` 和 `xpMeter.as` 会占用同一路径。导出器保留两个类名，为后一个
-文件分配数字后缀。两个包名仅大小写不同时，目录也可能合并。此时对每个根单独使用
-`-include-sources`，不要再把该根加入 `-source-path`。后者会让 Compc 按磁盘路径校验类名和包名。
+文件分配数字后缀。两个包名仅大小写不同时，目录也可能合并。编译工具按公开声明还原
+文件名和包目录，逐层比较路径拼写，将大小写冲突的文件分到不同根。原始导出保持不变。
+Compc 在每个根内检查文件名与类名、目录与包名。完全相同的公开定义需要按 DoABC 分开编译。
 `third_party/trove-swfdec/tools/verify_compc.py` 会根据声明检测这两类冲突，并核对 SWC 中的
 区分大小写的定义。依赖目录仍可通过 `--source-path` 传入，外部库用可重复的 `--external-swc`。
 

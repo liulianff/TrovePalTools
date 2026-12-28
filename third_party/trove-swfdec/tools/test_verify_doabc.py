@@ -77,7 +77,35 @@ class DoAbcTests(unittest.TestCase):
         with patch("verify_doabc.subprocess.run", side_effect=run):
             build(self.source, self.out, self.base)
         self.assertEqual(compiled, ["// tag 1", "// tag 3"])
-        self.assertEqual([v["tagIndex"] for v in json.loads((self.out / "build.json").read_text())], [1, 3])
+        reports = json.loads((self.out / "build.json").read_text())
+        self.assertEqual([v["tagIndex"] for v in reports], [1, 3])
+        for row in reports:
+            tag = row["tagIndex"]
+            root, = row["compilerRoots"]
+            self.assertEqual(set(row["sourceBindings"]), set(row["sources"]))
+            self.assertEqual((self.out / root / "p/A.as").read_text(), f"// tag {tag}")
+            self.assertEqual((self.out / root / "Common.as").read_text(), "// tag 2")
+            self.assertTrue((self.out / root / "p/empty").is_dir())
+            self.assertEqual(row["sourceBindings"][f"doabc/{tag:06}/src/p/A.as"], root + "/p/A.as")
+
+    def test_both_variants_can_contain_a_folded_package_and_class(self):
+        self.manifest["roots"][1]["files"] = ["UI/Main.as", "UI/Other.as", "A.as", "a_2.as"]
+        folder = self.source / self.manifest["roots"][1]["sourceRoot"]
+        (folder / "Common.as").unlink()
+        (folder / "UI").mkdir()
+        for path, pkg, name in [("UI/Main.as", "UI", "Main"), ("UI/Other.as", "ui", "Other"),
+                                ("A.as", "", "A"), ("a_2.as", "", "a")]:
+            (folder / path).write_text(f"package {pkg}\n{{\n   public class {name} {{}}\n}}")
+        self.save()
+        with patch("verify_doabc.subprocess.run"):
+            build(self.source, self.out, self.base)
+        for row in json.loads((self.out / "build.json").read_text()):
+            self.assertEqual(len(row["compilerRoots"]), 2)
+            self.assertEqual(len(row["sourceBindings"]), 5)
+            for original, disk in row["sourceBindings"].items():
+                self.assertEqual((self.source / original).read_bytes(), (self.out / disk).read_bytes())
+            self.assertTrue(any(p.endswith("/ui/Other.as") for p in row["sourceBindings"].values()))
+            self.assertTrue(any(p.endswith("/a.as") for p in row["sourceBindings"].values()))
 
     def test_failure_does_not_publish_first_variant(self):
         with patch("verify_doabc.subprocess.run", side_effect=[None, OSError("failure")]):

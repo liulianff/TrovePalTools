@@ -8,7 +8,7 @@ import unittest
 
 import zipfile
 
-from verify_compc import avm2_inputs, layout_definitions, check_assets, flex_inputs
+from verify_compc import avm2_inputs, layout_definitions, indexed_sources, check_assets, flex_inputs
 
 
 class LayoutTests(unittest.TestCase):
@@ -52,6 +52,35 @@ class LayoutTests(unittest.TestCase):
                 target.parent.mkdir(exist_ok=True)
                 target.write_text(f"package {pkg}\n{{\n   public dynamic class {name} {{}}\n}}")
             self.assertEqual(layout_definitions(root), ({"Gauge", "gauge", "ui:Foo"}, set(), {"Gauge", "gauge", "ui:Foo", "UI:Bar"}))
+
+    def test_indexed_roots_split_folded_prefixes_without_editing_files(self):
+        with TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "src"
+            (tree / "UI/Views").mkdir(parents=True)
+            (tree / "fl/stage/util").mkdir(parents=True)
+            original = {
+                "Gauge.as": ("", "Gauge"), "gauge_2.as": ("", "gauge"),
+                "UI/Views/A.as": ("UI.Views", "A"), "UI/B.as": ("ui", "B"),
+            }
+            for path, (pkg, name) in original.items():
+                (tree / path).write_text(f"package {pkg}\n{{\n   public class {name} {{}}\n}}")
+            out = Path(tmp) / "roots"
+            roots, files = indexed_sources(tree, out)
+            self.assertEqual(len(roots), 2)
+            for path, (pkg, name) in original.items():
+                unit = files[Path(path)]
+                self.assertEqual(unit.parts[1:], (*(pkg.split(".") if pkg else []), name + ".as"))
+                self.assertEqual((out / unit).read_bytes(), (tree / path).read_bytes())
+            self.assertTrue(any((r / "fl/stage/util").is_dir() for r in roots))
+
+    def test_exact_duplicate_cannot_be_fixed_by_changing_filename(self):
+        with TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "src"
+            tree.mkdir()
+            for path in ("Foo.as", "Foo_2.as"):
+                (tree / path).write_text("package\n{\n   public class Foo {}\n}")
+            with self.assertRaisesRegex(ValueError, "duplicate public definition"):
+                indexed_sources(tree, Path(tmp) / "roots")
 
     def test_embedded_alias_requires_a_catalog_entry_without_changing_lookup(self):
         with TemporaryDirectory() as tmp:

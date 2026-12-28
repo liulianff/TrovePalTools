@@ -4,20 +4,13 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
-import ntpath
 from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
 import sys
 import tempfile
 
-from verify_compc import layout_definitions
-
-
-def reserved(part):
-    if hasattr(ntpath, "isreserved"):
-        return ntpath.isreserved(part)
-    return PureWindowsPath(part).is_reserved()
+from verify_compc import indexed_sources, layout_definitions, reserved
 
 
 def relative(name):
@@ -97,6 +90,7 @@ def build(source, output, animate, dependency=None, external=(), *,
             for package in packages:
                 (tree / relative(package)).mkdir(parents=True, exist_ok=True)
             hashes = {}
+            inputs = {}
             for label, original in files.items():
                 dest = tree / relative(label)
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -108,7 +102,9 @@ def build(source, output, animate, dependency=None, external=(), *,
                         raise ValueError(f"ambiguous staging path {dest}")
                 data = original.read_bytes()
                 dest.write_bytes(data)
-                hashes[original.relative_to(source).as_posix()] = hashlib.sha256(data).hexdigest()
+                origin = original.relative_to(source).as_posix()
+                hashes[origin] = hashlib.sha256(data).hexdigest()
+                inputs[origin] = dest.relative_to(tree)
             case, _, declared = layout_definitions(tree)
             swc = result / (name + ".swc")
             cmd = [sys.executable, "-B", Path(__file__).with_name("verify_compc.py"),
@@ -133,12 +129,33 @@ def build(source, output, animate, dependency=None, external=(), *,
             for symbol in require_dep:
                 cmd.extend(["--require-dep", symbol])
             # flex_inputs builds its own source path after staging SDK icons.
-            if dependency or (not case and not flex_sdk):
+            if dependency or not flex_sdk:
                 cmd.extend(["--source-path", dependency or tree])
             for library in external:
                 cmd.extend(["--external-swc", library])
             subprocess.run(cmd, check=True)
+            # Publish the exact editable source sets for collision cases.
+            # Each manifest input maps to one path in this variant, including
+            # shared sources and files renamed by the exporter on Windows.
+            compiler_roots = []
+            bindings = {}
+            if case or tag is not None:
+                project = result / "sources" / name
+                if case:
+                    roots, paths = indexed_sources(tree, project)
+                else:
+                    project.mkdir(parents=True)
+                    roots = [project / "0"]
+                    tree.rename(roots[0])
+                    paths = {disk: Path("0") / disk for disk in inputs.values()}
+                compiler_roots = [p.relative_to(result).as_posix() for p in roots]
+                for origin, disk in inputs.items():
+                    unit = project / paths[disk]
+                    if hashlib.sha256(unit.read_bytes()).hexdigest() != hashes[origin]:
+                        raise ValueError(f"source changed during staging: {origin}")
+                    bindings[origin] = unit.relative_to(result).as_posix()
             report.append(dict(tagIndex=tag, output=swc.name, sources=hashes, packageDirs=packages,
+                               compilerRoots=compiler_roots, sourceBindings=bindings,
                                publicDefinitions=sorted(declared), caseFolded=bool(case),
                                dependency=str(dependency) if dependency else None,
                                external=list(map(str, external)), requiredDependencies=list(require_dep),

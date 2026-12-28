@@ -1,7 +1,8 @@
 """Compile all exported AS3 with Animate Compc and verify the resulting SWC."""
 
 import argparse
-from pathlib import Path
+import ntpath
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -68,29 +69,95 @@ def flex_inputs(source, sdk, locale, work, assets):
     return source, options
 
 
+# Match the public unit, not a file-private helper after the package.
+_PACKAGE = re.compile(r"^package(?:[ \t]+([\w$.]+))?\s*\{", re.M)
+_DECLARATION = re.compile(
+    r"^[ \t]*public\s+(?:(?:dynamic|final)\s+)*(?:class|interface)\s+([\w$]+)(?=[\s{])",
+    re.M)
+
+
+def public_unit(text):
+    pkg = _PACKAGE.search(text)
+    cls = pkg and _DECLARATION.search(text, pkg.end())
+    if cls:
+        return pkg[1] or "", cls[1]
+
+
+def reserved(part):
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()
+
+
+def indexed_sources(source, destination):
+    """Recreate exact package paths without requiring a case-sensitive volume."""
+    spellings = []
+    roots = []
+    files = {}
+    definitions = {}
+
+    def place(path):
+        # Check every directory prefix, even for files with different basenames.
+        prefixes = [path.parts[:i] for i in range(1, len(path.parts) + 1)]
+        keys = [tuple(s.casefold() for s in p) for p in prefixes]
+        for index, names in enumerate(spellings):
+            if all(names.get(k, p) == p for k, p in zip(keys, prefixes)):
+                break
+        else:
+            index = len(roots)
+            names = {}
+            spellings.append(names)
+            roots.append(destination / str(index))
+        names.update(zip(keys, prefixes))
+        return roots[index] / path
+
+    for src in sorted(source.rglob("*"), key=lambda p: p.relative_to(source).as_posix()):
+        if src.is_symlink() or not src.resolve().is_relative_to(source.resolve()):
+            raise ValueError(f"unsafe source entry: {src}")
+        disk = src.relative_to(source)
+        if src.is_dir():
+            if not any(src.iterdir()):
+                place(disk).mkdir(parents=True, exist_ok=True)
+            continue
+        path = disk
+        if src.suffix == ".as":
+            unit = public_unit(src.read_text(encoding="utf-8-sig"))
+            if unit:
+                package, name = unit
+                if unit in definitions:
+                    raise ValueError(f"duplicate public definition {unit}: {definitions[unit]}, {disk}; "
+                                     "use separate DoABC variants")
+                definitions[unit] = disk
+                parts = package.split(".") if package else []
+                if any(not p or reserved(p) for p in [*parts, name]):
+                    raise ValueError(f"invalid compiler path for {unit}")
+                path = Path(*parts, name + ".as")
+        target = place(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            raise ValueError(f"duplicate compiler path: {path}")
+        shutil.copyfile(src, target)
+        if src.suffix == ".as":
+            files[disk] = target.relative_to(destination)
+    return roots, files
+
+
 def layout_definitions(source):
     """Verify case-sensitive symbols even when the host merged their paths."""
     symbols = {}
     required = set()
     embedded = set()
-    package = re.compile(r"^package(?:[ \t]+([\w$.]+))?\s*\{", re.M)
-    declaration = re.compile(
-        r"^[ \t]*public\s+(?:(?:dynamic|final)\s+)*(?:class|interface)\s+([\w$]+)(?=[\s{])",
-        re.M)
     for path in source.rglob("*.as"):
         text = path.read_text(encoding="utf-8-sig")
-        pkg = package.search(text)
-        if not pkg:
+        unit = public_unit(text)
+        if not unit:
             continue
-        cls = declaration.search(text, pkg.end())
-        if not cls:
-            continue
-        name = cls[1]
-        namespace = pkg[1] or ""
+        namespace, name = unit
         symbol = f"{namespace}:{name}" if namespace else name
         disk = path.relative_to(source)
         directory = ".".join(disk.parts[:-1])
-        if directory != namespace and directory.casefold() == namespace.casefold():
+        if ((directory != namespace and directory.casefold() == namespace.casefold())
+                or (disk.stem != name and re.fullmatch(re.escape(name) + r"(?:_\d+)?", disk.stem, re.I))):
             required.add(symbol)
         key = symbol.casefold()
         previous = symbols.setdefault(key, symbol)
@@ -260,29 +327,38 @@ def main():
     args.extend(f"-external-library-path+={p.resolve()}" for p in opts.external_swc)
     assets = {}
     with tempfile.TemporaryDirectory(prefix="compc-") as work:
+        flags = []
+        dependency = opts.source_path.resolve() if opts.source_path else None
+        index_local = bool(case_sensitive or opts.flex_sdk or dependency == source)
         if opts.flex_sdk:
             try:
                 source, flags = flex_inputs(source, opts.flex_sdk.resolve(),
                                            opts.locale or "en_US", Path(work), assets)
             except (ValueError, OSError) as exc:
                 parser.error(str(exc))
-            # Compc checks package and filename against -source-path even
-            # for explicitly included sources. Keep the dependency and
-            # resource roots, but avoid indexing a case-folded tree twice.
-            if case_sensitive:
-                flags.remove(f"-source-path={source}")
-            args.extend(flags)
-        if opts.source_path:
-            op = "+=" if opts.flex_sdk and any(s.startswith("-source-path") for s in flags) else "="
-            args.append(f"-source-path{op}{opts.source_path.resolve()}")
+            # Keep SDK resource paths. Select the local roots after all
+            # temporary source transformations have been applied.
+            flags.remove(f"-source-path={source}")
         compiled = output
         if opts.link_avm2:
-            original = source
-            source, sites = avm2_inputs(original, Path(work), opts.late_type, strict=not opts.late_binding,
+            source, sites = avm2_inputs(source, Path(work), opts.late_type, strict=not opts.late_binding,
                                         preserve=opts.preserve_method)
-            args = [f"-source-path={source}" if arg == f"-source-path={original}" else arg for arg in args]
             compiled = Path(work) / "compiled.swc"
-        args.extend([f"-include-sources={source}", f"-output={compiled}"])
+        include = str(source)
+        if case_sensitive:
+            try:
+                roots, _ = indexed_sources(source, Path(work) / "indexed")
+            except ValueError as exc:
+                parser.error(str(exc))
+            include = ",".join(map(str, roots))
+            print(f"Indexed {len(roots)} case-preserving source roots")
+        if index_local:
+            args.append("-source-path=" + include)
+        args.extend(flags)
+        if dependency and dependency != opts.source.resolve():
+            op = "+=" if index_local else "="
+            args.append(f"-source-path{op}{dependency}")
+        args.extend([f"-include-sources={include}", f"-output={compiled}"])
         output.parent.mkdir(parents=True, exist_ok=True)
         status = subprocess.run(args).returncode
         if not status and opts.link_avm2:
@@ -311,7 +387,8 @@ def main():
         sys.exit("empty SWC catalog")
     # An external SWC can silently suppress a local class with the same
     # QName. Require each local public class to remain in the output.
-    expected = declared if opts.check_all or opts.link_avm2 or opts.external_swc or opts.late_binding or opts.airglobal else case_sensitive
+    expected = declared if (opts.check_all or case_sensitive or opts.link_avm2
+                            or opts.external_swc or opts.late_binding or opts.airglobal) else set()
     missing = (expected | embedded | set(opts.require_def)) - definitions
     if missing:
         sys.exit(f"missing SWC definitions {sorted(missing)}")
