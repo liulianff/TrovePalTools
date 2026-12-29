@@ -508,6 +508,18 @@ impl AppShell {
                 };
                 el
             })
+            .child({
+                let n_ins = name.clone();
+                widgets::button("mod-strip-inspect")
+                    .small()
+                    .icon("box")
+                    .label(i18n::t("mods.inspectMod"))
+                    .disabled(busy)
+                    .render(p)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_mod_inspect(&n_ins, window, cx)
+                    }))
+            })
             .when(has_update, |el| {
                 let mod_name = m.file_name.clone();
                 el.child(

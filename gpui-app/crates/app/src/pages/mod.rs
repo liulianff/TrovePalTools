@@ -34,6 +34,25 @@ pub(crate) fn page_header(
 
 pub(crate) use crate::shared_ui::page_header_with_actions;
 
+/// 用系统文件管理器打开指定目录（Windows 下走 `explorer.exe`）。
+pub(crate) fn open_dir_in_explorer(dir: &str) {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let normalized = trimmed.replace('/', "\\");
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&normalized)
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    }
+}
+
 /// 取文案；键不存在时回落到给定文本（`i18n::t` 缺键会原样返回键名）。
 pub(crate) fn t_or(key: &str, fallback: &str) -> String {
     let v = i18n::t(key);

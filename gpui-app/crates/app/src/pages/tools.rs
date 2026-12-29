@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
@@ -14,7 +15,7 @@ use gpui_kit::{
 use trovepal_core::{dialog, game_tfa, i18n};
 
 use crate::overlay::Tone;
-use crate::pages::{page_header, page_scrollbar, stagger};
+use crate::pages::{open_dir_in_explorer, page_header, page_scrollbar, stagger};
 use crate::shell::AppShell;
 use crate::theme::Palette;
 use crate::widgets::{self, BtnKind};
@@ -23,6 +24,7 @@ pub(crate) struct ToolsUiState {
     pub busy: bool,
     pub warnings: Vec<String>,
     pub last_output_dir: Option<String>,
+    pub last_unpack_dir: Option<String>,
     defaults_applied: bool,
 
     // TFA 解包 / 打包
@@ -50,6 +52,7 @@ impl ToolsUiState {
             busy: false,
             warnings: Vec::new(),
             last_output_dir: None,
+            last_unpack_dir: None,
             defaults_applied: false,
 
             tfa_unpack_src: mk(i18n::t("tools.tfaSourcePh"), "", window, cx),
@@ -241,16 +244,28 @@ impl AppShell {
                         vec![self.pick_folder_btn(p, "tfa-unpack-out-btn", busy, unpack_out.clone(), cx)],
                     ))
                     .child(
-                        h_flex().justify_end().child(
-                            widgets::button("tfa-unpack-run")
-                                .label(i18n::t(if busy { "tools.running" } else { "tools.unpack" }))
-                                .icon("download")
-                                .kind(BtnKind::Primary)
-                                .busy(busy)
-                                .disabled(busy)
-                                .render(p)
-                                .on_click(cx.listener(|this, _, _, cx| this.run_tfa_unpack(cx))),
-                        ),
+                        h_flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .when_some(self.tools.last_unpack_dir.clone(), |el, dir| {
+                                el.child(
+                                    widgets::button("tfa-unpack-open-dir")
+                                        .label(i18n::t("tools.openOutput"))
+                                        .icon("folder")
+                                        .render(p)
+                                        .on_click(move |_, _, _| open_dir_in_explorer(&dir)),
+                                )
+                            })
+                            .child(
+                                widgets::button("tfa-unpack-run")
+                                    .label(i18n::t(if busy { "tools.running" } else { "tools.unpack" }))
+                                    .icon("download")
+                                    .kind(BtnKind::Primary)
+                                    .busy(busy)
+                                    .disabled(busy)
+                                    .render(p)
+                                    .on_click(cx.listener(|this, _, _, cx| this.run_tfa_unpack(cx))),
+                            ),
                     ),
             )
             .child(
@@ -334,42 +349,6 @@ impl AppShell {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pick_file_btn(
-        &self,
-        p: &Palette,
-        id: &'static str,
-        busy: bool,
-        target: Entity<InputState>,
-        filter_name: &'static str,
-        filter_pat: &'static str,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        widgets::button(id)
-            .label(i18n::t("tools.browseFile"))
-            .icon("folder")
-            .small()
-            .disabled(busy)
-            .render(p)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                let title = i18n::t("tools.browseFile");
-                let target = target.clone();
-                let task = cx.spawn_in(window, async move |_, cx| {
-                    let picked = cx
-                        .background_executor()
-                        .spawn(async move { dialog::open_file(&title, &[(filter_name, filter_pat)]) })
-                        .await;
-                    if let Ok(Some(path)) = picked {
-                        let _ = cx.update(|window, cx| {
-                            target.update(cx, |s, cx| s.set_value(path, window, cx));
-                        });
-                    }
-                });
-                this.push_task(task);
-            }))
-            .into_any_element()
-    }
-
     fn tools_set_error(&mut self, msg: String, cx: &mut Context<Self>) {
         self.tools.busy = false;
         self.tools.warnings.clear();
@@ -414,7 +393,9 @@ impl AppShell {
                         );
                         let tone = if sum.warnings.is_empty() { Tone::Success } else { Tone::Warn };
                         this.tools.warnings = sum.warnings;
-                        this.tools.last_output_dir = Some(out_dir);
+                        this.tools.last_unpack_dir = Some(out_dir.clone());
+                        this.tools.last_output_dir = Some(out_dir.clone());
+                        open_dir_in_explorer(&out_dir);
                         this.push_toast(msg, tone, cx);
                     }
                     Err(e) => this.tools_set_error(e, cx),
@@ -473,7 +454,9 @@ impl AppShell {
                         );
                         let tone = if sum.warnings.is_empty() { Tone::Success } else { Tone::Warn };
                         this.tools.warnings = sum.warnings;
-                        this.tools.last_output_dir = Some(out_dir);
+                        this.tools.last_unpack_dir = Some(out_dir.clone());
+                        this.tools.last_output_dir = Some(out_dir.clone());
+                        open_dir_in_explorer(&out_dir);
                         this.push_toast(msg, tone, cx);
                     }
                     Err(e) => this.tools_set_error(e, cx),

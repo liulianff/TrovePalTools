@@ -1,30 +1,35 @@
-//! 模组工具页：参考 TroveToolsAvalonia `TroveModToolsView.axaml` 布局。
+//! 模组工具页：桌面级紧凑双模式工作区（「模组打包」与「模组解析 / 解包」）。
 //!
-//! - 两个标签页：「模组打包」（默认）与「模组解包」
-//! - 打包页采用左右双栏：左侧预览图卡片（`+` 按钮选择并实时预览），右侧模组名称/作者/版本/标签/描述
-//! - 下方为「待打包文件列表」，支持直接拖入文件或文件夹、添加/移除/清空，无需先建源目录
-//! - 输出路径默认自动填充当前已配置的游戏目录（若已手动修改则保留用户值）
+//! - 顶部标题栏右侧直接集成模式切换，页面占满可视高度、内部虚拟列表独立滚动
+//! - 「模组打包」：上方左预览图 + 右元信息表，下方 `v_virtual_list` 待打包文件列表 + 底部输出栏
+//! - 「模组解析 / 解包」：实时解析 `.tmod` 头部与内嵌预览图，展示元信息与可搜索包内文件清单，
+//!   支持从「模组管理」一键跳转直达解析并解包
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::gpui::RenderImage;
+use gpui_kit::base::{VirtualListScrollHandle, h_flex, v_flex, v_virtual_list};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::gpui::{RenderImage, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
-    div, img, px,
+    AppContext as _, Context, Div, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, Window, div, img, px,
 };
 use trovepal_core::{dialog, i18n, tmod};
 
 use crate::overlay::Tone;
-use crate::pages::{page_header, page_scrollbar, stagger};
+use crate::pages::{open_dir_in_explorer, page_header_with_actions, stagger};
 use crate::shell::AppShell;
 use crate::theme::Palette;
 use crate::widgets::{self, BtnKind, seg_opt};
+
+const PACK_ROW_H: f32 = 34.;
+const INSPECT_ROW_H: f32 = 32.;
+const SCROLL_STRIP_W: f32 = 14.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ModToolsTab {
@@ -56,15 +61,33 @@ pub(crate) struct ModPackFile {
     pub size: u64,
 }
 
+/// 已解析的 `.tmod` 快照（供解析/解包页实时预览）。
+#[derive(Clone)]
+pub(crate) struct InspectedMod {
+    pub file_name: String,
+    pub file_bytes: u64,
+    pub version: u16,
+    pub title: String,
+    pub author: String,
+    pub game_version: String,
+    pub tags: Vec<String>,
+    pub notes: String,
+    pub preview: Option<Arc<RenderImage>>,
+    pub files: Vec<tmod::FileInfo>,
+    pub total_uncompressed: u64,
+}
+
 pub(crate) struct ModToolsUiState {
     pub tab: ModToolsTab,
     pub busy: bool,
     pub warnings: Vec<String>,
     pub last_output_dir: Option<String>,
+    pub last_unpack_dir: Option<String>,
     defaults_applied: bool,
 
     // 打包
     pub pack_files: Vec<ModPackFile>,
+    pub pack_scroll: VirtualListScrollHandle,
     pub pack_out: Entity<InputState>,
     pub name: Entity<InputState>,
     pub author: Entity<InputState>,
@@ -75,11 +98,16 @@ pub(crate) struct ModToolsUiState {
     pub preview_file: Option<PathBuf>,
     pub preview_image: Option<Arc<RenderImage>>,
 
-    // 解包
+    // 解析 / 解包
     pub unpack_src: Entity<InputState>,
     pub unpack_out: Entity<InputState>,
+    pub inspect_filter: Entity<InputState>,
+    pub inspect_scroll: VirtualListScrollHandle,
+    pub inspected: Option<InspectedMod>,
+    pub inspecting: bool,
     pub create_override: bool,
     pub create_yaml: bool,
+    _subs: Vec<Subscription>,
 }
 
 impl ModToolsUiState {
@@ -87,14 +115,22 @@ impl ModToolsUiState {
         let mk = |ph: String, window: &mut Window, cx: &mut Context<AppShell>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(ph))
         };
+        let inspect_filter = mk(i18n::t("modtools.fileFilterPh"), window, cx);
+        let s1 = cx.subscribe_in(&inspect_filter, window, |_, _, ev, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         Self {
             tab: ModToolsTab::Pack,
             busy: false,
             warnings: Vec::new(),
             last_output_dir: None,
+            last_unpack_dir: None,
             defaults_applied: false,
 
             pack_files: Vec::new(),
+            pack_scroll: VirtualListScrollHandle::new(),
             pack_out: mk(i18n::t("tools.tmodOutPh"), window, cx),
             name: mk(i18n::t("tools.tmodName"), window, cx),
             author: mk(i18n::t("tools.tmodAuthor"), window, cx),
@@ -107,17 +143,19 @@ impl ModToolsUiState {
 
             unpack_src: mk(i18n::t("tools.tmodFilePh"), window, cx),
             unpack_out: mk(i18n::t("tools.tmodOutPh"), window, cx),
+            inspect_filter,
+            inspect_scroll: VirtualListScrollHandle::new(),
+            inspected: None,
+            inspecting: false,
             create_override: true,
             create_yaml: true,
+            _subs: vec![s1],
         }
     }
 }
 
 fn card(p: &Palette) -> Div {
     let mut c = v_flex()
-        .w_full()
-        .gap(px(12.))
-        .p(px(16.))
         .rounded(p.radius())
         .bg(p.panel)
         .border_1()
@@ -134,15 +172,40 @@ fn card(p: &Palette) -> Div {
 fn group_box(p: &Palette, label: String, child: impl IntoElement) -> Div {
     v_flex()
         .w_full()
-        .gap(px(6.))
+        .gap(px(5.))
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(11.5))
                 .font_weight(widgets::W600)
                 .text_color(p.ink2)
                 .child(label),
         )
         .child(child)
+}
+
+fn meta_kv(p: &Palette, k: String, v: String) -> Div {
+    h_flex()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.5))
+                .text_color(p.ink3)
+                .child(k),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_right()
+                .text_size(px(12.))
+                .font_weight(widgets::W550)
+                .text_color(p.ink)
+                .child(v),
+        )
 }
 
 fn fmt_bytes(bytes: u64) -> String {
@@ -162,6 +225,20 @@ fn normalize_trove_path(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join("/")
         .to_lowercase()
+}
+
+fn is_image_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif"
+                )
+            })
+            .unwrap_or(false)
 }
 
 fn collect_dropped_dir(root: &Path, dir: &Path, out: &mut Vec<ModPackFile>) {
@@ -298,7 +375,6 @@ fn collect_override_subtree(
             continue;
         };
         if ft.is_dir() {
-            // 仅继续进入 manifest.txt 中存在的官方子目录，跳过用户自建目录（如 ui/override/地图）
             if let Ok(rel) = p.strip_prefix(game_dir) {
                 let stripped = normalize_trove_path(&rel.to_string_lossy());
                 if official_dirs.contains(&stripped) {
@@ -323,6 +399,64 @@ fn collect_override_subtree(
             }
         }
     }
+}
+
+fn inspect_tmod_sync(path: &Path) -> Result<InspectedMod, String> {
+    if !path.is_file() {
+        return Err(format!("文件不存在: {}", path.display()));
+    }
+    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let header = tmod::read_header(path)?;
+    let preview = tmod::preview_bytes(path)
+        .ok()
+        .and_then(|bytes| crate::thumbs::decode_preview(&bytes, 280., 160.))
+        .map(|(img, _, _)| img);
+
+    let file_name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let prop = |k: &str| {
+        header
+            .properties
+            .get(k)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
+    let title = {
+        let t = prop(tmod::TITLE_KEY);
+        if t.is_empty() {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        } else {
+            t
+        }
+    };
+    let tags = prop(tmod::TAGS_KEY)
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let total_uncompressed = header.files.iter().map(|f| u64::from(f.length)).sum();
+    let mut files = header.files;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    Ok(InspectedMod {
+        file_name,
+        file_bytes,
+        version: header.version,
+        title,
+        author: prop(tmod::AUTHOR_KEY),
+        game_version: prop(tmod::GAME_VERSION_KEY),
+        tags,
+        notes: prop(tmod::NOTES_KEY),
+        preview,
+        files,
+        total_uncompressed,
+    })
 }
 
 impl AppShell {
@@ -390,25 +524,6 @@ impl AppShell {
         Self::fill_if_empty(&po, &mods_dir, window, cx);
         Self::fill_if_empty(&uo, &unpack_out, window, cx);
 
-        // 如果 mods 目录下有首个 .tmod 文件，默认选中它方便直接体验解包
-        let us = self.mod_tools.unpack_src.clone();
-        if us.read(cx).value().trim().is_empty() && mods_dir.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(&mods_dir) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("tmod"))
-                            .unwrap_or(false)
-                    {
-                        let s = p.to_string_lossy().to_string();
-                        us.update(cx, |st, cx| st.set_value(&s, window, cx));
-                        break;
-                    }
-                }
-            }
-        }
         // 自动从 Trove.cfg (LastModVersion) / manifest.txt 获取游戏模组版本
         let gv = self.mod_tools.game_ver.clone();
         if gv.read(cx).value().trim().is_empty() {
@@ -417,6 +532,69 @@ impl AppShell {
             }
         }
         self.mod_tools.defaults_applied = true;
+    }
+
+    /// 从「模组管理」一键跳转到「模组工具 → 模组解析 / 解包」并立即解析该 `.tmod`。
+    pub(crate) fn open_mod_inspect_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_mod_tools_defaults(window, cx);
+        self.mod_tools.tab = ModToolsTab::Unpack;
+        let path_str = path.to_string_lossy().to_string();
+        self.mod_tools
+            .unpack_src
+            .update(cx, |st, cx| st.set_value(&path_str, window, cx));
+        self.mod_tools
+            .inspect_filter
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.switch_page(crate::shell::Page::ModTools, cx);
+        self.run_mod_tools_inspect(cx);
+    }
+
+    /// 立即在后台解析 `unpack_src` 指向的 `.tmod`（预览图 + 元数据 + 文件清单）。
+    pub(crate) fn run_mod_tools_inspect(&mut self, cx: &mut Context<Self>) {
+        if self.mod_tools.inspecting {
+            return;
+        }
+        let src = self.mod_tools.unpack_src.read(cx).value().trim().to_string();
+        if src.is_empty() {
+            self.push_toast(i18n::t("modtools.inspectEmpty"), Tone::Warn, cx);
+            return;
+        }
+        self.mod_tools.inspecting = true;
+        cx.notify();
+
+        let task = cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { inspect_tmod_sync(&PathBuf::from(src)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.mod_tools.inspecting = false;
+                match res {
+                    Ok(info) => {
+                        let msg = i18n::tf(
+                            "modtools.parsedToast",
+                            &[info.title.clone(), info.files.len().to_string()],
+                        );
+                        this.mod_tools.inspected = Some(info);
+                        this.mod_tools
+                            .inspect_scroll
+                            .set_offset(gpui_kit::point(px(0.), px(0.)));
+                        this.push_toast(msg, Tone::Success, cx);
+                    }
+                    Err(e) => {
+                        this.mod_tools.inspected = None;
+                        this.push_toast(e, Tone::Danger, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.push_task(task);
     }
 
     fn mod_tools_scan_overrides(&mut self, cx: &mut Context<Self>) {
@@ -453,6 +631,28 @@ impl AppShell {
             self.push_toast(msg, Tone::Warn, cx);
         }
         cx.notify();
+    }
+
+    /// 处理拖入：若拖入单个 `.tmod` 则自动切到解析/解包并解析；否则加入待打包文件列表。
+    pub(crate) fn mod_tools_handle_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.len() == 1
+            && paths[0].is_file()
+            && paths[0]
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("tmod"))
+                .unwrap_or(false)
+        {
+            self.open_mod_inspect_path(paths[0].clone(), window, cx);
+            return;
+        }
+        self.mod_tools.tab = ModToolsTab::Pack;
+        self.mod_tools_add_paths(paths, cx);
     }
 
     /// 将拖入或选择的文件/文件夹加入待打包列表（自动展开目录并按 trove_path 去重）。
@@ -497,17 +697,23 @@ impl AppShell {
             }
         }
         if added > 0 {
-            self.mod_tools.pack_files.sort_by(|a, b| a.trove_path.cmp(&b.trove_path));
+            self.mod_tools
+                .pack_files
+                .sort_by(|a, b| a.trove_path.cmp(&b.trove_path));
             let msg = i18n::tf("modtools.addedCount", &[added.to_string()]);
             self.push_toast(msg, Tone::Success, cx);
             cx.notify();
         }
     }
 
-    pub(crate) fn page_mod_tools(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn page_mod_tools(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = self.palette();
         let tab = self.mod_tools.tab;
-        let busy = self.mod_tools.busy;
+        let busy = self.mod_tools.busy || self.mod_tools.inspecting;
 
         let tabs = widgets::segmented(
             &p,
@@ -530,47 +736,47 @@ impl AppShell {
             ModToolsTab::Unpack => self.mod_tools_unpack_view(&p, busy, cx),
         };
 
-        div()
-            .relative()
+        v_flex()
             .w_full()
             .h_full()
-            .child(
-                v_flex()
-                    .id("modtools-scroll")
-                    .w_full()
-                    .h_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.page_scroll)
-                    .px(px(28.))
-                    .pt(px(20.))
-                    .pb(px(32.))
-                    .gap(px(16.))
-                    .child(stagger(
-                        "modtools",
-                        0,
-                        page_header(
-                            &p,
-                            i18n::t("modtools.title"),
-                            i18n::t("modtools.subtitle"),
-                            "mods",
-                        ),
-                    ))
-                    .child(stagger("modtools", 1, h_flex().items_center().child(tabs)))
-                    .child(stagger("modtools", 2, body)),
-            )
-            .child(page_scrollbar(&self.page_scroll, "modtools-scrollbar"))
+            .px(px(28.))
+            .pt(px(20.))
+            .pb(px(20.))
+            .gap(px(14.))
+            .child(stagger(
+                "modtools",
+                0,
+                page_header_with_actions(
+                    &p,
+                    i18n::t("modtools.title"),
+                    i18n::t("modtools.subtitle"),
+                    "mods",
+                    Some(tabs.into_any_element()),
+                ),
+            ))
+            .child(div().flex_1().min_h_0().w_full().child(body))
     }
 
-    /// 模组打包页：参照 TroveToolsAvalonia 左图右表单，下方支持直接拖入文件/文件夹。
+    /// 模组打包工作区：顶部紧凑双栏（左预览图 + 右元信息表），下方自适应高度文件列表 + 底部输出栏。
     fn mod_tools_pack_view(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> Div {
         let pack_out = self.mod_tools.pack_out.clone();
         let preview_img = self.mod_tools.preview_image.clone();
         let has_preview = preview_img.is_some();
         let file_count = self.mod_tools.pack_files.len();
+        let total_bytes: u64 = self.mod_tools.pack_files.iter().map(|f| f.size).sum();
 
         let left_preview = card(p)
-            .w(px(360.))
+            .id("modtools-preview-drop")
+            .w(px(290.))
             .flex_none()
+            .p(px(12.))
+            .gap(px(8.))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(p) = paths.paths().iter().find(|p| is_image_path(p)) {
+                    this.mod_tools_set_preview_path(p.clone(), window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 h_flex()
                     .w_full()
@@ -578,7 +784,7 @@ impl AppShell {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(12.5))
                             .font_weight(widgets::W650)
                             .text_color(p.ink)
                             .child(i18n::t("modtools.previewTitle")),
@@ -586,7 +792,7 @@ impl AppShell {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .when(has_preview, |el| {
                                 el.child(
                                     widgets::button("modtools-clear-img")
@@ -621,7 +827,7 @@ impl AppShell {
             .child(
                 div()
                     .w_full()
-                    .h(px(210.))
+                    .h(px(128.))
                     .rounded(p.radius_sm())
                     .bg(p.bg)
                     .border_1()
@@ -642,52 +848,45 @@ impl AppShell {
                         el.child(
                             v_flex()
                                 .items_center()
-                                .gap(px(8.))
+                                .gap(px(6.))
                                 .child(
-                                    widgets::icon("mods", !p.is_prism(), 28.)
-                                        .text_color(p.ink3),
+                                    widgets::icon("mods", !p.is_prism(), 22.).text_color(p.ink3),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(11.5))
                                         .text_color(p.ink3)
                                         .child(i18n::t("modtools.previewEmpty")),
                                 ),
                         )
                     }),
             )
-            .child(group_box(
-                p,
-                i18n::t("tools.tmodPreview"),
-                Input::new(&self.mod_tools.preview_path),
-            ));
+            .child(Input::new(&self.mod_tools.preview_path));
 
         let right_fields = card(p)
             .flex_1()
             .min_w_0()
-            .child(group_box(
-                p,
-                i18n::t("tools.tmodName"),
-                Input::new(&self.mod_tools.name),
-            ))
+            .p(px(12.))
+            .gap(px(10.))
             .child(
                 h_flex()
                     .w_full()
-                    .gap(px(12.))
-                    .child(
-                        div().flex_1().min_w_0().child(group_box(
-                            p,
-                            i18n::t("tools.tmodAuthor"),
-                            Input::new(&self.mod_tools.author),
-                        )),
-                    )
-                    .child(
-                        div().w(px(150.)).flex_none().child(group_box(
-                            p,
-                            i18n::t("tools.tmodGameVer"),
-                            Input::new(&self.mod_tools.game_ver),
-                        )),
-                    ),
+                    .gap(px(10.))
+                    .child(div().flex_1().min_w_0().child(group_box(
+                        p,
+                        i18n::t("tools.tmodName"),
+                        Input::new(&self.mod_tools.name),
+                    )))
+                    .child(div().flex_1().min_w_0().child(group_box(
+                        p,
+                        i18n::t("tools.tmodAuthor"),
+                        Input::new(&self.mod_tools.author),
+                    )))
+                    .child(div().w(px(128.)).flex_none().child(group_box(
+                        p,
+                        i18n::t("tools.tmodGameVer"),
+                        Input::new(&self.mod_tools.game_ver),
+                    ))),
             )
             .child(group_box(
                 p,
@@ -700,19 +899,43 @@ impl AppShell {
                 Input::new(&self.mod_tools.notes),
             ));
 
+        let pack_sizes = Rc::new(vec![Size::new(px(0.), px(PACK_ROW_H)); file_count]);
+        let p_row = p.clone();
         let files_card = card(p)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(12.))
+            .gap(px(10.))
             .child(
                 h_flex()
                     .w_full()
+                    .flex_none()
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
                     .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(widgets::W650)
-                            .text_color(p.ink)
-                            .child(i18n::tf("modtools.filesTitle", &[file_count.to_string()])),
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(widgets::W650)
+                                    .text_color(p.ink)
+                                    .child(i18n::tf(
+                                        "modtools.filesTitle",
+                                        &[file_count.to_string()],
+                                    )),
+                            )
+                            .when(file_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.ink3)
+                                        .child(fmt_bytes(total_bytes)),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -770,8 +993,9 @@ impl AppShell {
             .when(file_count == 0, |el| {
                 el.child(
                     v_flex()
+                        .flex_1()
+                        .min_h(px(90.))
                         .w_full()
-                        .py(px(24.))
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
@@ -780,9 +1004,7 @@ impl AppShell {
                         .border_1()
                         .border_dashed()
                         .border_color(p.line2)
-                        .child(
-                            widgets::icon("upload", !p.is_prism(), 20.).text_color(p.ink3),
-                        )
+                        .child(widgets::icon("upload", !p.is_prism(), 20.).text_color(p.ink3))
                         .child(
                             div()
                                 .text_size(px(12.5))
@@ -793,82 +1015,151 @@ impl AppShell {
             })
             .when(file_count > 0, |el| {
                 el.child(
-                    v_flex()
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
                         .w_full()
-                        .gap(px(4.))
-                        .children(self.mod_tools.pack_files.iter().enumerate().map(|(idx, f)| {
-                            let rel = f.trove_path.clone();
-                            let sz = fmt_bytes(f.size);
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.))
-                                .px(px(10.))
-                                .py(px(6.))
-                                .rounded(p.radius_sm())
-                                .bg(p.bg)
-                                .border_1()
-                                .border_color(p.line)
+                        .child(
+                            div()
+                                .size_full()
+                                .pr(px(SCROLL_STRIP_W))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.5))
-                                        .text_color(p.ink)
-                                        .child(rel),
-                                )
+                                    v_virtual_list(
+                                        cx.entity(),
+                                        "modtools-pack-files-virtual",
+                                        pack_sizes,
+                                        move |this, visible_range, _window, cx| {
+                                            visible_range
+                                                .filter_map(|ix| {
+                                                    let f = this.mod_tools.pack_files.get(ix)?;
+                                                    let rel = f.trove_path.clone();
+                                                    let sz = fmt_bytes(f.size);
+                                                    Some(
+                                                        h_flex()
+                                                            .id(gpui_kit::ElementId::NamedInteger(
+                                                                "modtools-pf".into(),
+                                                                ix as u64,
+                                                            ))
+                                                            .w_full()
+                                                            .h(px(PACK_ROW_H))
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(10.))
+                                                            .px(px(10.))
+                                                            .rounded(p_row.radius_sm())
+                                                            .border_1()
+                                                            .border_color(
+                                                                gpui_kit::transparent_black(),
+                                                            )
+                                                            .hover(|s| {
+                                                                s.bg(p_row.hover)
+                                                                    .border_color(p_row.line)
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .text_ellipsis()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(p_row.ink)
+                                                                    .child(rel),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_none()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(p_row.ink3)
+                                                                    .child(sz),
+                                                            )
+                                                            .child(
+                                                                widgets::button(
+                                                                    gpui_kit::ElementId::NamedInteger(
+                                                                        "modtools-rm-file".into(),
+                                                                        ix as u64,
+                                                                    ),
+                                                                )
+                                                                .icon("close")
+                                                                .quiet()
+                                                                .small()
+                                                                .disabled(busy)
+                                                                .render(&p_row)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        if ix < this
+                                                                            .mod_tools
+                                                                            .pack_files
+                                                                            .len()
+                                                                        {
+                                                                            this.mod_tools
+                                                                                .pack_files
+                                                                                .remove(ix);
+                                                                            cx.notify();
+                                                                        }
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>()
+                                        },
+                                    )
+                                    .track_scroll(&self.mod_tools.pack_scroll),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .w(px(SCROLL_STRIP_W))
                                 .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(11.5))
-                                        .text_color(p.ink3)
-                                        .child(sz),
-                                )
-                                .child(
-                                    widgets::button(gpui_kit::ElementId::NamedInteger(
-                                        "modtools-rm-file".into(),
-                                        idx as u64,
-                                    ))
-                                    .icon("close")
-                                    .quiet()
-                                    .small()
-                                    .disabled(busy)
-                                    .render(p)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if idx < this.mod_tools.pack_files.len() {
-                                            this.mod_tools.pack_files.remove(idx);
-                                            cx.notify();
-                                        }
-                                    })),
-                                )
-                        })),
+                                    gpui_kit::base::Scrollbar::new(&self.mod_tools.pack_scroll)
+                                        .id("modtools-pack-sb")
+                                        .axis(gpui_kit::base::ScrollbarAxis::Vertical)
+                                        .mode(gpui_kit::base::ScrollbarMode::Always)
+                                        .viewport_from_layout()
+                                        .styles(|s| {
+                                            s.track(|t| t.bg(gpui_kit::transparent_black()))
+                                                .track_hover(|t| {
+                                                    t.bg(gpui_kit::transparent_black())
+                                                })
+                                                .track_active(|t| {
+                                                    t.bg(gpui_kit::transparent_black())
+                                                })
+                                        }),
+                                ),
+                        ),
                 )
             })
             .child(
                 h_flex()
                     .w_full()
-                    .items_end()
-                    .justify_between()
-                    .gap(px(12.))
+                    .flex_none()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .items_center()
+                    .gap(px(8.))
                     .child(
-                        div().flex_1().min_w_0().child(group_box(
-                            p,
-                            i18n::t("tools.outputDir"),
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(div().flex_1().min_w_0().child(Input::new(&pack_out)))
-                                .child(self.pick_folder_btn(
-                                    p,
-                                    "modtools-pack-out-btn",
-                                    busy,
-                                    pack_out.clone(),
-                                    cx,
-                                )),
-                        )),
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .font_weight(widgets::W600)
+                            .text_color(p.ink2)
+                            .child(i18n::t("tools.outputDir")),
                     )
+                    .child(div().flex_1().min_w_0().child(Input::new(&pack_out)))
+                    .child(self.pick_folder_btn(
+                        p,
+                        "modtools-pack-out-btn",
+                        busy,
+                        pack_out.clone(),
+                        cx,
+                    ))
                     .child(
                         widgets::button("modtools-pack-run")
                             .label(i18n::t(if busy { "tools.running" } else { "tools.pack" }))
@@ -883,65 +1174,111 @@ impl AppShell {
 
         v_flex()
             .w_full()
-            .gap(px(14.))
+            .h_full()
+            .gap(px(12.))
             .child(
                 h_flex()
                     .w_full()
-                    .items_start()
-                    .gap(px(16.))
+                    .flex_none()
+                    .items_stretch()
+                    .gap(px(12.))
                     .child(left_preview)
                     .child(right_fields),
             )
             .child(files_card)
     }
 
+    /// 模组解析 / 解包工作区：顶部路径与解包动作栏，下方左元信息预览 + 右包内文件清单。
     fn mod_tools_unpack_view(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> Div {
         let unpack_src = self.mod_tools.unpack_src.clone();
         let unpack_out = self.mod_tools.unpack_out.clone();
+        let inspecting = self.mod_tools.inspecting;
 
-        card(p)
+        let toolbar_card = card(p)
+            .w_full()
+            .flex_none()
+            .p(px(12.))
+            .gap(px(10.))
             .child(
-                v_flex()
-                    .gap(px(4.))
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(14.))
-                            .font_weight(widgets::W650)
-                            .text_color(p.ink)
-                            .child(i18n::t("tools.tmodUnpackTitle")),
+                            .w(px(64.))
+                            .flex_none()
+                            .text_size(px(12.))
+                            .font_weight(widgets::W600)
+                            .text_color(p.ink2)
+                            .child(i18n::t("tools.sourceFile")),
+                    )
+                    .child(div().flex_1().min_w_0().child(Input::new(&unpack_src)))
+                    .child(
+                        widgets::button("modtools-unpack-src-btn")
+                            .label(i18n::t("tools.browseFile"))
+                            .icon("folder")
+                            .small()
+                            .disabled(busy)
+                            .render(p)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.mod_tools_pick_tmod_and_inspect(window, cx);
+                            })),
                     )
                     .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(p.ink3)
-                            .child(i18n::t("tools.tmodUnpackDesc")),
+                        widgets::button("modtools-inspect-run")
+                            .label(i18n::t(if inspecting {
+                                "modtools.inspecting"
+                            } else {
+                                "modtools.inspect"
+                            }))
+                            .icon("refresh")
+                            .small()
+                            .busy(inspecting)
+                            .disabled(busy)
+                            .render(p)
+                            .on_click(cx.listener(|this, _, _, cx| this.run_mod_tools_inspect(cx))),
+                    )
+                    .when(
+                        self.mod_tools.inspected.is_some()
+                            || !unpack_src.read(cx).value().trim().is_empty(),
+                        |el| {
+                            el.child(
+                                widgets::button("modtools-inspect-clear")
+                                    .label(i18n::t("modtools.clearFiles"))
+                                    .quiet()
+                                    .small()
+                                    .disabled(busy)
+                                    .render(p)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.mod_tools.inspected = None;
+                                        this.mod_tools.last_unpack_dir = None;
+                                        this.mod_tools
+                                            .unpack_src
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.mod_tools
+                                            .inspect_filter
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                        },
                     ),
             )
-            .child(group_box(
-                p,
-                i18n::t("tools.sourceFile"),
+            .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(Input::new(&unpack_src)))
-                    .child(self.pick_file_btn(
-                        p,
-                        "modtools-unpack-src-btn",
-                        busy,
-                        unpack_src.clone(),
-                        "Trove Mod",
-                        "*.tmod",
-                        cx,
-                    )),
-            ))
-            .child(group_box(
-                p,
-                i18n::t("tools.outputDir"),
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_none()
+                            .text_size(px(12.))
+                            .font_weight(widgets::W600)
+                            .text_color(p.ink2)
+                            .child(i18n::t("tools.outputDir")),
+                    )
                     .child(div().flex_1().min_w_0().child(Input::new(&unpack_out)))
                     .child(self.pick_folder_btn(
                         p,
@@ -949,63 +1286,403 @@ impl AppShell {
                         busy,
                         unpack_out.clone(),
                         cx,
-                    )),
-            ))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
+                    ))
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(16.))
-                            .child(
-                                widgets::check_row(
-                                    p,
-                                    "modtools-opt-override",
-                                    i18n::t("tools.tmodOverride"),
-                                    self.mod_tools.create_override,
-                                    busy,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.mod_tools.busy {
-                                        this.mod_tools.create_override =
-                                            !this.mod_tools.create_override;
-                                        cx.notify();
-                                    }
-                                })),
-                            )
-                            .child(
-                                widgets::check_row(
-                                    p,
-                                    "modtools-opt-yaml",
-                                    i18n::t("tools.tmodYaml"),
-                                    self.mod_tools.create_yaml,
-                                    busy,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.mod_tools.busy {
-                                        this.mod_tools.create_yaml = !this.mod_tools.create_yaml;
-                                        cx.notify();
-                                    }
-                                })),
-                            ),
+                        widgets::check_row(
+                            p,
+                            "modtools-opt-override",
+                            i18n::t("tools.tmodOverride"),
+                            self.mod_tools.create_override,
+                            busy,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.mod_tools.busy {
+                                this.mod_tools.create_override = !this.mod_tools.create_override;
+                                cx.notify();
+                            }
+                        })),
                     )
                     .child(
+                        widgets::check_row(
+                            p,
+                            "modtools-opt-yaml",
+                            i18n::t("tools.tmodYaml"),
+                            self.mod_tools.create_yaml,
+                            busy,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.mod_tools.busy {
+                                this.mod_tools.create_yaml = !this.mod_tools.create_yaml;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .when_some(self.mod_tools.last_unpack_dir.clone(), |el, dir| {
+                        el.child(
+                            widgets::button("modtools-unpack-open-dir")
+                                .label(i18n::t("tools.openOutput"))
+                                .icon("folder")
+                                .small()
+                                .render(p)
+                                .on_click(move |_, _, _| open_dir_in_explorer(&dir)),
+                        )
+                    })
+                    .child(
                         widgets::button("modtools-unpack-run")
-                            .label(i18n::t(if busy { "tools.running" } else { "tools.unpack" }))
+                            .label(i18n::t(if self.mod_tools.busy {
+                                "tools.running"
+                            } else {
+                                "tools.unpack"
+                            }))
                             .icon("download")
                             .kind(BtnKind::Primary)
-                            .busy(busy)
+                            .busy(self.mod_tools.busy)
                             .disabled(busy)
                             .render(p)
                             .on_click(cx.listener(|this, _, _, cx| this.run_mod_tools_unpack(cx))),
                     ),
+            );
+
+        let inspector_area = self.mod_tools_inspector_body(p, cx);
+
+        v_flex()
+            .w_full()
+            .h_full()
+            .gap(px(12.))
+            .child(toolbar_card)
+            .child(div().flex_1().min_h_0().w_full().child(inspector_area))
+    }
+
+    fn mod_tools_inspector_body(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let Some(info) = &self.mod_tools.inspected else {
+            return card(p)
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(widgets::icon("box", !p.is_prism(), 26.).text_color(p.ink3))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(p.ink3)
+                        .child(i18n::t("modtools.inspectEmpty")),
+                );
+        };
+
+        let preview_img = info.preview.clone();
+        let has_preview = preview_img.is_some();
+        let left_info = card(p)
+            .w(px(290.))
+            .h_full()
+            .flex_none()
+            .p(px(12.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(150.))
+                    .rounded(p.radius_sm())
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(preview_img, |el, rimg| {
+                        el.child(img(rimg).w_full().h_full().object_fit(ObjectFit::Contain))
+                    })
+                    .when(!has_preview, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.ink3)
+                                .child(i18n::t("modtools.noPreview")),
+                        )
+                    }),
             )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(widgets::W650)
+                            .text_color(p.ink)
+                            .child(info.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.ink3)
+                            .child(info.file_name.clone()),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(5.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(p.line)
+                    .when(!info.author.is_empty(), |el| {
+                        el.child(meta_kv(p, i18n::t("tools.tmodAuthor"), info.author.clone()))
+                    })
+                    .when(!info.game_version.is_empty(), |el| {
+                        el.child(meta_kv(
+                            p,
+                            i18n::t("tools.tmodGameVer"),
+                            info.game_version.clone(),
+                        ))
+                    })
+                    .child(meta_kv(
+                        p,
+                        "TMOD".to_string(),
+                        format!(
+                            "v{} · {} / {}",
+                            info.version,
+                            fmt_bytes(info.file_bytes),
+                            fmt_bytes(info.total_uncompressed)
+                        ),
+                    )),
+            )
+            .when(!info.tags.is_empty(), |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .children(info.tags.iter().map(|t| {
+                            div()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(p.radius_sm())
+                                .bg(p.accent_soft)
+                                .text_size(px(11.))
+                                .text_color(p.accent_text)
+                                .child(t.clone())
+                        })),
+                )
+            })
+            .when(!info.notes.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .pt(px(6.))
+                        .border_t_1()
+                        .border_color(p.line)
+                        .text_size(px(12.))
+                        .text_color(p.ink2)
+                        .child(info.notes.clone()),
+                )
+            });
+
+        let q = self
+            .mod_tools
+            .inspect_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let matched: Rc<Vec<usize>> = Rc::new(
+            info.files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| q.is_empty() || f.path.to_lowercase().contains(&q))
+                .map(|(i, _)| i)
+                .collect(),
+        );
+        let matched_len = matched.len();
+        let row_sizes = Rc::new(vec![Size::new(px(0.), px(INSPECT_ROW_H)); matched_len]);
+        let p_row = p.clone();
+
+        let right_files = card(p)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p(px(12.))
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(13.))
+                            .font_weight(widgets::W650)
+                            .text_color(p.ink)
+                            .child(i18n::tf(
+                                "modtools.archiveFiles",
+                                &[matched_len.to_string()],
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.mod_tools.inspect_filter)),
+                    ),
+            )
+            .when(matched_len == 0, |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .text_color(p.ink3)
+                        .child(i18n::t("modtools.noFilesMatch")),
+                )
+            })
+            .when(matched_len > 0, |el| {
+                el.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            div()
+                                .size_full()
+                                .pr(px(SCROLL_STRIP_W))
+                                .child(
+                                    v_virtual_list(
+                                        cx.entity(),
+                                        "modtools-inspect-files-virtual",
+                                        row_sizes,
+                                        move |this, visible_range, _window, _cx| {
+                                            let Some(info) = &this.mod_tools.inspected else {
+                                                return Vec::new();
+                                            };
+                                            visible_range
+                                                .filter_map(|ix| {
+                                                    let fi = *matched.get(ix)?;
+                                                    let item = info.files.get(fi)?;
+                                                    Some(
+                                                        h_flex()
+                                                            .id(gpui_kit::ElementId::NamedInteger(
+                                                                "modtools-if".into(),
+                                                                ix as u64,
+                                                            ))
+                                                            .w_full()
+                                                            .h(px(INSPECT_ROW_H))
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(10.))
+                                                            .px(px(10.))
+                                                            .rounded(p_row.radius_sm())
+                                                            .border_1()
+                                                            .border_color(
+                                                                gpui_kit::transparent_black(),
+                                                            )
+                                                            .hover(|s| {
+                                                                s.bg(p_row.hover)
+                                                                    .border_color(p_row.line)
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .text_ellipsis()
+                                                                    .text_size(px(12.))
+                                                                    .text_color(p_row.ink)
+                                                                    .child(item.path.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_none()
+                                                                    .text_size(px(11.))
+                                                                    .text_color(p_row.ink3)
+                                                                    .child(fmt_bytes(u64::from(
+                                                                        item.length,
+                                                                    ))),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_none()
+                                                                    .text_size(px(11.))
+                                                                    .text_color(p_row.ink3)
+                                                                    .child(format!(
+                                                                        "0x{:08X}",
+                                                                        item.hash
+                                                                    )),
+                                                            ),
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>()
+                                        },
+                                    )
+                                    .track_scroll(&self.mod_tools.inspect_scroll),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .w(px(SCROLL_STRIP_W))
+                                .child(
+                                    gpui_kit::base::Scrollbar::new(&self.mod_tools.inspect_scroll)
+                                        .id("modtools-inspect-sb")
+                                        .axis(gpui_kit::base::ScrollbarAxis::Vertical)
+                                        .mode(gpui_kit::base::ScrollbarMode::Always)
+                                        .viewport_from_layout()
+                                        .styles(|s| {
+                                            s.track(|t| t.bg(gpui_kit::transparent_black()))
+                                                .track_hover(|t| {
+                                                    t.bg(gpui_kit::transparent_black())
+                                                })
+                                                .track_active(|t| {
+                                                    t.bg(gpui_kit::transparent_black())
+                                                })
+                                        }),
+                                ),
+                        ),
+                )
+            });
+
+        h_flex()
+            .w_full()
+            .h_full()
+            .gap(px(12.))
+            .child(left_info)
+            .child(right_files)
+    }
+
+    fn mod_tools_pick_tmod_and_inspect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mod_tools.busy || self.mod_tools.inspecting {
+            return;
+        }
+        let title = i18n::t("tools.browseFile");
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { dialog::open_file(&title, &[("Trove Mod", "*.tmod")]) })
+                .await;
+            if let Ok(Some(path)) = picked {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.mod_tools
+                        .unpack_src
+                        .update(cx, |s, cx| s.set_value(&path, window, cx));
+                    this.run_mod_tools_inspect(cx);
+                });
+            }
+        });
+        self.push_task(task);
     }
 
     fn mod_tools_add_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1047,6 +1724,44 @@ impl AppShell {
         self.push_task(task);
     }
 
+    fn mod_tools_set_preview_path(
+        &mut self,
+        img_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mod_tools.busy {
+            return;
+        }
+        let preview_input = self.mod_tools.preview_path.clone();
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = std::fs::read(&img_path).map_err(|e| e.to_string())?;
+                    let decoded =
+                        crate::thumbs::decode_preview(&bytes, 280., 160.).map(|(img, _, _)| img);
+                    Ok::<_, String>((img_path, decoded))
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| match res {
+                Ok((img_path, decoded)) => {
+                    let file_name = img_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase();
+                    preview_input.update(cx, |s, cx| s.set_value(&file_name, window, cx));
+                    this.mod_tools.preview_file = Some(img_path);
+                    this.mod_tools.preview_image = decoded;
+                    cx.notify();
+                }
+                Err(e) => this.push_toast(e, Tone::Danger, cx),
+            });
+        });
+        self.push_task(task);
+    }
+
     fn mod_tools_pick_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mod_tools.busy {
             return;
@@ -1057,12 +1772,16 @@ impl AppShell {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let picked = dialog::open_file(&title, &[("Images", "*.png;*.jpg;*.jpeg;*.webp;*.gif")])?;
+                    let picked = dialog::open_file(
+                        &title,
+                        &[("Images", "*.png;*.jpg;*.jpeg;*.webp;*.gif")],
+                    )?;
                     let Some(path) = picked else {
                         return Ok::<_, String>(None);
                     };
                     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                    let decoded = crate::thumbs::decode_preview(&bytes, 380., 220.).map(|(img, _, _)| img);
+                    let decoded =
+                        crate::thumbs::decode_preview(&bytes, 280., 160.).map(|(img, _, _)| img);
                     Ok(Some((path, decoded)))
                 })
                 .await;
@@ -1134,7 +1853,9 @@ impl AppShell {
                             Tone::Warn
                         };
                         this.mod_tools.warnings = sum.warnings;
-                        this.mod_tools.last_output_dir = Some(sum.output_dir);
+                        this.mod_tools.last_unpack_dir = Some(sum.output_dir.clone());
+                        this.mod_tools.last_output_dir = Some(sum.output_dir.clone());
+                        open_dir_in_explorer(&sum.output_dir);
                         this.push_toast(msg, tone, cx);
                     }
                     Err(e) => this.mod_tools_set_error(e, cx),
@@ -1161,7 +1882,6 @@ impl AppShell {
             .map(|f| (f.trove_path.clone(), f.disk_path.clone()))
             .collect();
         let preview = normalize_trove_path(&self.mod_tools.preview_path.read(cx).value());
-        // 如果选择了预览图且列表中尚无同名条目，自动一并打入 .tmod
         if let Some(pfile) = &self.mod_tools.preview_file {
             if !preview.is_empty() && !entries.iter().any(|(tp, _)| tp == &preview) {
                 entries.push((preview.clone(), pfile.clone()));
@@ -1206,7 +1926,11 @@ impl AppShell {
                             &[sum.files.to_string(), sum.output_path],
                         );
                         this.mod_tools.last_output_dir = Some(out_dir);
-                        this.push_toast(format!("{} ({})", msg, fmt_bytes(sum.output_bytes)), Tone::Success, cx);
+                        this.push_toast(
+                            format!("{} ({})", msg, fmt_bytes(sum.output_bytes)),
+                            Tone::Success,
+                            cx,
+                        );
                     }
                     Err(e) => this.mod_tools_set_error(e, cx),
                 }

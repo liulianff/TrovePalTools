@@ -2160,6 +2160,19 @@ impl AppShell {
         }
     }
 
+    /// 从模组管理一键跳转到「模组工具 → 模组解析 / 解包」并立即解析该 `.tmod`。
+    pub(crate) fn open_mod_inspect(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.service.mod_preview_path(&self.mods_effective_target(), name) {
+            Ok(path) => self.open_mod_inspect_path(path, window, cx),
+            Err(e) => self.push_toast(e, crate::overlay::Tone::Danger, cx),
+        }
+    }
+
     pub(crate) fn switch_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page == page {
             return;
@@ -5130,20 +5143,6 @@ impl AppShell {
                             i18n::t("nav.modTools"), i18n::t("nav.modToolsTagline"), "",
                             self.page == Page::ModTools, 0, false,
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(p.accent.opacity(0.32))
-                                .bg(p.accent_soft)
-                                .text_size(px(10.))
-                                .font_weight(crate::widgets::W600)
-                                .text_color(p.accent_text)
-                                .child(i18n::t("swf.beta")),
-                        )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.ensure_mod_tools_defaults(window, cx);
                             this.switch_page(Page::ModTools, cx);
@@ -5636,6 +5635,7 @@ impl AppShell {
                     .child(i18n::t(match self.page {
                         Page::Swf => "swf.empty",
                         Page::ModTools => "modtools.dropHint",
+                        Page::LangParser => "langparser.dropHint",
                         _ => "mods.dropHint",
                     })),
             );
@@ -6006,8 +6006,10 @@ impl Render for AppShell {
         // 在 render 里同步是因为切页必然经过重绘，不会漏；gate（首启引导）和
         // busy（导入进行中）期间同样拒收。
         gpui_platform_windows::FILE_DROP_ALLOWED.store(
-            matches!(self.page, Page::Mods | Page::ModTools | Page::Swf)
-                && !self.gate.open
+            matches!(
+                self.page,
+                Page::Mods | Page::ModTools | Page::LangParser | Page::Swf
+            ) && !self.gate.open
                 && !self.busy,
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -6019,7 +6021,7 @@ impl Render for AppShell {
             self.refresh_catalog_list(cx);
         }
         if self.page == Page::LangParser {
-            self.refresh_lang_parser_cache(cx);
+            self.refresh_lang_parser_cache(window, cx);
         }
         let theme = cx.theme().clone();
         let p_chrome = crate::theme::palette(self.skin, self.cfg.theme != "light");
@@ -6094,8 +6096,11 @@ impl Render for AppShell {
                     return;
                 }
                 if this.page == Page::ModTools {
-                    this.mod_tools.tab = crate::pages::mod_tools::ModToolsTab::Pack;
-                    this.mod_tools_add_paths(paths.paths().to_vec(), cx);
+                    this.mod_tools_handle_drop(paths.paths().to_vec(), window, cx);
+                    return;
+                }
+                if this.page == Page::LangParser {
+                    this.lang_parser_handle_drop(paths.paths().to_vec(), window, cx);
                     return;
                 }
                 if this.page != Page::Mods {

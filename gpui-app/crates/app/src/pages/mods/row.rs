@@ -246,6 +246,20 @@ impl AppShell {
                 el
             })
             .child({
+                let n_ins = file_name.clone();
+                crate::widgets::with_tip(
+                    widgets::button(row_id2("mod-inspect", file_name, "i"))
+                        .small()
+                        .icon("box")
+                        .disabled(busy)
+                        .render(p)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_mod_inspect(&n_ins, window, cx);
+                        })),
+                    i18n::t("mods.inspectMod"),
+                )
+            })
+            .child({
                 let n_del = file_name.clone();
                 crate::widgets::with_tip(
                     widgets::button(row_id2("mod-del", file_name, "d"))
