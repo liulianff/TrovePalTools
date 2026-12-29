@@ -76,6 +76,18 @@ fn edits_only_the_selected_duplicate() {
         check(&input, &fs::read(path).unwrap(), tag);
         assert_eq!(fs::read(&prior).unwrap(), b"existing");
     }
+    let both = doc.write_back(&root.join("doabc.json"), None).unwrap();
+    let before = Swf::parse(&input).unwrap();
+    let after = Swf::parse(&fs::read(both).unwrap()).unwrap();
+    let changed: Vec<_> = before
+        .timeline
+        .tags
+        .iter()
+        .zip(&after.timeline.tags)
+        .enumerate()
+        .filter_map(|(i, (a, b))| (a.body != b.body).then_some(i))
+        .collect();
+    assert_eq!(changed, [52, 65]);
 }
 
 #[test]
@@ -147,4 +159,76 @@ fn timeline_and_event_round_trip() {
             .unwrap();
         assert!(status.success(), "{path}");
     }
+}
+
+#[test]
+#[ignore = "requires SWFDEC_TESTDATA, SWF_ANIMATE, SWF_AIR_SDK and Python"]
+fn nested_capture_and_cross_class_edits() {
+    let input = fixture("flexedit/Main.swf");
+    let raw = fs::read(&input).unwrap();
+    let doc = Document::open("test.swf".into(), raw, Engine::Fd).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = doc.export(tmp.path(), Output::ByDoAbc, None).unwrap();
+    let dir = root.join("doabc/000004/src/pkg");
+    let edit = |name: &str, from: &str, to: &str| {
+        let file = dir.join(name);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains(from));
+        fs::write(file, text.replace(from, to)).unwrap();
+    };
+    edit(
+        "MyClass.as",
+        "return this.val;",
+        r#"var a:int = this.val;
+         var fun:Function = function(n:int = 3):Function {
+            var z:int = n * 2;
+            return function():int { return a + z; };
+         };
+         return bump(fun()());"#,
+    );
+    edit(
+        "ParentClass.as",
+        "      public function ParentClass()",
+        r#"      public var extra:int;
+      public function bump(n:int) : int
+      {
+         extra = n + 8;
+         return extra;
+      }
+      public function ParentClass()"#,
+    );
+    let file = dir.join("ParentParentClass.as");
+    let mut text = fs::read_to_string(&file).unwrap();
+    text.replace_range(
+        text.find("      public function setOther").unwrap()
+            ..text.find("      public function getAChar").unwrap(),
+        "",
+    );
+    fs::write(file, text).unwrap();
+    let result = doc.write_back(&root.join("doabc.json"), None).unwrap();
+    let reopened =
+        Document::open("new.swf".into(), fs::read(&result).unwrap(), Engine::Fd).unwrap();
+    let check = reopened
+        .export(tmp.path(), Output::ByDoAbc, None)
+        .unwrap()
+        .join("doabc/000004/src/pkg");
+    assert!(!fs::read_to_string(check.join("ParentParentClass.as"))
+        .unwrap()
+        .contains("function setOther"));
+    assert!(fs::read_to_string(check.join("ParentClass.as"))
+        .unwrap()
+        .contains("function bump"));
+    assert!(
+        Command::new(env::var_os("SWF_PYTHON").unwrap_or_else(|| "python".into()))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/air/verify.py"))
+            .arg(input)
+            .arg(result)
+            .args([
+                "1|1|1|Hello myclass: 5 char:A",
+                "1|1|1|Hello myclass: 19 char:A"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
 }

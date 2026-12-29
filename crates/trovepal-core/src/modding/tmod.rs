@@ -431,6 +431,145 @@ pub fn swf_bytes(path: &Path, selected: &FileInfo) -> Result<Vec<u8>, String> {
     Ok(bytes.to_vec())
 }
 
+fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+fn append_payload(out: &mut Vec<u8>, payload: &[u8]) {
+    // 数据段:自定义框架(与 TModBuilders.CompressData 同源,未压缩分块)。
+    // 注意分块对象是全部补零数据拼接后的总流(与文件边界无关)
+    out.extend_from_slice(&[0x78, 0x01, 0x00, 0x00, 0x80, 0xFF, 0x7F]);
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let end = std::cmp::min(pos + 32768, payload.len());
+        out.extend_from_slice(&payload[pos..end]);
+        pos = end;
+        if pos % 32768 == 0 && pos < payload.len() {
+            out.extend_from_slice(&[0x00, 0x00, 0x80, 0xFF, 0x7F]); // 满块后的块尾标记
+        }
+    }
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF]);
+}
+
+/// Replace a single entry in memory. Keep the property stream and the raw
+/// path/unknown fields, including non-UTF8 names, without extracting files.
+pub fn replace_swf(
+    path: &Path,
+    selected: &FileInfo,
+    expected: &[u8],
+    movie: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let header = read_header_bytes_from_file(&mut file)?;
+    let h = parse_header(&header)?;
+    let mut compressed = Vec::new();
+    let limit = MAX_DECOMPRESSED + (1 << 20);
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut compressed)
+        .map_err(|e| e.to_string())?;
+    if compressed.len() > limit
+        || movie.is_empty()
+        || movie.len() > MAX_DECOMPRESSED
+        || !selected.path.to_ascii_lowercase().ends_with(".swf")
+    {
+        return Err("Invalid TMOD replacement".into());
+    }
+    let raw = decompress_data(&compressed)?;
+    let start = selected.offset as usize;
+    let end = start + selected.length as usize;
+    if expected.is_empty() || raw.get(start..end) != Some(expected) {
+        return Err("SWF changed since opening".into());
+    }
+    // Maintain the original alignment of every following file, even for
+    // archives whose offsets are not four-byte aligned.
+    let pad = (expected.len() % 4 + 4 - movie.len() % 4) % 4;
+    let delta = movie.len() as i64 + pad as i64 - expected.len() as i64;
+    if raw.len() as i64 + delta > MAX_DECOMPRESSED as i64 {
+        return Err("TMOD too large".into());
+    }
+    let mut payload = raw[..start].to_vec();
+    payload.extend(movie);
+    payload.resize(payload.len() + pad, 0);
+    payload.extend(&raw[end..]);
+    let mut r = Reader::new(&header);
+    r.read_bytes(10)?;
+    for _ in 0..r.read_u16()? {
+        r.read_string()?;
+        r.read_string()?;
+    }
+    let mut cursor = 0;
+    let mut out = Vec::new();
+    let mut found = None;
+    for (i, entry) in h.files.iter().enumerate() {
+        let n = r.read_u8()?;
+        r.read_bytes(n as usize)?;
+        r.read_uvarint()?;
+        let offset_at = header.len() - r.remaining();
+        r.read_uvarint()?;
+        let length_at = header.len() - r.remaining();
+        r.read_uvarint()?;
+        r.read_uvarint()?;
+        let a = entry.offset as usize;
+        let b = a + entry.length as usize;
+        let bytes = raw.get(a..b).ok_or("Invalid TMOD file range")?;
+        if trove_file_hash_value(bytes) != entry.hash {
+            return Err(format!("Bad TMOD hash: {}", entry.path));
+        }
+        if entry.path.eq_ignore_ascii_case(&selected.path) {
+            if found.replace(i).is_some() || a != start || b != end || entry.hash != selected.hash {
+                return Err("Ambiguous or changed SWF entry".into());
+            }
+            out.extend(&header[cursor..length_at]);
+            put_uvarint(&mut out, movie.len() as u64);
+            put_uvarint(&mut out, trove_file_hash_value(movie) as u64);
+            cursor = header.len() - r.remaining();
+        } else if a >= end && delta != 0 {
+            out.extend(&header[cursor..offset_at]);
+            put_uvarint(&mut out, (a as i64 + delta) as u64);
+            cursor = length_at;
+        } else if a < end && b > start {
+            return Err("Overlapping SWF entry".into());
+        }
+    }
+    let index = found.ok_or("Missing SWF entry")?;
+    out.extend(&header[cursor..]);
+    let size = out.len();
+    out[..8].copy_from_slice(&(size as u64).to_le_bytes());
+    append_payload(&mut out, &payload);
+    let check = parse_header(&out)?;
+    let decoded = decompress_data(&out[size..])?;
+    if check.files.len() != h.files.len()
+        || check.properties != h.properties
+        || check.version != h.version
+    {
+        return Err("TMOD header changed".into());
+    }
+    for (i, (old, new)) in h.files.iter().zip(&check.files).enumerate() {
+        let want = if i == index {
+            movie
+        } else {
+            &raw[old.offset as usize..][..old.length as usize]
+        };
+        let pos = new.offset as usize;
+        if old.path != new.path
+            || decoded.get(pos..pos + new.length as usize) != Some(want)
+            || trove_file_hash_value(want) != new.hash
+        {
+            return Err(format!("TMOD verification failed: {}", old.path));
+        }
+    }
+    Ok(out)
+}
+
 /// 从 tmod 完整字节中取预览图(blob 入口,与 [`preview_bytes`] 同语义)
 pub fn preview_from_blob(blob: &[u8]) -> Result<Vec<u8>, String> {
     let h = parse_header(blob)?;
@@ -578,19 +717,6 @@ pub fn build(input: &BuildInput) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&1u16.to_le_bytes()); // Version = 1
     out.extend_from_slice(&(props.len() as u16).to_le_bytes());
 
-    fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
-        loop {
-            let mut b = (v & 0x7F) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            out.push(b);
-            if v == 0 {
-                break;
-            }
-        }
-    }
     fn put_str(out: &mut Vec<u8>, s: &str) {
         put_uvarint(out, s.len() as u64);
         out.extend_from_slice(s.as_bytes());
@@ -618,19 +744,7 @@ pub fn build(input: &BuildInput) -> Result<Vec<u8>, String> {
         payload.extend_from_slice(&e.data);
     }
 
-    // 数据段:自定义框架(与 TModBuilders.CompressData 同源,未压缩分块)。
-    // 注意分块对象是全部补零数据拼接后的总流(与文件边界无关)
-    out.extend_from_slice(&[0x78, 0x01, 0x00, 0x00, 0x80, 0xFF, 0x7F]);
-    let mut pos = 0usize;
-    while pos < payload.len() {
-        let end = std::cmp::min(pos + 32768, payload.len());
-        out.extend_from_slice(&payload[pos..end]);
-        pos = end;
-        if pos % 32768 == 0 && pos < payload.len() {
-            out.extend_from_slice(&[0x00, 0x00, 0x80, 0xFF, 0x7F]); // 满块后的块尾标记
-        }
-    }
-    out.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF]);
+    append_payload(&mut out,&payload);
     Ok(out)
 }
 

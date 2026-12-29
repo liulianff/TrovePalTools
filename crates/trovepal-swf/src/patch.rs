@@ -1,12 +1,12 @@
 //! Relocate only the selected Compc bodies into the original ABC. Existing
-//! indices, trait tables, method signatures and non-selected bodies stay put.
+//! records retain their indices. New functions are appended.
 use super::{err, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use swfdec_abc::{
     disasm::{opcode_def, Operand},
-    model::{ns_kind, Namespace, NsSet, TraitData},
+    model::{ns_kind, Namespace, NsSet, Trait, TraitData},
     multiname_to_string,
-    parse::record_offsets,
+    parse::record_layout,
     read::{write_u32_buf as put, AbcReader},
     Abc, ConstantPool, MethodBody,
 };
@@ -35,36 +35,52 @@ pub(super) fn owners<'a>(
     })
 }
 
+fn member_key(p: &ConstantPool, side: &str, t: &Trait) -> Option<String> {
+    let m = p.multiname(t.name)?;
+    let ns = p.namespace(m.ns)?;
+    let access = match ns.kind {
+        ns_kind::PACKAGE if p.string(ns.name)? == "" => "public",
+        ns_kind::PACKAGE_INTERNAL => "internal",
+        ns_kind::PRIVATE => "private",
+        ns_kind::PROTECTED | ns_kind::STATIC_PROTECTED => "protected",
+        _ => return None,
+    };
+    let name = p.string(m.name)?;
+    Some(format!("{side} {access} {} {name}", t.kind & 15))
+}
+fn member(abc: &Abc, owner: usize, key: &str) -> Result<usize> {
+    let side = if key.starts_with("static ") {
+        "static"
+    } else {
+        "instance"
+    };
+    let traits = if side == "static" {
+        &abc.classes[owner].traits
+    } else {
+        &abc.instances[owner].traits
+    };
+    one(
+        traits.iter().enumerate().filter_map(|(j, t)| {
+            (member_key(&abc.pool, side, t).as_deref() == Some(key)).then_some(j)
+        }),
+        key,
+    )
+}
 fn method(abc: &Abc, owner: usize, key: &str) -> Result<u32> {
     let c = &abc.instances[owner];
     if matches!(key, "constructor" | "append-constructor") {
         return Ok(c.iinit);
     }
-    let p = &abc.pool;
-    let traits = c
-        .traits
-        .iter()
-        .map(|t| ("instance", t))
-        .chain(abc.classes[owner].traits.iter().map(|t| ("static", t)));
-    one(
-        traits.filter_map(|(side, t)| {
-            let TraitData::Method { method_info, .. } = t.data else {
-                return None;
-            };
-            let m = p.multiname(t.name)?;
-            let ns = p.namespace(m.ns)?;
-            let access = match ns.kind {
-                ns_kind::PACKAGE if p.string(ns.name)? == "" => "public",
-                ns_kind::PACKAGE_INTERNAL => "internal",
-                ns_kind::PRIVATE => "private",
-                ns_kind::PROTECTED | ns_kind::STATIC_PROTECTED => "protected",
-                _ => return None,
-            };
-            let name = p.string(m.name)?;
-            (format!("{side} {access} {} {name}", t.kind & 15) == key).then_some(method_info)
-        }),
-        key,
-    )
+    let idx = member(abc, owner, key)?;
+    let t = if key.starts_with("static ") {
+        &abc.classes[owner].traits[idx]
+    } else {
+        &c.traits[idx]
+    };
+    match t.data {
+        TraitData::Method { method_info, .. } => Ok(method_info),
+        _ => Err("Expected method".into()),
+    }
 }
 
 fn intern<T: PartialEq>(pool: &mut Vec<T>, x: T) -> u32 {
@@ -102,7 +118,26 @@ fn private_names(a: &Abc, owner: usize) -> BTreeMap<(bool, String), u32> {
     map
 }
 
+#[derive(Default)]
+struct Functions {
+    base: usize,
+    pending: Vec<(u32, i64, BTreeSet<u32>)>,
+}
+impl Functions {
+    fn reserve(&mut self, id: u32, shift: i64, slots: &BTreeSet<u32>) -> Result<u32> {
+        if let Some(i) = self.pending.iter().position(|p| p.0 == id) {
+            if self.pending[i].1 != shift || &self.pending[i].2 != slots {
+                return Err("Conflicting closure environments".into());
+            }
+            return Ok((self.base + i) as u32);
+        }
+        let index = self.base + self.pending.len();
+        self.pending.push((id, shift, slots.clone()));
+        Ok(index as u32)
+    }
+}
 struct Relocate<'a> {
+    functions: &'a mut Functions,
     private: &'a BTreeMap<u32, u32>,
     src: &'a ConstantPool,
     dst: &'a mut ConstantPool,
@@ -211,7 +246,19 @@ impl Relocate<'_> {
         })
     }
 
-    fn body(&mut self, b: &mut MethodBody) -> Result<()> {
+    fn literal(&mut self, kind: u8, v: u32) -> Result<u32> {
+        let operand = match kind {
+            0 | 10..=12 => return Ok(v),
+            1 => Operand::String,
+            3 => Operand::Int,
+            4 => Operand::UInt,
+            6 => Operand::Double,
+            5 | 8 | 0x16..=0x1a => Operand::Namespace,
+            _ => return Err("Unsupported default value".into()),
+        };
+        self.operand(operand, v)
+    }
+    fn body(&mut self, b: &mut MethodBody, shift: i64, outer: &BTreeSet<u32>) -> Result<()> {
         // Activation slots are local to this replacement body. Relocate the
         // slot declarations together with their code, never the class layout.
         let mut slots = BTreeSet::new();
@@ -219,18 +266,20 @@ impl Relocate<'_> {
             let TraitData::Slot {
                 slot_id,
                 type_index,
-                value_index: 0,
-                ..
+                value_index,
+                value_kind,
             } = &mut t.data
             else {
                 return Err("Unsupported activation trait".into());
             };
+            *value_index = self.literal(*value_kind, *value_index)?;
             if !t.metadata.is_empty() || *slot_id == 0 || !slots.insert(*slot_id) {
                 return Err("Ambiguous activation slot".into());
             }
             t.name = self.multiname(t.name, 0)?;
             *type_index = self.multiname(*type_index, 0)?;
         }
+        slots.extend(outer);
         let mut r = AbcReader::new(&b.code);
         let mut out = Vec::new();
         let mut offsets = BTreeMap::new();
@@ -245,7 +294,7 @@ impl Relocate<'_> {
             // table, outer scope or slot, not to a portable pool entry.
             if matches!(
                 op,
-                0x40 | 0x43 | 0x44 | 0x4b | 0x4d | 0x58 | 0x67 | 0x6e..=0x6f | 0xee
+                0x43 | 0x44 | 0x4b | 0x4d | 0x58 | 0x67 | 0x6e..=0x6f | 0xee
             ) {
                 return Err(format!("Cannot safely relocate {}", def.name));
             }
@@ -256,6 +305,14 @@ impl Relocate<'_> {
                 }
             }
             out.push(op);
+            if op == 0x40 {
+                put(
+                    &mut out,
+                    self.functions
+                        .reserve(r.u30().map_err(err)?, shift, &slots)?,
+                );
+                continue;
+            }
             if op == 0x1b {
                 let default = r.s24().map_err(err)?;
                 jumps.push((out.len(), new, start as i64 + default as i64));
@@ -312,9 +369,12 @@ impl Relocate<'_> {
 // Preserve the raw records, including padded varints, unused strings,
 // noncanonical empty pools and any original trailing bytes.
 fn splice(raw: &[u8], before: &[u8], after: &[u8], changed: &BTreeSet<usize>) -> Result<Vec<u8>> {
-    let (p, b) = record_offsets(raw).map_err(err)?;
-    let (old, _) = record_offsets(before).map_err(err)?;
-    let (new, n) = record_offsets(after).map_err(err)?;
+    let r = record_layout(raw).map_err(err)?;
+    let p = &r.pools;
+    let a = record_layout(before).map_err(err)?;
+    let old = &a.pools;
+    let z = record_layout(after).map_err(err)?;
+    let new = &z.pools;
     let mut out = raw[..4].to_vec();
     for j in 0..p.len() - 1 {
         let mut a = AbcReader::new(&before[old[j]..old[j + 1]]);
@@ -336,13 +396,62 @@ fn splice(raw: &[u8], before: &[u8], after: &[u8], changed: &BTreeSet<usize>) ->
             out.extend(&expanded[suffix..]);
         }
     }
-    let mut start = *p.last().unwrap();
-    for &j in changed {
-        out.extend(&raw[start..b[j]]);
-        out.extend(&after[n[j]..n[j + 1]]);
-        start = b[j + 1];
+
+    // Method and body indices never move. Compare canonical records to decide
+    // which original byte ranges can be copied (including padded operands).
+    enum Records {
+        Methods,
+        Classes,
+        Bodies,
     }
-    out.extend(&raw[start..]);
+    for (kind, start, raw_offsets, old_offsets, new_offsets) in [
+        (
+            Records::Methods,
+            *p.last().unwrap(),
+            &r.methods,
+            &a.methods,
+            &z.methods,
+        ),
+        (
+            Records::Classes,
+            *r.methods.last().unwrap(),
+            &r.classes,
+            &a.classes,
+            &z.classes,
+        ),
+        (
+            Records::Bodies,
+            r.body_count,
+            &r.bodies,
+            &a.bodies,
+            &z.bodies,
+        ),
+    ] {
+        if raw_offsets.len() != old_offsets.len() || old_offsets.len() > new_offsets.len() {
+            return Err("Incompatible ABC record counts".into());
+        }
+        if old_offsets.len() == new_offsets.len() {
+            out.extend(&raw[start..raw_offsets[0]]);
+        } else {
+            put(&mut out, (new_offsets.len() - 1) as u32);
+        }
+        for j in 0..old_offsets.len() - 1 {
+            let next = &after[new_offsets[j]..new_offsets[j + 1]];
+            if &before[old_offsets[j]..old_offsets[j + 1]] == next {
+                out.extend(&raw[raw_offsets[j]..raw_offsets[j + 1]]);
+            } else {
+                if matches!(kind, Records::Bodies) && !changed.contains(&j) {
+                    return Err("Unselected method changed".into());
+                }
+                out.extend(next);
+            }
+        }
+        out.extend(&after[new_offsets[old_offsets.len() - 1]..*new_offsets.last().unwrap()]);
+        if matches!(kind, Records::Classes) {
+            out.extend(&raw[*r.classes.last().unwrap()..r.body_count]);
+        }
+    }
+    out.extend(&raw[*r.bodies.last().unwrap()..]);
     if Abc::parse(&out).map_err(err)?.serialize() != after {
         return Err("ABC verification failed".into());
     }
@@ -361,8 +470,9 @@ pub(super) fn transplant(
     let donor = one(owners(compiled, package, class), class)?;
     let old_private = private_names(&dst, owner);
     let mut private = BTreeMap::new();
-    for (key, ns) in private_names(compiled, donor) {
-        if let Some(&id) = old_private.get(&key) {
+    let donor_private = private_names(compiled, donor);
+    for (key, &ns) in &donor_private {
+        if let Some(&id) = old_private.get(key) {
             if id == 0 || ns == 0 || private.insert(ns, id).is_some_and(|v| v != id) {
                 return Err("Ambiguous class-private binding".into());
             }
@@ -375,7 +485,10 @@ pub(super) fn transplant(
     let used: BTreeSet<_> = compiled.pool.multinames.iter().map(|m| m.ns).collect();
     for (j, ns) in compiled.pool.namespaces.iter().enumerate() {
         let id = j as u32 + 1;
-        if ns.kind == ns_kind::PRIVATE && !used.contains(&id) {
+        if ns.kind == ns_kind::PRIVATE
+            && !private.contains_key(&id)
+            && (!used.contains(&id) || donor_private.values().any(|&v| v == id))
+        {
             let name = compiled
                 .pool
                 .string(ns.name)
@@ -390,7 +503,113 @@ pub(super) fn transplant(
     }
     let mut names = BTreeMap::new();
     let mut changed = BTreeSet::new();
-    for key in methods {
+    let mut functions = Functions {
+        base: dst.methods.len(),
+        ..Default::default()
+    };
+    for change in methods {
+        if let Some(key) = change.strip_prefix('-') {
+            let idx = member(&dst, owner, key)?;
+            let traits = if key.starts_with("static ") {
+                &mut dst.classes[owner].traits
+            } else {
+                &mut dst.instances[owner].traits
+            };
+            match traits[idx].data {
+                TraitData::Method { disp_id: 0, .. } => {}
+                TraitData::Slot { value_index: 0, .. }
+                    if !traits[idx + 1..]
+                        .iter()
+                        .any(|t| matches!(t.data, TraitData::Slot { slot_id: 0, .. })) => {}
+                _ => return Err(format!("Cannot safely remove indexed member {key}")),
+            }
+            traits.remove(idx);
+            continue;
+        }
+        if let Some(key) = change.strip_prefix('+') {
+            let idx = member(compiled, donor, key)?;
+            let stat = key.starts_with("static ");
+            let mut t = if stat {
+                &compiled.classes[donor].traits[idx]
+            } else {
+                &compiled.instances[donor].traits[idx]
+            }
+            .clone();
+            if t.kind & 0x20 != 0 {
+                return Err("Cannot add overrides".into());
+            }
+            for &id in &t.metadata {
+                let meta = compiled
+                    .metadatas
+                    .get(id as usize)
+                    .ok_or("Unknown metadata")?;
+                match compiled.pool.string(meta.name) {
+                    Some("__go_to_definition_help" | "__go_to_ctor_definition_help") => {}
+                    other => return Err(format!("Unsupported added metadata {other:?}")),
+                }
+            }
+            t.metadata.clear();
+            t.kind &= !0x40;
+            let mut map = Relocate {
+                functions: &mut functions,
+                private: &private,
+                src: &compiled.pool,
+                dst: &mut dst.pool,
+                names,
+            };
+            t.name = map.multiname(t.name, 0)?;
+            match &mut t.data {
+                TraitData::Method {
+                    disp_id,
+                    method_info,
+                } => {
+                    *disp_id = 0;
+                    let init = if stat {
+                        dst.classes[owner].cinit
+                    } else {
+                        dst.instances[owner].iinit
+                    };
+                    let src_init = if stat {
+                        compiled.classes[donor].cinit
+                    } else {
+                        compiled.instances[donor].iinit
+                    };
+                    let depth = |bodies: &[MethodBody], id: u32| {
+                        one(
+                            bodies
+                                .iter()
+                                .filter(|b| b.method == id)
+                                .map(|b| b.init_scope_depth as i64),
+                            "initializer depth",
+                        )
+                    };
+                    *method_info = map.functions.reserve(
+                        *method_info,
+                        depth(&dst.bodies, init)? - depth(&compiled.bodies, src_init)?,
+                        &BTreeSet::new(),
+                    )?;
+                }
+                TraitData::Slot {
+                    slot_id,
+                    type_index,
+                    value_index: 0,
+                    ..
+                } => {
+                    *slot_id = 0;
+                    *type_index = map.multiname(*type_index, 0)?;
+                }
+                _ => return Err("Unsupported new trait".into()),
+            }
+            names = map.names;
+            if stat {
+                &mut dst.classes[owner].traits
+            } else {
+                &mut dst.instances[owner].traits
+            }
+            .push(t);
+            continue;
+        }
+        let key = change;
         let id = method(&dst, owner, key)?;
         let from = method(compiled, donor, key)?;
         let signature = |a: &Abc, k: u32| -> Result<_> {
@@ -401,11 +620,13 @@ pub(super) fn transplant(
                 .chain([&info.return_type])
                 .map(|&t| multiname_to_string(&a.pool, t))
                 .collect::<Vec<_>>();
-            Ok((types, info.flags & 7))
+            Ok((types, info.flags & 5))
         };
         if signature(&dst, id)? != signature(compiled, from)? {
             return Err(format!("Incompatible signature: {key}"));
         }
+        let flags = &mut dst.methods[id as usize].flags;
+        *flags = (*flags & !2) | (compiled.methods[from as usize].flags & 2);
         let idx = one(
             dst.bodies
                 .iter()
@@ -425,6 +646,7 @@ pub(super) fn transplant(
             .max_scope_depth
             .checked_sub(replacement.init_scope_depth)
             .ok_or("Invalid scope depth")?;
+        let shift = original.init_scope_depth as i64 - replacement.init_scope_depth as i64;
         replacement.init_scope_depth = original.init_scope_depth;
         replacement.max_scope_depth = original
             .init_scope_depth
@@ -442,12 +664,13 @@ pub(super) fn transplant(
         }
         replacement.method = id;
         let mut map = Relocate {
+            functions: &mut functions,
             private: &private,
             src: &compiled.pool,
             dst: &mut dst.pool,
             names,
         };
-        map.body(&mut replacement)
+        map.body(&mut replacement, shift, &BTreeSet::new())
             .map_err(|e| format!("{key}: {e}"))?;
         if key == "append-constructor" {
             let mut prefix = original.code[..original.code.len() - 1].to_vec();
@@ -459,6 +682,45 @@ pub(super) fn transplant(
         }
         names = map.names;
         dst.bodies[idx] = replacement;
+    }
+    let mut cursor = 0;
+    while let Some((from, shift, slots)) = functions.pending.get(cursor).cloned() {
+        let mut m = compiled
+            .methods
+            .get(from as usize)
+            .ok_or("Missing nested method")?
+            .clone();
+        let mut b = one(
+            compiled.bodies.iter().filter(|v| v.method == from),
+            "nested body",
+        )?
+        .clone();
+        let mut map = Relocate {
+            functions: &mut functions,
+            private: &private,
+            src: &compiled.pool,
+            dst: &mut dst.pool,
+            names,
+        };
+        m.name = map.string(m.name)?;
+        for n in &mut m.param_names {
+            *n = map.string(*n)?;
+        }
+        for t in m.params.iter_mut().chain([&mut m.return_type]) {
+            *t = map.multiname(*t, 0)?;
+        }
+        for option in &mut m.options {
+            option.value = map.literal(option.kind, option.value)?;
+        }
+        b.method = dst.methods.len() as u32;
+        for v in [&mut b.init_scope_depth, &mut b.max_scope_depth] {
+            *v = u32::try_from(*v as i64 + shift).map_err(err)?;
+        }
+        map.body(&mut b, shift, &slots)?;
+        names = map.names;
+        dst.methods.push(m);
+        dst.bodies.push(b);
+        cursor += 1;
     }
     splice(raw, &before, &dst.serialize(), &changed)
 }
@@ -536,18 +798,19 @@ mod tests {
         let mut map = Relocate {
             src: &src,
             dst: &mut dst,
+            functions: &mut Functions::default(),
             private: &BTreeMap::new(),
             names: BTreeMap::new(),
         };
-        map.body(&mut body).unwrap();
+        map.body(&mut body, 0, &BTreeSet::new()).unwrap();
         assert_eq!(
             body.code,
             [0x10, 11, 0, 0, 0x2c, 128, 1, 0x1b, 8, 0, 0, 0, 0xfd, 0xff, 0xff, 0x47]
         );
         let e = body.exceptions[0];
         assert_eq!((e.start, e.end, e.target), (4, 7, 15));
-        body.code = vec![0x40, 1];
-        assert!(map.body(&mut body).is_err());
+        body.code = vec![0x58, 1];
+        assert!(map.body(&mut body, 0, &BTreeSet::new()).is_err());
     }
 
     #[test]

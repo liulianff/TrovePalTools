@@ -39,8 +39,9 @@ impl Folder {
             .collect()
     }
 }
+type Archive = (PathBuf, tmod::FileInfo);
 enum Opened {
-    Movie(Document),
+    Movie(Document, Option<Archive>),
     Binary(String, String),
     Choose(PathBuf, Vec<tmod::FileInfo>),
 }
@@ -50,6 +51,7 @@ fn load(path: PathBuf, entry: Option<tmod::FileInfo>, engine: Engine) -> Result<
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+    let mut archive = None;
     let (name, bytes) = if name.to_ascii_lowercase().ends_with(".tmod") {
         let selected = if let Some(file) = entry {
             file
@@ -66,6 +68,7 @@ fn load(path: PathBuf, entry: Option<tmod::FileInfo>, engine: Engine) -> Result<
             }
         };
         let bytes = tmod::swf_bytes(&path, &selected)?;
+        archive = Some((path, selected.clone()));
         (
             selected
                 .path
@@ -91,7 +94,7 @@ fn load(path: PathBuf, entry: Option<tmod::FileInfo>, engine: Engine) -> Result<
     if let Some(text) = trovepal_swf::binary_preview(&bytes) {
         return Ok(Opened::Binary(format!("{name} · {} B", bytes.len()), text));
     }
-    Document::open(name, bytes, engine).map(Opened::Movie)
+    Document::open(name, bytes, engine).map(|doc| Opened::Movie(doc, archive))
 }
 
 fn asset_key(a: &AssetInfo) -> String {
@@ -261,6 +264,7 @@ pub struct Workspace {
     asset_index: HashMap<String, AssetInfo>,
     file_search_keys: Vec<(String, String)>,
     asset_search_keys: Vec<(String, String)>,
+    archive: Option<Archive>,
     choices: Option<(PathBuf, Vec<tmod::FileInfo>)>,
     tree: Entity<TreeState>,
     search: Entity<InputState>,
@@ -348,6 +352,7 @@ impl Workspace {
             asset_index: HashMap::new(),
             file_search_keys: Vec::new(),
             asset_search_keys: Vec::new(),
+            archive: None,
             choices: None,
             tree,
             search,
@@ -657,7 +662,8 @@ impl Workspace {
                         this.status = t("swf.binaryPreview");
                         this.set_text(&text, w, cx);
                     }
-                    Ok(Opened::Movie(doc)) => {
+                    Ok(Opened::Movie(doc, archive)) => {
+                        this.archive = archive;
                         this.diagnostics = doc.warnings.join("\n");
                         this.rebuild_indexes(&doc);
                         this.doc = Some(Arc::new(doc))
@@ -958,6 +964,7 @@ impl Workspace {
                 .into(),
             ),
         });
+        let archive = self.archive.clone();
         let doc = self.doc.clone();
         let selected = self.selected.clone();
         cx.spawn_in(w, async move |this, cx| {
@@ -1007,7 +1014,14 @@ impl Workspace {
                     .background_executor()
                     .spawn(async move {
                         guard(|| match animate {
-                            _ if write_back => doc.write_back(&path, animate.as_deref()),
+                            _ if write_back => match archive {
+                                Some((source, entry)) => doc.write_back_tmod(
+                                    &path, animate.as_deref(), |original, movie| {
+                                        tmod::replace_swf(&source, &entry, original, movie)
+                                    },
+                                ),
+                                None => doc.write_back(&path, animate.as_deref()),
+                            },
                             Some(folder) => doc.export_project(&path, &folder),
                             None => doc.export(&path, mode, selected.as_ref()),
                         })
@@ -1157,7 +1171,7 @@ impl Render for Workspace {
                     .child(
                         crate::widgets::button("write-back")
                             .small()
-                            .label(t("swf.writeBack"))
+                            .label(t(if self.archive.is_some() { "swf.writeMod" } else { "swf.writeBack" }))
                             .disabled(!has_files || self.loading || self.exporting)
                             .render(&p)
                             .on_click(cx.listener(|this, _, w, cx| {
@@ -1733,7 +1747,7 @@ mod tests {
         assert!(text.starts_with("00000000  02 16 12"));
         assert!(text.contains("00000ff0  "));
         for file in ["inside.swf", "as3_loader.swf"] {
-            assert!(matches!(open(file), Opened::Movie(_)));
+            assert!(matches!(open(file), Opened::Movie(_, _)));
         }
     }
 
@@ -1742,6 +1756,66 @@ mod tests {
         assert!(matches_query("_kiwi/UI/Chat.as", "_kiwi.ui.chat"));
         assert!(matches_query("_kiwi/UI/Chat.as", "chat.as"));
         assert!(!matches_query("_kiwi/UI/Chat.as", "chat2"));
+    }
+
+    #[test]
+    #[ignore = "requires SWF_TMOD, SWF_REPLACEMENT and SWF_OUT"]
+    fn round_trip_real_archive() {
+        use std::{env, fs, path::PathBuf};
+        let path = PathBuf::from(env::var_os("SWF_TMOD").unwrap());
+        let output = PathBuf::from(env::var_os("SWF_OUT").unwrap()).join("roundtrip.tmod");
+        let replacement = fs::read(env::var_os("SWF_REPLACEMENT").unwrap()).unwrap();
+        let Opened::Movie(_, Some((source, entry))) = load(path, None, Engine::Fd).unwrap() else {
+            panic!("expected an archive containing one SWF");
+        };
+        let original = tmod::swf_bytes(&source, &entry).unwrap();
+        assert_ne!(original, replacement);
+        let bytes = tmod::replace_swf(&source, &entry, &original, &replacement).unwrap();
+        fs::OpenOptions::new().create_new(true).write(true).open(&output)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes)).unwrap();
+        let Opened::Movie(_, Some((_, updated))) = load(output.clone(), None, Engine::Fd).unwrap() else {
+            panic!("cannot reopen archive");
+        };
+        assert_eq!(updated.path, entry.path);
+        assert_eq!(tmod::swf_bytes(&output, &updated).unwrap(), replacement);
+        assert_eq!(tmod::swf_bytes(&source, &entry).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "requires SWF_FIXTURES, SWF_OUT, SWF_ANIMATE and Python"]
+    fn edit_friends_list_inside_archive() {
+        use std::{env, fs, path::PathBuf};
+        let work = PathBuf::from(env::var_os("SWF_OUT").unwrap()).join("friends");
+        fs::create_dir(&work).unwrap();
+        let source = work.join("original.tmod");
+        let fixture = PathBuf::from(env::var_os("SWF_FIXTURES").unwrap()).join("friendslist.swf");
+        let original = fs::read(fixture).unwrap();
+        let blob = tmod::build(&tmod::BuildInput {
+            name: "Friends".into(),
+            files: vec![
+                tmod::BuildFile { trove_path: "ui/friendslist.swf".into(), data: original.clone() },
+                tmod::BuildFile { trove_path: "ui/other.bin".into(), data: vec![13; 33000] },
+            ],
+            ..Default::default()
+        }).unwrap();
+        fs::write(&source, &blob).unwrap();
+        let Opened::Movie(doc, Some((path, entry))) = load(source.clone(), None, Engine::Fd).unwrap() else {
+            panic!("missing archive source");
+        };
+        let root = doc.export(&work, super::Output::ByDoAbc, None).unwrap();
+        let unit = root.join("doabc/000261/src/FriendsList_fla/ButtonLegend_31.as");
+        let text = fs::read_to_string(&unit).unwrap();
+        fs::write(&unit, text.replace("super();", "super(); this.alpha = 0.5;")).unwrap();
+        let rebuilt = doc.write_back_tmod(&unit, None, |old, new| {
+            tmod::replace_swf(&path, &entry, old, new)
+        }).unwrap();
+        assert_eq!(fs::read(source).unwrap(), blob);
+        let Opened::Movie(_, Some((_, updated))) = load(rebuilt.clone(), None, Engine::Fd).unwrap() else {
+            panic!("missing rebuilt archive");
+        };
+        let movie = tmod::swf_bytes(&rebuilt, &updated).unwrap();
+        assert_ne!(movie, original);
+        assert_eq!(movie, fs::read(doc.write_back(&unit, None).unwrap()).unwrap());
     }
 
     #[test]
@@ -1769,6 +1843,17 @@ mod tests {
         assert_eq!(entries.len(), 2);
         let b = entries.iter().find(|f| f.path.ends_with("b.swf")).unwrap();
         assert_eq!(tmod::swf_bytes(&path, b).unwrap(), vec![4; 1025]);
+        for size in [8, 32769] {
+            let data = vec![9; size];
+            let blob = tmod::replace_swf(&path, b, &vec![4; 1025], &data).unwrap();
+            let h = tmod::parse_header(&blob).unwrap();
+            let payload = tmod::decompress_data(&blob[h.header_size as usize..]).unwrap();
+            for (i, file) in h.files.iter().enumerate() {
+                let want = if i == 1 { data.clone() } else { vec![3 + i as u8; 1025] };
+                assert_eq!(&payload[file.offset as usize..][..file.length as usize], want);
+            }
+        }
+        assert!(tmod::replace_swf(&path, b, b"stale", b"change").is_err());
         std::fs::write(&path, payload(7)).unwrap();
         assert!(tmod::swf_bytes(&path, b).is_err());
         std::fs::remove_file(&path).unwrap();

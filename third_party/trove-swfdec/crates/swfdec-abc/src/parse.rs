@@ -29,7 +29,7 @@ fn has_exception_support(major: u16, minor: u16) -> bool {
     major > 46 || (major == 46 && minor > 15)
 }
 
-fn parse_abc(r: &mut AbcReader<'_>, mut mark: impl FnMut(bool, usize)) -> Result<Abc> {
+fn parse_abc(r: &mut AbcReader<'_>, mut mark: impl FnMut(Section, usize)) -> Result<Abc> {
     let minor = r.u16()?;
     let major = r.u16()?;
 
@@ -40,26 +40,26 @@ fn parse_abc(r: &mut AbcReader<'_>, mut mark: impl FnMut(bool, usize)) -> Result
     };
 
     // ---- constant pool ----
-    mark(false, r.pos());
+    mark(Section::Pool, r.pos());
     let int_count = r.u30()?;
     for _ in 1..int_count {
         abc.pool.ints.push(r.s32()?);
     }
 
-    mark(false, r.pos());
+    mark(Section::Pool, r.pos());
     let uint_count = r.u30()?;
     for _ in 1..uint_count {
         abc.pool.uints.push(r.u32()?);
     }
 
-    mark(false, r.pos());
+    mark(Section::Pool, r.pos());
     let double_count = r.u30()?;
     for _ in 1..double_count {
         abc.pool.doubles.push(r.d64()?);
     }
 
     if has_decimal_support(minor) {
-        mark(false, r.pos());
+        mark(Section::Pool, r.pos());
         let decimal_count = r.u30()?;
         for _ in 1..decimal_count {
             abc.pool.decimals.push(r.decimal()?);
@@ -67,26 +67,26 @@ fn parse_abc(r: &mut AbcReader<'_>, mut mark: impl FnMut(bool, usize)) -> Result
     }
 
     if has_float_support(major, minor) {
-        mark(false, r.pos());
+        mark(Section::Pool, r.pos());
         let float_count = r.u30()?;
         for _ in 1..float_count {
             abc.pool.floats.push(r.f32()?);
         }
     }
 
-    mark(false, r.pos());
+    mark(Section::Pool, r.pos());
     let string_count = r.u30()?;
     for _ in 1..string_count {
         abc.pool.strings.push(r.cpool_string()?);
     }
 
-    mark(false, r.pos());
+    mark(Section::Pool, r.pos());
     let namespace_count = r.u30()?;
     for _ in 1..namespace_count {
         abc.pool.namespaces.push(read_namespace(r)?);
     }
 
-    mark(false, r.pos());
+    mark(Section::Pool, r.pos());
     let ns_set_count = r.u30()?;
     for _ in 1..ns_set_count {
         let count = r.u30()?;
@@ -97,18 +97,20 @@ fn parse_abc(r: &mut AbcReader<'_>, mut mark: impl FnMut(bool, usize)) -> Result
         abc.pool.ns_sets.push(NsSet { ns });
     }
 
-    mark(false, r.pos());
+    mark(Section::Pool, r.pos());
     let multiname_count = r.u30()?;
     for _ in 1..multiname_count {
         abc.pool.multinames.push(read_multiname(r)?);
     }
 
     // ---- method infos ----
-    mark(false, r.pos());
+    mark(Section::Pool, r.pos());
     let methods_count = r.u30()?;
     for _ in 0..methods_count {
+        mark(Section::Method, r.pos());
         abc.methods.push(read_method_info(r)?);
     }
+    mark(Section::Method, r.pos());
 
     // ---- metadata ----
     let metadata_count = r.u30()?;
@@ -129,13 +131,16 @@ fn parse_abc(r: &mut AbcReader<'_>, mut mark: impl FnMut(bool, usize)) -> Result
     // ---- classes ----
     let class_count = r.u30()?;
     for _ in 0..class_count {
+        mark(Section::Class, r.pos());
         abc.instances.push(read_instance_info(r)?);
     }
     for _ in 0..class_count {
+        mark(Section::Class, r.pos());
         let cinit = r.u30()?;
         let traits = read_traits(r)?;
         abc.classes.push(ClassInfo { cinit, traits });
     }
+    mark(Section::Class, r.pos());
 
     // ---- scripts ----
     let script_count = r.u30()?;
@@ -146,9 +151,10 @@ fn parse_abc(r: &mut AbcReader<'_>, mut mark: impl FnMut(bool, usize)) -> Result
     }
 
     // ---- method bodies ----
+    mark(Section::BodyCount, r.pos());
     let bodies_count = r.u30()?;
     for _ in 0..bodies_count {
-        mark(true, r.pos());
+        mark(Section::Body, r.pos());
         let method = r.u30()?;
         let max_stack = r.u30()?;
         let local_count = r.u30()?;
@@ -189,7 +195,7 @@ fn parse_abc(r: &mut AbcReader<'_>, mut mark: impl FnMut(bool, usize)) -> Result
         });
     }
 
-    mark(true, r.pos());
+    mark(Section::Body, r.pos());
     Ok(abc)
 }
 
@@ -381,10 +387,35 @@ fn read_instance_info(r: &mut AbcReader<'_>) -> Result<InstanceInfo> {
 /// Locate pool tables and method bodies without normalizing their original encodings.
 /// Each vector ends with a sentinel at the end of the last record.
 pub fn record_offsets(bytes: &[u8]) -> Result<(Vec<usize>, Vec<usize>)> {
-    let mut pools = Vec::new();
-    let mut bodies = Vec::new();
-    parse_abc(&mut AbcReader::new(bytes), |body, at| {
-        if body { bodies.push(at); } else { pools.push(at); }
+    let layout = record_layout(bytes)?;
+    Ok((layout.pools, layout.bodies))
+}
+
+/// Byte boundaries for append-only ABC editing. Each record vector ends
+/// with a sentinel. Classes cover instances first, then static records.
+#[derive(Default)]
+pub struct Layout {
+    pub pools: Vec<usize>,
+    pub methods: Vec<usize>,
+    pub classes: Vec<usize>,
+    pub body_count: usize,
+    pub bodies: Vec<usize>,
+}
+pub fn record_layout(bytes: &[u8]) -> Result<Layout> {
+    let mut v = Layout::default();
+    parse_abc(&mut AbcReader::new(bytes), |part, at| match part {
+        Section::Pool => v.pools.push(at),
+        Section::Method => v.methods.push(at),
+        Section::Class => v.classes.push(at),
+        Section::BodyCount => v.body_count = at,
+        Section::Body => v.bodies.push(at),
     })?;
-    Ok((pools, bodies))
+    Ok(v)
+}
+enum Section {
+    Pool,
+    Method,
+    Class,
+    BodyCount,
+    Body,
 }
