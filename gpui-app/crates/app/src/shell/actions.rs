@@ -295,7 +295,10 @@ impl AppShell {
     /// 已登录时把账号用户名转发给已初始化的模组工具页。
     pub(crate) fn fill_mod_tools_author(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mt) = self.mod_tools.clone() {
-            mt.update(cx, |page, cx| page.fill_mod_tools_author(window, cx));
+            let username = self.logged_in_username();
+            mt.update(cx, |page, cx| {
+                page.fill_mod_tools_author(username.as_deref(), window, cx)
+            });
         }
     }
 
@@ -309,8 +312,18 @@ impl AppShell {
         match self.service.mod_preview_path(&self.mods_effective_target(), name) {
             Ok(path) => {
                 let mt = self.ensure_mod_tools(window, cx);
+                let game_dir = self.configured_game_dir();
+                let username = self.logged_in_username();
                 self.switch_page(Page::ModTools, cx);
-                mt.update(cx, |page, cx| page.open_mod_inspect_path(path, window, cx));
+                mt.update(cx, |page, cx| {
+                    page.open_mod_inspect_path(
+                        path,
+                        game_dir.as_deref(),
+                        username.as_deref(),
+                        window,
+                        cx,
+                    )
+                });
             }
             Err(e) => self.push_toast(e, crate::overlay::Tone::Danger, cx),
         }

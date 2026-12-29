@@ -115,6 +115,8 @@ pub(crate) struct ModToolsPage {
 impl ModToolsPage {
     pub(crate) fn new(
         host: WeakEntity<AppShell>,
+        game_dir: Option<PathBuf>,
+        username: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -159,7 +161,7 @@ impl ModToolsPage {
             create_yaml: true,
             _subs: vec![s1],
         };
-        page.ensure_mod_tools_defaults(window, cx);
+        page.ensure_mod_tools_defaults(game_dir.as_deref(), username.as_deref(), window, cx);
         page
     }
 
@@ -182,16 +184,11 @@ impl ModToolsPage {
             .flatten()
     }
 
-    fn logged_in_username(&self, cx: &Context<Self>) -> Option<String> {
-        self.host
-            .as_ref()
-            .and_then(|h| h.read_with(cx, |s, _| s.logged_in_username()).ok())
-            .flatten()
-    }
-
     fn push_toast(&self, msg: String, tone: Tone, cx: &mut Context<Self>) {
-        if let Some(h) = &self.host {
-            let _ = h.update(cx, |s, cx| s.push_toast(msg, tone, cx));
+        if let Some(h) = self.host.clone() {
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |s, cx| s.push_toast(msg, tone, cx));
+            });
         }
     }
 
@@ -569,24 +566,34 @@ impl ModToolsPage {
     }
 
     /// 已登录时把账号用户名自动填入空的作者输入框（不覆盖用户手动输入）。
-    pub(crate) fn fill_mod_tools_author(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(username) = self.logged_in_username(cx) else {
+    pub(crate) fn fill_mod_tools_author(
+        &self,
+        username: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(username) = username.map(str::trim).filter(|u| !u.is_empty()) else {
             return;
         };
         if self.author.read(cx).value().trim().is_empty() {
-            self
-                .author
-                .update(cx, |st, cx| st.set_value(username, window, cx));
+            self.author
+                .update(cx, |st, cx| st.set_value(username.to_string(), window, cx));
         }
     }
 
     /// 进入模组工具页时自动填充基于游戏目录的默认路径（仅补空，不覆盖用户修改）。
-    pub(crate) fn ensure_mod_tools_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.fill_mod_tools_author(window, cx);
+    pub(crate) fn ensure_mod_tools_defaults(
+        &mut self,
+        game_dir: Option<&Path>,
+        username: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fill_mod_tools_author(username, window, cx);
         if self.defaults_applied {
             return;
         }
-        let Some(game_dir) = self.configured_game_dir(cx) else {
+        let Some(game_dir) = game_dir else {
             return;
         };
         let mods_dir = game_dir.join("mods");
@@ -600,7 +607,7 @@ impl ModToolsPage {
         // 自动从 Trove.cfg (LastModVersion) / manifest.txt 获取游戏模组版本
         let gv = self.game_ver.clone();
         if gv.read(cx).value().trim().is_empty() {
-            if let Some(ver) = read_game_version(&game_dir) {
+            if let Some(ver) = read_game_version(game_dir) {
                 gv.update(cx, |st, cx| st.set_value(&ver, window, cx));
             }
         }
@@ -611,10 +618,12 @@ impl ModToolsPage {
     pub(crate) fn open_mod_inspect_path(
         &mut self,
         path: PathBuf,
+        game_dir: Option<&Path>,
+        username: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_mod_tools_defaults(window, cx);
+        self.ensure_mod_tools_defaults(game_dir, username, window, cx);
         self.tab = ModToolsTab::Unpack;
         let path_str = path.to_string_lossy().to_string();
         self
@@ -709,6 +718,8 @@ impl ModToolsPage {
     pub(crate) fn mod_tools_handle_drop(
         &mut self,
         paths: Vec<PathBuf>,
+        game_dir: Option<&Path>,
+        username: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -720,7 +731,7 @@ impl ModToolsPage {
                 .map(|e| e.eq_ignore_ascii_case("tmod"))
                 .unwrap_or(false)
         {
-            self.open_mod_inspect_path(paths[0].clone(), window, cx);
+            self.open_mod_inspect_path(paths[0].clone(), game_dir, username, window, cx);
             return;
         }
         self.tab = ModToolsTab::Pack;

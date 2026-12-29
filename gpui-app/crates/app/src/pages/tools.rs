@@ -43,14 +43,16 @@ pub(crate) struct ToolsPage {
 impl ToolsPage {
     pub(crate) fn new(
         host: WeakEntity<AppShell>,
+        game_dir: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_inner(Some(host), window, cx)
+        Self::new_inner(Some(host), game_dir, window, cx)
     }
 
     fn new_inner(
         host: Option<WeakEntity<AppShell>>,
+        game_dir: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -85,7 +87,7 @@ impl ToolsPage {
             tfa_pack_out: mk(t_shared("tools.tfaOutputPh"), "", window, cx),
             tfa_chunk_mb: mk("4".into(), "4", window, cx),
         };
-        page.ensure_defaults(window, cx);
+        page.ensure_defaults(game_dir.as_deref(), window, cx);
         page
     }
 
@@ -101,16 +103,11 @@ impl ToolsPage {
             .unwrap_or_else(|| crate::theme::palette(crate::theme::Skin::Refined, true))
     }
 
-    fn configured_game_dir(&self, cx: &Context<Self>) -> Option<PathBuf> {
-        self.host
-            .as_ref()
-            .and_then(|h| h.read_with(cx, |s, _| s.configured_game_dir()).ok())
-            .flatten()
-    }
-
     fn push_toast(&self, msg: String, tone: Tone, cx: &mut Context<Self>) {
-        if let Some(h) = &self.host {
-            let _ = h.update(cx, |s, cx| s.push_toast(msg, tone, cx));
+        if let Some(h) = self.host.clone() {
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |s, cx| s.push_toast(msg, tone, cx));
+            });
         }
     }
 
@@ -134,11 +131,16 @@ impl ToolsPage {
     }
 
     /// 自动填充 TFA 默认路径（基于已配置的游戏根目录，仅补空）。
-    pub(crate) fn ensure_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_defaults(
+        &mut self,
+        game_dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.defaults_applied {
             return;
         }
-        let Some(game_dir) = self.configured_game_dir(cx) else {
+        let Some(game_dir) = game_dir else {
             return;
         };
 
@@ -149,7 +151,7 @@ impl ToolsPage {
         } else if lang_zh.join("index.tfi").is_file() {
             lang_zh
         } else {
-            game_dir.clone()
+            game_dir.to_path_buf()
         };
         let tfa_unpacked = game_dir.join("extracted_tfa");
         let tfa_packed = game_dir.join("packed_tfa");

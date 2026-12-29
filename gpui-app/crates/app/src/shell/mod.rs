@@ -558,7 +558,8 @@ impl AppShell {
             return tools.clone();
         }
         let host = cx.entity().downgrade();
-        let tools = cx.new(|cx| crate::pages::tools::ToolsPage::new(host, window, cx));
+        let game_dir = self.configured_game_dir();
+        let tools = cx.new(|cx| crate::pages::tools::ToolsPage::new(host, game_dir, window, cx));
         self.tools = Some(tools.clone());
         tools
     }
@@ -572,7 +573,11 @@ impl AppShell {
             return mt.clone();
         }
         let host = cx.entity().downgrade();
-        let mt = cx.new(|cx| crate::pages::mod_tools::ModToolsPage::new(host, window, cx));
+        let game_dir = self.configured_game_dir();
+        let username = self.logged_in_username();
+        let mt = cx.new(|cx| {
+            crate::pages::mod_tools::ModToolsPage::new(host, game_dir, username, window, cx)
+        });
         self.mod_tools = Some(mt.clone());
         mt
     }
@@ -586,7 +591,10 @@ impl AppShell {
             return lp.clone();
         }
         let host = cx.entity().downgrade();
-        let lp = cx.new(|cx| crate::pages::lang_parser::LangParserPage::new(host, window, cx));
+        let game_dir = self.configured_game_dir();
+        let lp = cx.new(|cx| {
+            crate::pages::lang_parser::LangParserPage::new(host, game_dir, window, cx)
+        });
         self.lang_parser = Some(lp.clone());
         lp
     }
@@ -1315,8 +1323,18 @@ impl Render for AppShell {
                 }
                 if this.page == Page::ModTools {
                     let mt = this.ensure_mod_tools(window, cx);
+                    let game_dir = this.configured_game_dir();
+                    let username = this.logged_in_username();
                     let dropped = paths.paths().to_vec();
-                    mt.update(cx, |page, cx| page.mod_tools_handle_drop(dropped, window, cx));
+                    mt.update(cx, |page, cx| {
+                        page.mod_tools_handle_drop(
+                            dropped,
+                            game_dir.as_deref(),
+                            username.as_deref(),
+                            window,
+                            cx,
+                        )
+                    });
                     return;
                 }
                 if this.page == Page::LangParser {

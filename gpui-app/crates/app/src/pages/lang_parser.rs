@@ -5,7 +5,7 @@
 //! - 主工作区采用单一圆角容器内的单线分割（左文件栏 + 右键值表），两侧均为 `v_virtual_list`
 //!   预估行高虚拟滚动，无双层边框与冗余留白
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::base::{VirtualListScrollHandle, h_flex, v_flex, v_virtual_list};
@@ -90,14 +90,16 @@ pub(crate) struct LangParserPage {
 impl LangParserPage {
     pub(crate) fn new(
         host: WeakEntity<AppShell>,
+        game_dir: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_inner(Some(host), window, cx)
+        Self::new_inner(Some(host), game_dir, window, cx)
     }
 
     fn new_inner(
         host: Option<WeakEntity<AppShell>>,
+        game_dir: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -145,7 +147,7 @@ impl LangParserPage {
             defaults_applied: false,
             _subs: vec![s1, s2],
         };
-        page.ensure_lang_parser_defaults(window, cx);
+        page.ensure_lang_parser_defaults(game_dir.as_deref());
         page
     }
 
@@ -161,16 +163,11 @@ impl LangParserPage {
             .unwrap_or_else(|| crate::theme::palette(crate::theme::Skin::Refined, true))
     }
 
-    fn configured_game_dir(&self, cx: &Context<Self>) -> Option<PathBuf> {
-        self.host
-            .as_ref()
-            .and_then(|h| h.read_with(cx, |s, _| s.configured_game_dir()).ok())
-            .flatten()
-    }
-
     fn push_toast(&self, msg: String, tone: Tone, cx: &mut Context<Self>) {
-        if let Some(h) = &self.host {
-            let _ = h.update(cx, |s, cx| s.push_toast(msg, tone, cx));
+        if let Some(h) = self.host.clone() {
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |s, cx| s.push_toast(msg, tone, cx));
+            });
         }
     }
 
@@ -288,15 +285,11 @@ impl LangParserPage {
     }
 
     /// 扫描游戏内已安装的语言目录快捷项（不自动选中或触发解析）。
-    pub(crate) fn ensure_lang_parser_defaults(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn ensure_lang_parser_defaults(&mut self, game_dir: Option<&Path>) {
         if self.defaults_applied {
             return;
         }
-        let Some(game_dir) = self.configured_game_dir(cx) else {
+        let Some(game_dir) = game_dir else {
             return;
         };
         let langs_root = game_dir.join("languages");
