@@ -3051,9 +3051,95 @@ impl AppShell {
         );
     }
 
-    /// 主题切换:直接应用(用户拍板不要扩散动画——GPUI 做不出 web View
-    /// Transition 的双主题圆形裁切,半透明幽灵盘方案也被否了)
-    fn cycle_ui_lang(&mut self, cx: &mut Context<Self>) {
+    /// 主题切换
+    pub(crate) fn refresh_input_placeholders(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::pages::t_shared;
+        let set_in = |e: &Entity<InputState>, key: &str, w: &mut Window, cx: &mut Context<Self>| {
+            e.update(cx, |s, cx| s.set_placeholder(t_shared(key), w, cx));
+        };
+        let set_ta = |e: &Entity<gpui_kit::component::input::TextareaState>,
+                      key: &str,
+                      w: &mut Window,
+                      cx: &mut Context<Self>| {
+            e.update(cx, |s, cx| s.set_placeholder(t_shared(key), w, cx));
+        };
+
+        set_in(&self.search, "mods.searchPh", window, cx);
+        set_in(&self.custom_live, "settings.customLivePh", window, cx);
+        set_in(&self.custom_pts, "settings.customPTSPh", window, cx);
+        set_in(&self.github_proxy_input, "about.githubProxyPh", window, cx);
+        set_in(&self.gate_path, "gatemodal.pathPh", window, cx);
+
+        set_in(&self.catalog.search, "catalog.searchPh", window, cx);
+
+        set_in(
+            &self.feedback.manual_code_input,
+            "feedback.auth.manualCodePh",
+            window,
+            cx,
+        );
+        set_in(&self.feedback.title_input, "feedback.form.titlePh", window, cx);
+        set_ta(
+            &self.feedback.content_input,
+            "feedback.form.contentPh",
+            window,
+            cx,
+        );
+        set_in(
+            &self.feedback.contact_input,
+            "feedback.form.contactPh",
+            window,
+            cx,
+        );
+        set_ta(&self.feedback.reply_input, "feedback.mine.replyPh", window, cx);
+
+        set_in(&self.lang_parser.path_input, "langparser.pathPh", window, cx);
+        set_in(
+            &self.lang_parser.search_input,
+            "langparser.searchPh",
+            window,
+            cx,
+        );
+        set_in(
+            &self.lang_parser.file_filter,
+            "langparser.fileFilterPh",
+            window,
+            cx,
+        );
+
+        set_in(
+            &self.mod_tools.inspect_filter,
+            "modtools.fileFilterPh",
+            window,
+            cx,
+        );
+        set_in(&self.mod_tools.pack_out, "tools.tmodOutPh", window, cx);
+        set_in(&self.mod_tools.name, "tools.tmodName", window, cx);
+        set_in(&self.mod_tools.author, "tools.tmodAuthor", window, cx);
+        set_in(&self.mod_tools.game_ver, "tools.tmodGameVer", window, cx);
+        set_in(&self.mod_tools.tags, "tools.tmodTags", window, cx);
+        set_in(&self.mod_tools.notes, "tools.tmodNotes", window, cx);
+        set_in(&self.mod_tools.preview_path, "tools.tmodPreview", window, cx);
+        set_in(&self.mod_tools.unpack_src, "tools.tmodFilePh", window, cx);
+        set_in(&self.mod_tools.unpack_out, "tools.tmodOutPh", window, cx);
+
+        set_in(&self.tools.tfa_unpack_src, "tools.tfaSourcePh", window, cx);
+        set_in(&self.tools.tfa_unpack_out, "tools.tfaOutputPh", window, cx);
+        set_in(&self.tools.tfa_pack_src, "tools.tfaPackSourcePh", window, cx);
+        set_in(&self.tools.tfa_pack_out, "tools.tfaOutputPh", window, cx);
+
+        #[cfg(feature = "swf")]
+        if let Some(swf) = &self.swf {
+            let swf = swf.clone();
+            swf.update(cx, |ws, cx| ws.refresh_placeholders(window, cx));
+        }
+    }
+
+    fn cycle_ui_lang(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ui_langs.is_empty() {
             self.ui_langs = i18n::langs();
         }
@@ -3068,7 +3154,7 @@ impl AppShell {
             .map(|i| (i + 1) % self.ui_langs.len())
             .unwrap_or(0);
         let next_code = self.ui_langs[next_ix].code.clone();
-        self.switch_ui_lang(&next_code, cx);
+        self.switch_ui_lang(&next_code, window, cx);
     }
 
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -5025,7 +5111,7 @@ impl AppShell {
                             p.ink3
                         }),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_ui_lang(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.cycle_ui_lang(window, cx)))
                 })
                 .child({
                     // 主题钮（prism：30×28 描边硬阴影，图标随明暗换色）

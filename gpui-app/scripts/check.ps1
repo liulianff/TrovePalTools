@@ -105,7 +105,7 @@ Step "i18n 键一致性检查" {
         (Join-Path $root "crates/app/src"),
         (Join-Path $repoRoot "crates/trovepal-core/src")
     )
-    $rx = [regex]'\bi18n::t[f]?\(\s*"([^"]+)"'
+    $rx = [regex]'\b(?:i18n::t[f]?|t_shared)\(\s*"([^"]+)"'
     $missing = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($d in $scanDirs) {
         Get-ChildItem -LiteralPath $d -Recurse -Filter "*.rs" | ForEach-Object {

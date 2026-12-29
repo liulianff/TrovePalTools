@@ -52,7 +52,7 @@ jobs:
           if ($onlyZh.Count -gt 0 -or $onlyEn.Count -gt 0) {
             throw "i18n parity mismatch: only_zh=$($onlyZh.Count) only_en=$($onlyEn.Count)"
           }
-          $rx = [regex]'\bi18n::t[f]?\(\s*"([^"]+)"'
+          $rx = [regex]'\b(?:i18n::t[f]?|t_shared)\(\s*"([^"]+)"'
           $missing = [System.Collections.Generic.HashSet[string]]::new()
           foreach ($d in @("gpui-app/crates/app/src", "crates/trovepal-core/src")) {
             Get-ChildItem $d -Recurse -Filter "*.rs" | ForEach-Object {

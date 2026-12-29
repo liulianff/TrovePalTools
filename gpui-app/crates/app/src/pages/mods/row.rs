@@ -48,9 +48,9 @@ impl AppShell {
         let thumb_box = crate::widgets::with_tip(
             thumb_box.child(thumb_el),
             if thumb.is_some() {
-                i18n::t("modrow.viewPreview")
+                crate::pages::t_shared("modrow.viewPreview")
             } else {
-                i18n::t("modrow.noPreview")
+                crate::pages::t_shared("modrow.noPreview")
             },
         );
 
@@ -170,7 +170,7 @@ impl AppShell {
                 div()
                     .text_size(px(11.5))
                     .text_color(p.ink3)
-                    .child(i18n::t("modrow.unknownAuthor")),
+                    .child(crate::pages::t_shared("modrow.unknownAuthor")),
             );
         }
         if !m.date.is_empty() {
@@ -192,7 +192,7 @@ impl AppShell {
         // 点击跳到目录页并预填该模组搜索,直接看到带「更新」按钮的行
         if self.mods_update.as_ref().map(|s| s.contains_key(&m.file_name)).unwrap_or(false) {
             let (fg, border, bg) = p.tone_colors(crate::theme::Tone::Amber);
-            let badge = widgets::badge(p, i18n::t("mods.hasUpdate"), fg, border, bg, false, true);
+            let badge = widgets::badge(p, crate::pages::t_shared("mods.hasUpdate"), fg, border, bg, false, true);
             let upd_stem = file_name.clone();
             meta_row = meta_row.child(crate::widgets::with_tip(
                 div()
@@ -203,7 +203,7 @@ impl AppShell {
                         this.jump_to_catalog_update(upd_stem.to_string(), window, cx);
                     }))
                     .child(badge),
-                i18n::t("mods.hasUpdateTip"),
+                crate::pages::t_shared("mods.hasUpdateTip"),
             ));
         }
 
@@ -280,9 +280,9 @@ impl AppShell {
             .child({
                 let n = file_name.clone();
                 let tip = if enabled {
-                    i18n::t("mods.disableTip")
+                    crate::pages::t_shared("mods.disableTip")
                 } else {
-                    i18n::t("mods.enableTip")
+                    crate::pages::t_shared("mods.enableTip")
                 };
                 div().pl(px(4.)).child(crate::widgets::with_tip(
                     widgets::toggle(

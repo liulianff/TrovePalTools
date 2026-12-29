@@ -327,15 +327,19 @@ impl AppShell {
         let mut lang_row = h_flex().items_center().flex_wrap().gap(px(5.));
         for l in &self.ui_langs {
             let code = l.code.clone();
-            lang_row = lang_row.child(self.mods_chip(
-                p,
-                SharedString::from(format!("uilang-{}", l.code)),
-                l.name.clone(),
-                code == self.cfg.ui_lang,
-                false,
-                move |this, cx| this.switch_ui_lang(&code, cx),
-                cx,
-            ));
+            let active = code == self.cfg.ui_lang;
+            lang_row = lang_row.child(
+                crate::shared_ui::mods_chip(
+                    p,
+                    gpui_kit::ElementId::from(SharedString::from(format!("uilang-{}", l.code))),
+                    l.name.clone(),
+                    active,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.switch_ui_lang(&code, window, cx)
+                })),
+            );
         }
         let anim = widgets::toggle(
             p,
@@ -572,8 +576,13 @@ impl AppShell {
         )
     }
 
-    /// 切换界面语言(保存即生效;托盘 tooltip 同步刷新)。
-    pub(crate) fn switch_ui_lang(&mut self, code: &str, cx: &mut Context<Self>) {
+    /// 切换界面语言(保存即生效;托盘 tooltip 与常驻输入框 placeholder 同步刷新)。
+    pub(crate) fn switch_ui_lang(
+        &mut self,
+        code: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if code == self.cfg.ui_lang {
             return;
         }
@@ -585,6 +594,7 @@ impl AppShell {
                 self.ui_langs = i18n::langs();
                 self.saved_at = Some(Instant::now());
                 if lang_changed {
+                    self.refresh_input_placeholders(window, cx);
                     let tip = format!(
                         "{} - {}",
                         trovepal_core::service::APP_NAME,

@@ -41,7 +41,7 @@ impl Folder {
 }
 type Archive = (PathBuf, tmod::FileInfo);
 enum Opened {
-    Movie(Document, Option<Archive>),
+    Movie(Box<Document>, Option<Archive>),
     Binary(String, String),
     Choose(PathBuf, Vec<tmod::FileInfo>),
 }
@@ -94,7 +94,7 @@ fn load(path: PathBuf, entry: Option<tmod::FileInfo>, engine: Engine) -> Result<
     if let Some(text) = trovepal_swf::binary_preview(&bytes) {
         return Ok(Opened::Binary(format!("{name} · {} B", bytes.len()), text));
     }
-    Document::open(name, bytes, engine).map(|doc| Opened::Movie(doc, archive))
+    Document::open(name, bytes, engine).map(|doc| Opened::Movie(Box::new(doc), archive))
 }
 
 fn asset_key(a: &AssetInfo) -> String {
@@ -291,6 +291,12 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
 }
 impl Workspace {
+    pub(crate) fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| {
+            s.set_placeholder(crate::pages::t_shared("swf.search"), window, cx);
+        });
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("swf.search")));
         let tree = cx.new(|cx| TreeState::new(cx));
@@ -666,7 +672,7 @@ impl Workspace {
                         this.archive = archive;
                         this.diagnostics = doc.warnings.join("\n");
                         this.rebuild_indexes(&doc);
-                        this.doc = Some(Arc::new(doc))
+                        this.doc = Some(Arc::from(doc))
                     }
                     Err(e) => this.status = e,
                 }

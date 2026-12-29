@@ -53,6 +53,11 @@ pub(crate) fn open_dir_in_explorer(dir: &str) {
     }
 }
 
+/// 零拷贝取界面文案（命中时直接复用 `Arc<str>`，避免热路径每帧堆分配 `String`）。
+pub(crate) fn t_shared(key: &str) -> gpui_kit::SharedString {
+    gpui_kit::SharedString::from(i18n::t_arc(key))
+}
+
 /// 取文案；键不存在时回落到给定文本（`i18n::t` 缺键会原样返回键名）。
 pub(crate) fn t_or(key: &str, fallback: &str) -> String {
     let v = i18n::t(key);

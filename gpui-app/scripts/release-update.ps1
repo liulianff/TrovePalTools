@@ -41,7 +41,8 @@ param(
     [switch]$Upload,
     [string]$DeployUser = 'root',
     [string]$DeployHost = '',
-    [string]$BackendPath = ''
+    [string]$BackendPath = '',
+    [string]$Profile = 'release'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,8 +72,9 @@ $WorkspaceToml = Join-Path $AppRoot 'Cargo.toml'
 # 2026-12 起域核心搬到仓库根 crates/trovepal-core（原 gpui-app/crates/core），
 # 版本号写的是它的 service.rs，别再用旧路径。
 $ServiceRs = Join-Path $RepoRoot 'crates\trovepal-core\src\service.rs'
+$CoreCargoToml = Join-Path $RepoRoot 'crates\trovepal-core\Cargo.toml'
 $TargetDir = if ($env:TROVEPAL_GPUI_TARGET_DIR) { $env:TROVEPAL_GPUI_TARGET_DIR } else { Join-Path $AppRoot 'target' }
-$Profile = 'fast'
+if ([string]::IsNullOrWhiteSpace($Profile)) { $Profile = 'release' }
 $BinName = 'TrovePalTools.exe'
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -131,6 +133,12 @@ if ($currentVersion -ne $targetVersion) {
     $newSvc = [regex]::Replace($svc, 'pub const APP_VERSION: &str = "[^"]+";', "pub const APP_VERSION: &str = `"$targetVersion`";")
     if ($newSvc -notmatch [regex]::Escape($targetVersion)) { Stop-Flow 'service.rs 的 APP_VERSION 未改成功' }
     [System.IO.File]::WriteAllText($ServiceRs, $newSvc, $Utf8NoBom)
+
+    if (Test-Path -LiteralPath $CoreCargoToml) {
+        $coreText = [System.IO.File]::ReadAllText($CoreCargoToml, [Text.Encoding]::UTF8)
+        $newCore = [regex]::Replace($coreText, '(?m)^version\s*=\s*"[^"]+"', "version = `"$targetVersion`"", 1)
+        [System.IO.File]::WriteAllText($CoreCargoToml, $newCore, $Utf8NoBom)
+    }
 }
 
 # ---------------------------------------------------------------- 构建

@@ -201,7 +201,7 @@ impl AppShell {
             };
         }
         let tone = if active { p.bad_text } else { p.ink3 };
-        let chip = crate::widgets::with_tip(chip, i18n::t("mods.conflictChipTip"))
+        let chip = crate::widgets::with_tip(chip, crate::pages::t_shared("mods.conflictChipTip"))
             .child(
                 // 警告三角用图标而不是文案里的 "⚠"：文本里的 U+26A0 会被系统彩色 emoji
                 // 字体接管，颜色不跟随皮肤/状态，看起来永远像"已告警"。
@@ -215,7 +215,7 @@ impl AppShell {
                             .font_weight(widgets::W550)
                             .text_color(tone)
                             .whitespace_nowrap()
-                            .child(i18n::t("mods.conflictChip")),
+                            .child(crate::pages::t_shared("mods.conflictChip")),
                     ),
             );
         chip.on_click(cx.listener(|this, _, _, cx| {
@@ -257,7 +257,7 @@ impl AppShell {
             };
         }
         let tone = if active { p.warn } else { p.ink3 };
-        let chip = crate::widgets::with_tip(chip, i18n::t("mods.updateFilterTip"))
+        let chip = crate::widgets::with_tip(chip, crate::pages::t_shared("mods.updateFilterTip"))
             .child(
                 h_flex()
                     .items_center()
@@ -269,7 +269,7 @@ impl AppShell {
                             .font_weight(widgets::W550)
                             .text_color(tone)
                             .whitespace_nowrap()
-                            .child(i18n::t("mods.hasUpdate")),
+                            .child(crate::pages::t_shared("mods.hasUpdate")),
                     ),
             )
             .on_click(cx.listener(|this, _, _, cx| {

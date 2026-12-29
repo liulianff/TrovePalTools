@@ -2,7 +2,7 @@
 # TrovePal Tools (GPUI Kit) · 一键发版入口
 #
 # 依次执行：
-#   1. scripts\release-update.ps1     改版本 → fast 构建 → .gz → 双签 →（可选）上传
+#   1. scripts\release-update.ps1     改版本 → release 构建 → .gz → 双签 →（可选）上传
 #   2. scripts\release-installer.ps1  release 构建 → NSIS 安装包 → minisign →（可选）上传
 #
 # 用法（在 gpui-app 目录下）：
@@ -27,7 +27,8 @@ param(
     [switch]$Upload,
     [string]$DeployUser = 'root',
     [string]$DeployHost = '',
-    [string]$BackendPath = ''
+    [string]$BackendPath = '',
+    [string]$Profile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,6 +63,7 @@ if (-not [string]::IsNullOrWhiteSpace($BackendPath)) { $common['BackendPath'] = 
 if (-not $SkipUpdate) {
     Write-Host "=== [1/2] release-update.ps1 ===" -ForegroundColor Cyan
     $updateParams = $common.Clone()
+    if (-not [string]::IsNullOrWhiteSpace($Profile)) { $updateParams['Profile'] = $Profile }
     if ($DryRun) { $updateParams['DryRun'] = $true }
     & (Join-Path $PSScriptRoot 'release-update.ps1') @updateParams
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
