@@ -1065,6 +1065,19 @@ pub fn read_hkcu_string(_path: &str, _value: &str) -> String {
     String::new()
 }
 
+/// 读 HKCU 某子键的二进制值（如 `StartupApproved\Run`）
+#[cfg(windows)]
+pub fn read_hkcu_binary(path: &str, value: &str) -> Option<Vec<u8>> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(path, KEY_READ).ok()?;
+    key.get_raw_value(value).ok().map(|v| v.bytes)
+}
+
+#[cfg(not(windows))]
+pub fn read_hkcu_binary(_path: &str, _value: &str) -> Option<Vec<u8>> {
+    None
+}
+
 /// 枚举 HKCU 某根下的子键名
 #[cfg(windows)]
 pub fn enum_hkcu_subkeys(root_path: &str) -> Vec<String> {
@@ -1383,6 +1396,10 @@ mod stub {
 
     pub fn read_hkcu_string(_path: &str, _value: &str) -> String {
         String::new()
+    }
+
+    pub fn read_hkcu_binary(_path: &str, _value: &str) -> Option<Vec<u8>> {
+        None
     }
 
     pub fn enum_hkcu_subkeys(_root_path: &str) -> Vec<String> {

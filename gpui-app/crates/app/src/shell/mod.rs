@@ -459,6 +459,8 @@ pub struct AppShell {
     pub(crate) mod_toggle_busy: std::collections::HashSet<String>,
     /// 设置页「已保存」徽章时间戳
     pub(crate) saved_at: Option<std::time::Instant>,
+    /// 开机自启是否被 Windows 启动应用或安全软件禁用
+    pub(crate) autostart_blocked: bool,
     /// hosts 加速：当前块状态（是否存在/UU 冲突）
     pub(crate) hosts_status: trovepal_core::hosts::Status,
     /// hosts 加速后台操作在途（检测/应用/还原/启动）
@@ -621,6 +623,7 @@ impl AppShell {
         };
         // 提权状态进程内不会变，启动时算一次，别放进渲染路径（每帧一次 OpenProcessToken）
         let elevated_init = service.is_elevated();
+        let autostart_blocked = service.autostart_blocked_by_system();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("mods.searchPh")));
         let custom_live = cx.new(|cx| {
             InputState::new(window, cx)
@@ -793,6 +796,7 @@ impl AppShell {
             mod_conflict_ask: None,
             mod_toggle_busy: std::collections::HashSet::new(),
             saved_at: None,
+            autostart_blocked,
             hosts_status: Default::default(),
             hosts_busy: false,
             hosts_last: None,

@@ -29,6 +29,7 @@ RequestExecutionLevel user
 !define REG_UNINST "Software\Microsoft\Windows\CurrentVersion\Uninstall\TrovePalToolsGpui"
 !define REG_CLASS "Software\Classes\trovepal"
 !define REG_RUN "Software\Microsoft\Windows\CurrentVersion\Run"
+!define REG_STARTUP_APPROVED "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
 !ifndef VERSION
   !define VERSION "0.0.0"
@@ -215,8 +216,10 @@ Section "Uninstall"
   RMDir /r "$SMPROGRAMS\${PRODUCT_NAME}"
   DeleteRegKey HKCU "${REG_UNINST}"
   DeleteRegKey HKCU "${REG_CLASS}"
-  ; 自启 Run 值与 mygo 线同名,但两版各自启动时按配置自愈,删掉是安全的
+  ; 清理自启 Run 值与 StartupApproved 禁用标记（兼容旧 mygo 线值名）
+  DeleteRegValue HKCU "${REG_RUN}" "${PRODUCT_NAME}"
   DeleteRegValue HKCU "${REG_RUN}" "trovepal-tools"
+  DeleteRegValue HKCU "${REG_STARTUP_APPROVED}" "${PRODUCT_NAME}"
   ; 用户数据 %LOCALAPPDATA%\TrovePalTools(配置/缓存/字体/模组配置备份):
   ; 默认保留,卸载页勾选「删除用户数据」或静默传 /DELETEUSERDATA 才删
   ${If} $DeleteUserData == "1"

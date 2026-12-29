@@ -268,7 +268,7 @@ impl Service {
         }
         crate::selfupdate::set_runtime_github_proxy(&cfg.github_proxy);
         if old.auto_start != cfg.auto_start {
-            if let Err(e) = apply_autostart(cfg.auto_start) {
+            if let Err(e) = apply_autostart(cfg.auto_start, true) {
                 diag::error(
                     "config",
                     format!("写开机自启注册表失败 enabled={} err={e}", cfg.auto_start),
@@ -277,6 +277,55 @@ impl Service {
             }
         }
         Ok(lang_changed)
+    }
+
+    /// 启动时同步开机自启注册表项。
+    /// 调试构建或从 Cargo `target/<profile>` 启动时跳过，避免覆盖正式安装路径。
+    pub fn sync_autostart_on_startup(&self) {
+        let cfg = self.updater.config();
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|_| appdata::exe_dir().join(format!("{}.exe", env!("CARGO_PKG_NAME"))));
+        if cfg!(debug_assertions) || is_cargo_target_exe(&exe) {
+            diag::debug(
+                "config",
+                format!("跳过启动期开机自启同步（开发构建） exe={}", exe.display()),
+            );
+            return;
+        }
+        if let Err(e) = apply_autostart(cfg.auto_start, false) {
+            diag::warn(
+                "config",
+                format!("启动同步开机自启注册表失败 enabled={} err={e}", cfg.auto_start),
+            );
+        }
+        if cfg.auto_start && self.autostart_blocked_by_system() {
+            diag::warn(
+                "config",
+                "开机自启已被 Windows 启动应用或安全软件禁用（Explorer\\StartupApproved\\Run）",
+            );
+        }
+    }
+
+    /// 当前配置已开启开机自启，但被 Windows 启动管理器或安全软件禁用。
+    pub fn autostart_blocked_by_system(&self) -> bool {
+        if !self.updater.config().auto_start {
+            return false;
+        }
+        let raw = native::read_hkcu_binary(AUTOSTART_APPROVED_KEY, APP_NAME);
+        startup_approved_is_disabled(raw.as_deref())
+    }
+
+    /// 用户在设置页点击「重新启用」时，重写 Run 项并清除 StartupApproved 禁用标记。
+    pub fn repair_autostart(&self) -> Result<(), String> {
+        apply_autostart(true, true)?;
+        let raw = native::read_hkcu_binary(AUTOSTART_APPROVED_KEY, APP_NAME);
+        if startup_approved_is_disabled(raw.as_deref()) {
+            return Err(
+                "无法解除系统禁用状态，请在 Windows 任务管理器「启动应用」或安全软件中手动启用。"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Save an explicitly chosen custom Live/PTS game directory and make it
@@ -1274,21 +1323,83 @@ fn available_target_ids(cfg: &config::Config) -> Vec<String> {
 }
 
 const AUTOSTART_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_APPROVED_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+const LEGACY_AUTOSTART_VALUE: &str = "trovepal-tools";
 
-fn apply_autostart(enabled: bool) -> Result<(), String> {
+fn startup_approved_is_disabled(raw: Option<&[u8]>) -> bool {
+    raw.and_then(|b| b.first()).is_some_and(|b| b & 1 == 1)
+}
+
+fn is_cargo_target_exe(exe: &Path) -> bool {
+    let Some(profile_dir) = exe.parent() else {
+        return false;
+    };
+    let Some(profile_name) = profile_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let is_profile = ["debug", "release", "fast", "fast-o2", "deps"]
+        .iter()
+        .any(|p| profile_name.eq_ignore_ascii_case(p));
+    if !is_profile {
+        return false;
+    }
+    profile_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+}
+
+fn apply_autostart(enabled: bool, clear_system_block: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
         .unwrap_or_else(|_| appdata::exe_dir().join(format!("{}.exe", env!("CARGO_PKG_NAME"))));
     if enabled {
         let cmd = format!("\"{}\" --tray", exe.to_string_lossy());
-        native::write_hkcu_string(AUTOSTART_KEY, Some(APP_NAME), &cmd).map_err(|e| e.to_string())
+        native::write_hkcu_string(AUTOSTART_KEY, Some(APP_NAME), &cmd).map_err(|e| e.to_string())?;
+        let _ = native::delete_hkcu_value(AUTOSTART_KEY, LEGACY_AUTOSTART_VALUE);
+        if clear_system_block {
+            native::delete_hkcu_value(AUTOSTART_APPROVED_KEY, APP_NAME)
+                .map_err(|e| e.to_string())?;
+            let _ = native::delete_hkcu_value(AUTOSTART_APPROVED_KEY, LEGACY_AUTOSTART_VALUE);
+        }
+        Ok(())
     } else {
-        native::delete_hkcu_value(AUTOSTART_KEY, APP_NAME).map_err(|e| e.to_string())
+        native::delete_hkcu_value(AUTOSTART_KEY, APP_NAME).map_err(|e| e.to_string())?;
+        let _ = native::delete_hkcu_value(AUTOSTART_APPROVED_KEY, APP_NAME);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_approved_odd_first_byte_means_disabled() {
+        assert!(!startup_approved_is_disabled(None));
+        assert!(!startup_approved_is_disabled(Some(&[])));
+        assert!(!startup_approved_is_disabled(Some(&[0x02, 0x00])));
+        assert!(!startup_approved_is_disabled(Some(&[0x06, 0x00])));
+        assert!(startup_approved_is_disabled(Some(&[0x01, 0x00])));
+        assert!(startup_approved_is_disabled(Some(&[0x03, 0x00])));
+    }
+
+    #[test]
+    fn detects_cargo_target_executables() {
+        assert!(is_cargo_target_exe(Path::new(
+            r"D:\repo\gpui-app\target\debug\TrovePalTools.exe"
+        )));
+        assert!(is_cargo_target_exe(Path::new(
+            r"D:\repo\gpui-app\target\fast\TrovePalTools.exe"
+        )));
+        assert!(is_cargo_target_exe(Path::new(
+            r"D:\repo\gpui-app\target\release\TrovePalTools.exe"
+        )));
+        assert!(!is_cargo_target_exe(Path::new(
+            r"C:\Users\u\AppData\Local\Programs\TrovePalTools\TrovePal Tools.exe"
+        )));
+    }
 
     #[test]
     fn push_coalesces_mod_watch_and_state_events() {

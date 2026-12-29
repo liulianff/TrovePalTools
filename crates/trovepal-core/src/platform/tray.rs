@@ -11,7 +11,7 @@
 //! 注意 windows-sys 0.59 的 `HWND` 是 `*mut c_void`，而 `native.rs` 里为了
 //! 少写 feature 用的是 `isize` 别名，两处转换都集中在这个文件里。
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -24,8 +24,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos,
     GetMessageW, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, MSG, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    IsWindowVisible, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
+    TrackPopupMenu, TranslateMessage, UnregisterClassW, MSG, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
 /// 主窗口标题，用于按标题找句柄。
@@ -100,6 +101,19 @@ unsafe impl Send for NidCell {}
 static NID: Mutex<Option<NidCell>> = Mutex::new(None);
 static NOTIFY_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 static ICON_MODIFY_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
+static WM_TASKBARCREATED: AtomicU32 = AtomicU32::new(0);
+
+fn add_tray_icon() -> bool {
+    let Ok(guard) = NID.lock() else {
+        return false;
+    };
+    let Some(cell) = guard.as_ref() else {
+        return false;
+    };
+    let nid = cell.0;
+    drop(guard);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
+}
 
 /// 注册托盘事件到达时的唤醒回调（在释放队列锁后触发）。
 pub fn set_wake_callback(cb: WakeCallback) {
@@ -405,6 +419,14 @@ pub fn shutdown() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let tb = WM_TASKBARCREATED.load(Ordering::SeqCst);
+    if tb != 0 && msg == tb {
+        if add_tray_icon() {
+            NOTIFY_MISSING_LOGGED.store(false, Ordering::Relaxed);
+            ICON_MODIFY_FAILED_LOGGED.store(false, Ordering::Relaxed);
+        }
+        return 0;
+    }
     if msg == WM_TRAY {
         let mouse = (lparam as u32) & 0xFFFF;
         // 右键 / 上下文菜单：WM_RBUTTONUP(0x205) 与 WM_CONTEXTMENU(0x7B)
@@ -536,6 +558,8 @@ pub fn install() -> bool {
                 return;
             }
             TRAY_HWND.store(hwnd as usize, Ordering::SeqCst);
+            let tb_msg = wide("TaskbarCreated");
+            WM_TASKBARCREATED.store(RegisterWindowMessageW(tb_msg.as_ptr()), Ordering::SeqCst);
 
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -547,20 +571,36 @@ pub fn install() -> bool {
             let tip = wide("TrovePal Tools");
             let tip_len = 128.min(tip.len());
             nid.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);
-            if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
-                crate::diag::error(
-                    "tray",
-                    format!(
-                        "创建托盘图标失败 hwnd={:?} win32_error={}",
-                        hwnd,
-                        GetLastError()
-                    ),
-                );
-            }
+            let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
             NOTIFY_MISSING_LOGGED.store(false, Ordering::Relaxed);
             ICON_MODIFY_FAILED_LOGGED.store(false, Ordering::Relaxed);
             if let Ok(mut g) = NID.lock() {
                 *g = Some(NidCell(nid));
+            }
+            if !added {
+                let first_err = GetLastError();
+                let hwnd_val = hwnd as usize;
+                let _ = std::thread::Builder::new()
+                    .name("trovepal-tray-retry".into())
+                    .spawn(move || {
+                        for _ in 0..10 {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            if TRAY_HWND.load(Ordering::SeqCst) == 0 {
+                                return;
+                            }
+                            if add_tray_icon() {
+                                NOTIFY_MISSING_LOGGED.store(false, Ordering::Relaxed);
+                                ICON_MODIFY_FAILED_LOGGED.store(false, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                        crate::diag::error(
+                            "tray",
+                            format!(
+                                "创建托盘图标失败（重试后仍失败） hwnd={hwnd_val:#x} initial_win32_error={first_err}"
+                            ),
+                        );
+                    });
             }
             let _ = tx.send(hwnd as usize);
 

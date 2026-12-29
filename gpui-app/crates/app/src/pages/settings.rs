@@ -217,6 +217,34 @@ impl AppShell {
                     i18n::t("settings.autoStartHint"),
                     autostart.into_any_element(),
                 ))
+                .when(self.cfg.auto_start && self.autostart_blocked, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .px(px(2.))
+                            .pb_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(p.bad_text)
+                                    .child(i18n::t("settings.autoStartBlocked")),
+                            )
+                            .child(
+                                widgets::button("set-autostart-repair")
+                                    .small()
+                                    .label(i18n::t("settings.autoStartRepair"))
+                                    .render(p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.repair_autostart(cx);
+                                    })),
+                            ),
+                    )
+                })
                 .child(self.set_line(
                     p,
                     "interval",
@@ -1258,11 +1286,31 @@ impl AppShell {
         match self.service.save_config(cfg) {
             Ok(_) => {
                 self.reload_config();
+                self.autostart_blocked = self.service.autostart_blocked_by_system();
                 self.reload_mods(cx);
                 self.reload_game_facts(cx);
                 self.saved_at = Some(Instant::now());
             }
             Err(e) => self.push_toast(e, crate::overlay::Tone::Danger, cx),
+        }
+        cx.notify();
+    }
+
+    fn repair_autostart(&mut self, cx: &mut Context<Self>) {
+        match self.service.repair_autostart() {
+            Ok(()) => {
+                self.autostart_blocked = self.service.autostart_blocked_by_system();
+                self.saved_at = Some(Instant::now());
+                self.push_toast(
+                    i18n::t("toast.autoStartRepaired"),
+                    crate::overlay::Tone::Success,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.autostart_blocked = self.service.autostart_blocked_by_system();
+                self.push_toast(e, crate::overlay::Tone::Danger, cx);
+            }
         }
         cx.notify();
     }

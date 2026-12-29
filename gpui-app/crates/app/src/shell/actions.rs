@@ -362,6 +362,7 @@ impl AppShell {
                 if self.settings_tab == SettingsTab::Data {
                     self.refresh_cache_usage_bg(cx);
                 }
+                self.autostart_blocked = self.service.autostart_blocked_by_system();
                 self.ui_langs = trovepal_core::i18n::langs();
             }
             Page::Main => {}

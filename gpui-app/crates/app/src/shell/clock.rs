@@ -177,7 +177,7 @@ impl AppShell {
         if self.expire_toasts() {
             dirty = true;
         }
-        self.handle_tray_events(cx);
+        self.handle_tray_events(window, cx);
         // 截图钩子：TROVEPAL_FONT=<文件名> 启动即打开该字体的预览
         if !self.demo_font_done {
             if let Ok(file) = std::env::var("TROVEPAL_FONT") {
@@ -207,14 +207,14 @@ impl AppShell {
             dirty = true;
         }
         if let Some(auth_cb) = trovepal_core::nav::take_pending_auth_callback() {
-            trovepal_core::tray::show_main_window();
+            self.reveal_main_window(window);
             self.switch_page(Page::Feedback, cx);
             self.complete_desktop_auth_callback(auth_cb, window, cx);
             dirty = true;
         }
         // 第二个实例的转交：显示窗口并跳到它要的页面
         if let Some(target) = trovepal_core::nav::take_pending() {
-            trovepal_core::tray::show_main_window();
+            self.reveal_main_window(window);
             self.service.resume_mods_watch();
             let page = match target.as_str() {
                 "mods" => Some(Page::Mods),
@@ -252,8 +252,15 @@ impl AppShell {
         }
     }
 
+    /// 显示并激活主窗口；`window.activate_window()` 确保 `--tray` 隐身启动后
+    /// GPUI 延迟保存的 `initial_placement` 能被正确应用。
+    fn reveal_main_window(&self, window: &mut Window) {
+        window.activate_window();
+        trovepal_core::tray::show_main_window();
+    }
+
     /// 托盘菜单与点击：显示窗口、跳设置页、检查更新、退出、气泡跳页。
-    fn handle_tray_events(&mut self, cx: &mut Context<Self>) {
+    fn handle_tray_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let events = trovepal_core::tray::drain();
         if events.is_empty() {
             return;
@@ -261,23 +268,23 @@ impl AppShell {
         for ev in events {
             match ev {
                 trovepal_core::tray::TrayEvent::Show => {
-                    trovepal_core::tray::show_main_window();
+                    self.reveal_main_window(window);
                     self.service.resume_mods_watch();
                 }
                 trovepal_core::tray::TrayEvent::ShowSettings => {
-                    trovepal_core::tray::show_main_window();
+                    self.reveal_main_window(window);
                     self.service.resume_mods_watch();
                     self.switch_page(Page::Settings, cx);
                 }
                 trovepal_core::tray::TrayEvent::CheckUpdate => {
-                    trovepal_core::tray::show_main_window();
+                    self.reveal_main_window(window);
                     self.service.resume_mods_watch();
                     // 过去在 UI 线程同步 check_now(网络请求),慢网/失败冻整窗
                     self.check_now_bg(cx);
                     self.push_toast(i18n::t("main.checkBtn"), crate::overlay::Tone::Info, cx);
                 }
                 trovepal_core::tray::TrayEvent::BalloonClick(kind) => {
-                    trovepal_core::tray::show_main_window();
+                    self.reveal_main_window(window);
                     self.service.resume_mods_watch();
                     self.switch_page(
                         match kind {

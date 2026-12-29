@@ -165,6 +165,7 @@ fn main() {
 
             match boot {
                 Ok(svc) => {
+                    svc.sync_autostart_on_startup();
                     let svc = Arc::new(svc);
                     let warm = Arc::clone(&svc);
                     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
