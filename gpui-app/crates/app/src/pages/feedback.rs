@@ -81,6 +81,7 @@ pub(crate) struct FeedbackUiState {
     pub status_filter: String,
     pub list_items: Vec<FeedbackListItem>,
     pub list_total: i32,
+    pub list_page: i32,
     pub list_loading: bool,
     pub detail: Option<FeedbackDetail>,
     pub detail_loading: bool,
@@ -166,6 +167,7 @@ impl FeedbackUiState {
             status_filter: String::new(),
             list_items: Vec::new(),
             list_total: 0,
+            list_page: 1,
             list_loading: false,
             detail: None,
             detail_loading: false,
@@ -582,11 +584,11 @@ impl AppShell {
         };
 
         let mut cat_row = h_flex().gap(px(6.)).flex_wrap();
-        for (cat_id, label_key) in CATEGORIES {
+        for (idx, (cat_id, label_key)) in CATEGORIES.iter().copied().enumerate() {
             let selected = current_cat == cat_id;
             cat_row = cat_row.child(
                 div()
-                    .id(format!("fb-cat-{cat_id}"))
+                    .id(("fb-cat", idx))
                     .px(px(10.))
                     .py(px(4.))
                     .rounded_full()
@@ -645,7 +647,7 @@ impl AppShell {
                     .child(div().text_size(px(11.5)).text_color(p.ink2).child(name))
                     .child(
                         div()
-                            .id(format!("fb-rm-img-{idx}"))
+                            .id(("fb-rm-img", idx))
                             .px(px(4.))
                             .rounded(px(4.))
                             .cursor_pointer()
@@ -1154,11 +1156,11 @@ impl AppShell {
     fn feedback_mine_queue_pane(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let hover_bg = p.hover;
         let mut filter_row = h_flex().gap(px(4.)).flex_wrap().items_center().flex_1().min_w_0();
-        for (st, key) in STATUS_FILTERS {
+        for (idx, (st, key)) in STATUS_FILTERS.iter().copied().enumerate() {
             let active = self.feedback.status_filter == st;
             filter_row = filter_row.child(
                 div()
-                    .id(format!("fb-st-{}", if st.is_empty() { "all" } else { st }))
+                    .id(("fb-st", idx))
                     .px(px(8.))
                     .py(px(3.))
                     .rounded(px(5.))
@@ -1172,6 +1174,7 @@ impl AppShell {
                     .when(!active, |d| d.hover(move |s| s.bg(hover_bg).text_color(p.ink)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.feedback.status_filter = st.to_string();
+                        this.feedback.list_page = 1;
                         this.load_my_feedback_list_bg(window, cx);
                         cx.notify();
                     }))
@@ -1333,6 +1336,67 @@ impl AppShell {
                     )
                     .child(crate::pages::page_scrollbar(&self.feedback.list_scroll, "fb-list-sb")),
             )
+            .when(self.feedback.list_total > 20, |el| {
+                let (cur_page, total_pages) =
+                    feedback_page_bounds(self.feedback.list_total, self.feedback.list_page, 20);
+                let can_prev = cur_page > 1 && !self.feedback.list_loading;
+                let can_next = cur_page < total_pages && !self.feedback.list_loading;
+                let hover_bg = p.hover;
+                let ink = p.ink;
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .border_t_1()
+                        .border_color(p.line)
+                        .child(
+                            div()
+                                .id("fb-list-prev")
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_size(px(12.))
+                                .text_color(if can_prev { p.ink2 } else { p.ink3.opacity(0.45) })
+                                .when(can_prev, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg).text_color(ink))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.feedback.list_page = (this.feedback.list_page - 1).max(1);
+                                            this.load_my_feedback_list_bg(window, cx);
+                                        }))
+                                })
+                                .child("‹"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.ink3)
+                                .child(format!("{cur_page} / {total_pages}")),
+                        )
+                        .child(
+                            div()
+                                .id("fb-list-next")
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .text_size(px(12.))
+                                .text_color(if can_next { p.ink2 } else { p.ink3.opacity(0.45) })
+                                .when(can_next, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg).text_color(ink))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.feedback.list_page =
+                                                (this.feedback.list_page + 1).min(total_pages);
+                                            this.load_my_feedback_list_bg(window, cx);
+                                        }))
+                                })
+                                .child("›"),
+                        ),
+                )
+            })
     }
 
     fn feedback_mine_detail_pane(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -2432,6 +2496,7 @@ impl AppShell {
         };
         let backend_url = self.feedback_backend_url();
         let status_filter = self.feedback.status_filter.clone();
+        let requested_page = self.feedback.list_page.max(1);
         let gen = self.feedback.account_gen;
         let requested_filter = status_filter.clone();
         self.feedback.list_loading = true;
@@ -2446,12 +2511,15 @@ impl AppShell {
                     } else {
                         Some(status_filter.as_str())
                     };
-                    feedback_api::list_mine(&backend_url, &session, filter_opt, 1, 20)
+                    feedback_api::list_mine(&backend_url, &session, filter_opt, requested_page, 20)
                 })
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.feedback.account_gen != gen || this.feedback.status_filter != requested_filter {
+                if this.feedback.account_gen != gen
+                    || this.feedback.status_filter != requested_filter
+                    || this.feedback.list_page.max(1) != requested_page
+                {
                     return;
                 }
                 this.feedback.list_loading = false;
@@ -2746,5 +2814,27 @@ fn category_i18n(cat: &str) -> String {
         "mod" => i18n::t("feedback.cat.mod"),
         "other" => i18n::t("feedback.cat.other"),
         other => other.to_string(),
+    }
+}
+
+fn feedback_page_bounds(total: i32, page: i32, page_size: i32) -> (i32, i32) {
+    let size = page_size.max(1) as u32;
+    let total_pages = ((total.max(0) as u32).div_ceil(size)).max(1) as i32;
+    let cur_page = page.clamp(1, total_pages);
+    (cur_page, total_pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::feedback_page_bounds;
+
+    #[test]
+    fn feedback_pagination_clamps_bounds() {
+        assert_eq!(feedback_page_bounds(0, 1, 20), (1, 1));
+        assert_eq!(feedback_page_bounds(0, 5, 20), (1, 1));
+        assert_eq!(feedback_page_bounds(20, 2, 20), (1, 1));
+        assert_eq!(feedback_page_bounds(21, 0, 20), (1, 2));
+        assert_eq!(feedback_page_bounds(21, 2, 20), (2, 2));
+        assert_eq!(feedback_page_bounds(21, 9, 20), (2, 2));
     }
 }

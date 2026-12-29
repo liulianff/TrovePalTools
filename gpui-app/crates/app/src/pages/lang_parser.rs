@@ -14,7 +14,8 @@ use gpui_kit::gpui::Size;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, div,
     px,
 };
 use trovepal_core::game_binfab::{self, LoadedLanguage};
@@ -59,7 +60,9 @@ fn estimate_entry_height(key: &str, value: &str, val_cols: usize) -> f32 {
     ROW_PAD_V + (lines as f32) * LINE_H
 }
 
-pub(crate) struct LangParserUiState {
+pub(crate) struct LangParserPage {
+    host: Option<WeakEntity<AppShell>>,
+    tasks: Vec<Task<()>>,
     pub path_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
     pub file_filter: Entity<InputState>,
@@ -84,14 +87,29 @@ pub(crate) struct LangParserUiState {
     _subs: Vec<Subscription>,
 }
 
-impl LangParserUiState {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<AppShell>) -> Self {
-        let path_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("langparser.pathPh")));
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::t("langparser.searchPh")));
-        let file_filter = cx
-            .new(|cx| InputState::new(window, cx).placeholder(i18n::t("langparser.fileFilterPh")));
+impl LangParserPage {
+    pub(crate) fn new(
+        host: WeakEntity<AppShell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(Some(host), window, cx)
+    }
+
+    fn new_inner(
+        host: Option<WeakEntity<AppShell>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::pages::t_shared("langparser.pathPh"))
+        });
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::pages::t_shared("langparser.searchPh"))
+        });
+        let file_filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::pages::t_shared("langparser.fileFilterPh"))
+        });
 
         let s1 = cx.subscribe_in(&search_input, window, |_, _, ev, _, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -104,7 +122,9 @@ impl LangParserUiState {
             }
         });
 
-        Self {
+        let mut page = Self {
+            host,
+            tasks: Vec::new(),
             path_input,
             search_input,
             file_filter,
@@ -124,7 +144,45 @@ impl LangParserUiState {
             cached_row_sizes: Rc::new(Vec::new()),
             defaults_applied: false,
             _subs: vec![s1, s2],
+        };
+        page.ensure_lang_parser_defaults(window, cx);
+        page
+    }
+
+    fn push_task(&mut self, task: Task<()>) {
+        self.tasks.retain(|t| !t.is_ready());
+        self.tasks.push(task);
+    }
+
+    fn palette(&self, cx: &Context<Self>) -> Palette {
+        self.host
+            .as_ref()
+            .and_then(|h| h.read_with(cx, |s, _| s.palette()).ok())
+            .unwrap_or_else(|| crate::theme::palette(crate::theme::Skin::Refined, true))
+    }
+
+    fn configured_game_dir(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        self.host
+            .as_ref()
+            .and_then(|h| h.read_with(cx, |s, _| s.configured_game_dir()).ok())
+            .flatten()
+    }
+
+    fn push_toast(&self, msg: String, tone: Tone, cx: &mut Context<Self>) {
+        if let Some(h) = &self.host {
+            let _ = h.update(cx, |s, cx| s.push_toast(msg, tone, cx));
         }
+    }
+
+    /// 切换界面语言时刷新常驻输入框占位符。
+    pub(crate) fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::pages::t_shared;
+        self.path_input
+            .update(cx, |s, cx| s.set_placeholder(t_shared("langparser.pathPh"), window, cx));
+        self.search_input
+            .update(cx, |s, cx| s.set_placeholder(t_shared("langparser.searchPh"), window, cx));
+        self.file_filter
+            .update(cx, |s, cx| s.set_placeholder(t_shared("langparser.fileFilterPh"), window, cx));
     }
 }
 
@@ -143,26 +201,26 @@ fn card(p: &Palette) -> Div {
     c
 }
 
-impl AppShell {
+impl LangParserPage {
     /// 刷新左右两个 `v_virtual_list` 的索引与预估高度缓存。
     pub(crate) fn refresh_lang_parser_cache(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(loaded) = &self.lang_parser.loaded else {
+        let Some(loaded) = &self.loaded else {
             return;
         };
 
         let fq = self
-            .lang_parser
+            
             .file_filter
             .read(cx)
             .value()
             .trim()
             .to_lowercase();
-        let fkey = (self.lang_parser.data_rev, fq);
-        if self.lang_parser.files_cache_key != fkey {
+        let fkey = (self.data_rev, fq);
+        if self.files_cache_key != fkey {
             let mut items: Vec<Option<usize>> = Vec::with_capacity(loaded.files.len() + 1);
             items.push(None); // 「全部文件」
             for (i, f) in loaded.files.iter().enumerate() {
@@ -171,12 +229,12 @@ impl AppShell {
                 }
             }
             let sizes = vec![Size::new(px(0.), px(FILE_ROW_H)); items.len()];
-            self.lang_parser
+            self
                 .files_scroll
                 .set_offset(gpui_kit::point(px(0.), px(0.)));
-            self.lang_parser.files_cache_key = fkey;
-            self.lang_parser.cached_files = Rc::new(items);
-            self.lang_parser.cached_file_sizes = Rc::new(sizes);
+            self.files_cache_key = fkey;
+            self.cached_files = Rc::new(items);
+            self.cached_file_sizes = Rc::new(sizes);
         }
 
         let win_w: f32 = window.viewport_size().width.into();
@@ -185,17 +243,17 @@ impl AppShell {
         let val_cols = (((val_px / 7.4) as usize).max(18) / 2) * 2;
 
         let q = self
-            .lang_parser
+            
             .search_input
             .read(cx)
             .value()
             .trim()
             .to_lowercase();
-        let rkey = (self.lang_parser.data_rev, self.lang_parser.selected_file, q, val_cols);
-        if self.lang_parser.rows_cache_key != rkey {
-            let content_changed = self.lang_parser.rows_cache_key.0 != rkey.0
-                || self.lang_parser.rows_cache_key.1 != rkey.1
-                || self.lang_parser.rows_cache_key.2 != rkey.2;
+        let rkey = (self.data_rev, self.selected_file, q, val_cols);
+        if self.rows_cache_key != rkey {
+            let content_changed = self.rows_cache_key.0 != rkey.0
+                || self.rows_cache_key.1 != rkey.1
+                || self.rows_cache_key.2 != rkey.2;
             let mut rows = Vec::new();
             let mut sizes = Vec::new();
             let (_, sel, ref entry_q, cols) = rkey;
@@ -219,13 +277,13 @@ impl AppShell {
                 }
             }
             if content_changed {
-                self.lang_parser
+                self
                     .rows_scroll
                     .set_offset(gpui_kit::point(px(0.), px(0.)));
             }
-            self.lang_parser.rows_cache_key = rkey;
-            self.lang_parser.cached_rows = Rc::new(rows);
-            self.lang_parser.cached_row_sizes = Rc::new(sizes);
+            self.rows_cache_key = rkey;
+            self.cached_rows = Rc::new(rows);
+            self.cached_row_sizes = Rc::new(sizes);
         }
     }
 
@@ -233,12 +291,12 @@ impl AppShell {
     pub(crate) fn ensure_lang_parser_defaults(
         &mut self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        if self.lang_parser.defaults_applied {
+        if self.defaults_applied {
             return;
         }
-        let Some(game_dir) = self.configured_game_dir() else {
+        let Some(game_dir) = self.configured_game_dir(cx) else {
             return;
         };
         let langs_root = game_dir.join("languages");
@@ -273,8 +331,8 @@ impl AppShell {
         }
         langs.sort_by(|a, b| a.0.cmp(&b.0));
 
-        self.lang_parser.available_langs = langs;
-        self.lang_parser.defaults_applied = true;
+        self.available_langs = langs;
+        self.defaults_applied = true;
     }
 
     /// 处理拖入语言解析页的目录、`index.tfi` 或 `.binfab` 文件并立即解析。
@@ -303,7 +361,7 @@ impl AppShell {
             first
         };
         let s = target.to_string_lossy().to_string();
-        self.lang_parser
+        self
             .path_input
             .update(cx, |st, cx| st.set_value(&s, window, cx));
         self.run_lang_parser_load(cx);
@@ -319,7 +377,7 @@ impl AppShell {
                 .await;
             if let Ok(Some(path)) = picked {
                 let _ = weak.update_in(cx, |this, window, cx| {
-                    this.lang_parser
+                    this
                         .path_input
                         .update(cx, |s, cx| s.set_value(&path, window, cx));
                     this.run_lang_parser_load(cx);
@@ -338,7 +396,7 @@ impl AppShell {
                 .await;
             if let Ok(Some(path)) = picked {
                 let _ = weak.update_in(cx, |this, window, cx| {
-                    this.lang_parser
+                    this
                         .path_input
                         .update(cx, |s, cx| s.set_value(&path, window, cx));
                     this.run_lang_parser_load(cx);
@@ -349,31 +407,31 @@ impl AppShell {
     }
 
     fn lang_parser_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.lang_parser.loaded = None;
-        self.lang_parser.loaded_path = None;
-        self.lang_parser.selected_file = None;
-        self.lang_parser.data_rev += 1;
-        self.lang_parser
+        self.loaded = None;
+        self.loaded_path = None;
+        self.selected_file = None;
+        self.data_rev += 1;
+        self
             .path_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.lang_parser
+        self
             .search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.lang_parser
+        self
             .file_filter
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
-    pub(crate) fn page_lang_parser(
+    fn page_lang_parser(
         &self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = self.palette();
-        let busy = self.lang_parser.busy;
-        let path_input = self.lang_parser.path_input.clone();
-        let has_content = self.lang_parser.loaded.is_some()
+        let p = self.palette(cx);
+        let busy = self.busy;
+        let path_input = self.path_input.clone();
+        let has_content = self.loaded.is_some()
             || !path_input.read(cx).value().trim().is_empty();
 
         // 顶部标题栏右侧：次级命令（导出 JSON / JSON 打包）
@@ -385,7 +443,7 @@ impl AppShell {
                     .label(i18n::t("langparser.exportJson"))
                     .icon("download")
                     .small()
-                    .disabled(busy || self.lang_parser.loaded.is_none())
+                    .disabled(busy || self.loaded.is_none())
                     .render(&p)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_lang_parser_export_json(window, cx);
@@ -466,8 +524,8 @@ impl AppShell {
                         )
                     }),
             )
-            .when(!self.lang_parser.available_langs.is_empty(), |el| {
-                let current = self.lang_parser.loaded_path.as_deref().unwrap_or("");
+            .when(!self.available_langs.is_empty(), |el| {
+                let current = self.loaded_path.as_deref().unwrap_or("");
                 el.child(
                     h_flex()
                         .w_full()
@@ -482,7 +540,7 @@ impl AppShell {
                                 .pr(px(2.))
                                 .child(i18n::t("langparser.quickLangs")),
                         )
-                        .children(self.lang_parser.available_langs.iter().enumerate().map(
+                        .children(self.available_langs.iter().enumerate().map(
                             |(idx, (name, dir))| {
                                 let dir_str = dir.to_string_lossy().to_string();
                                 let active = !current.is_empty()
@@ -537,7 +595,7 @@ impl AppShell {
 
     /// 统一主从工作区：单外框 + 单线分割（左文件目录栏 / 右词条键值表）。
     fn lang_parser_body(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> Div {
-        let Some(loaded) = &self.lang_parser.loaded else {
+        let Some(loaded) = &self.loaded else {
             return card(p)
                 .w_full()
                 .h_full()
@@ -581,13 +639,13 @@ impl AppShell {
                 );
         };
 
-        let files_rc = self.lang_parser.cached_files.clone();
-        let file_sizes_rc = self.lang_parser.cached_file_sizes.clone();
-        let rows_rc = self.lang_parser.cached_rows.clone();
-        let row_sizes_rc = self.lang_parser.cached_row_sizes.clone();
+        let files_rc = self.cached_files.clone();
+        let file_sizes_rc = self.cached_file_sizes.clone();
+        let rows_rc = self.cached_rows.clone();
+        let row_sizes_rc = self.cached_row_sizes.clone();
         let total_matched = rows_rc.len();
         let total_files = loaded.files.len();
-        let search_non_empty = !self.lang_parser.search_input.read(cx).value().trim().is_empty();
+        let search_non_empty = !self.search_input.read(cx).value().trim().is_empty();
         let p_file = *p;
 
         // 左侧文件栏（单线右边框，无套娃圆角）
@@ -633,7 +691,7 @@ impl AppShell {
                     .flex_none()
                     .px(px(10.))
                     .pb(px(8.))
-                    .child(Input::new(&self.lang_parser.file_filter)),
+                    .child(Input::new(&self.file_filter)),
             )
             .child(
                 div()
@@ -653,7 +711,7 @@ impl AppShell {
                                     "lp-files-virtual",
                                     file_sizes_rc,
                                     move |this, visible_range, _window, cx| {
-                                        let Some(loaded) = &this.lang_parser.loaded else {
+                                        let Some(loaded) = &this.loaded else {
                                             return Vec::new();
                                         };
                                         visible_range
@@ -669,7 +727,7 @@ impl AppShell {
                                                         (f.name.clone(), f.entries.len())
                                                     }
                                                 };
-                                                let active = this.lang_parser.selected_file == target;
+                                                let active = this.selected_file == target;
                                                 let fg = if active {
                                                     p_file.accent_text
                                                 } else {
@@ -721,7 +779,7 @@ impl AppShell {
                                                                 .child(count.to_string()),
                                                         )
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.lang_parser.selected_file = target;
+                                                            this.selected_file = target;
                                                             cx.notify();
                                                         })),
                                                 )
@@ -729,7 +787,7 @@ impl AppShell {
                                             .collect::<Vec<_>>()
                                     },
                                 )
-                                .track_scroll(&self.lang_parser.files_scroll),
+                                .track_scroll(&self.files_scroll),
                             ),
                     )
                     .child(
@@ -740,7 +798,7 @@ impl AppShell {
                             .right_0()
                             .w(px(SCROLL_STRIP_W))
                             .child(
-                                gpui_kit::base::Scrollbar::new(&self.lang_parser.files_scroll)
+                                gpui_kit::base::Scrollbar::new(&self.files_scroll)
                                     .id("lp-files-sb")
                                     .axis(gpui_kit::base::ScrollbarAxis::Vertical)
                                     .mode(gpui_kit::base::ScrollbarMode::Always)
@@ -776,7 +834,7 @@ impl AppShell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.lang_parser.search_input)),
+                            .child(Input::new(&self.search_input)),
                     )
                     .when(search_non_empty, |el| {
                         el.child(
@@ -786,7 +844,7 @@ impl AppShell {
                                 .small()
                                 .render(p)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.lang_parser
+                                    this
                                         .search_input
                                         .update(cx, |s, cx| s.set_value("", window, cx));
                                     cx.notify();
@@ -887,7 +945,7 @@ impl AppShell {
                                         "lp-rows-virtual",
                                         row_sizes_rc,
                                         move |this, visible_range, _window, cx| {
-                                            let Some(loaded) = &this.lang_parser.loaded else {
+                                            let Some(loaded) = &this.loaded else {
                                                 return Vec::new();
                                             };
                                             visible_range
@@ -993,7 +1051,7 @@ impl AppShell {
                                                 .collect::<Vec<_>>()
                                         },
                                     )
-                                    .track_scroll(&self.lang_parser.rows_scroll),
+                                    .track_scroll(&self.rows_scroll),
                                 ),
                         )
                         .child(
@@ -1004,7 +1062,7 @@ impl AppShell {
                                 .right_0()
                                 .w(px(SCROLL_STRIP_W))
                                 .child(
-                                    gpui_kit::base::Scrollbar::new(&self.lang_parser.rows_scroll)
+                                    gpui_kit::base::Scrollbar::new(&self.rows_scroll)
                                         .id("lp-rows-sb")
                                         .axis(gpui_kit::base::ScrollbarAxis::Vertical)
                                         .mode(gpui_kit::base::ScrollbarMode::Always)
@@ -1037,11 +1095,11 @@ impl AppShell {
     }
 
     fn run_lang_parser_load(&mut self, cx: &mut Context<Self>) {
-        if self.lang_parser.busy {
+        if self.busy {
             return;
         }
         let path_str = self
-            .lang_parser
+            
             .path_input
             .read(cx)
             .value()
@@ -1051,7 +1109,7 @@ impl AppShell {
             self.push_toast(i18n::t("langparser.empty"), Tone::Warn, cx);
             return;
         }
-        self.lang_parser.busy = true;
+        self.busy = true;
         cx.notify();
 
         let loaded_key = path_str.clone();
@@ -1061,7 +1119,7 @@ impl AppShell {
                 .spawn(async move { game_binfab::load_language_source(&PathBuf::from(path_str)) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.lang_parser.busy = false;
+                this.busy = false;
                 match res {
                     Ok(loaded) => {
                         let msg = i18n::tf(
@@ -1081,14 +1139,14 @@ impl AppShell {
                         } else {
                             msg
                         };
-                        this.lang_parser.selected_file = if loaded.files.len() == 1 {
+                        this.selected_file = if loaded.files.len() == 1 {
                             Some(0)
                         } else {
                             None
                         };
-                        this.lang_parser.loaded = Some(loaded);
-                        this.lang_parser.loaded_path = Some(loaded_key);
-                        this.lang_parser.data_rev += 1;
+                        this.loaded = Some(loaded);
+                        this.loaded_path = Some(loaded_key);
+                        this.data_rev += 1;
                         this.push_toast(
                             toast_msg,
                             if skipped > 0 { Tone::Warn } else { Tone::Success },
@@ -1104,19 +1162,19 @@ impl AppShell {
     }
 
     fn run_lang_parser_export_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lang_parser.busy {
+        if self.busy {
             return;
         }
-        let Some(loaded) = self.lang_parser.loaded.clone() else {
+        let Some(loaded) = self.loaded.clone() else {
             self.push_toast(i18n::t("langparser.needLoad"), Tone::Warn, cx);
             return;
         };
-        let sel = self.lang_parser.selected_file;
+        let sel = self.selected_file;
         let out_name = match sel.and_then(|i| loaded.files.get(i)) {
             Some(f) => format!("{}.json", f.name.trim_end_matches(".binfab")),
             None => {
                 let stem = self
-                    .lang_parser
+                    
                     .loaded_path
                     .as_deref()
                     .and_then(|p| {
@@ -1131,7 +1189,7 @@ impl AppShell {
         };
         let owner = trovepal_core::tray::main_window_handle();
         let title = i18n::t("langparser.exportJson");
-        self.lang_parser.busy = true;
+        self.busy = true;
         cx.notify();
 
         let task = cx.spawn_in(window, async move |weak, cx| {
@@ -1169,7 +1227,7 @@ impl AppShell {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.lang_parser.busy = false;
+                this.busy = false;
                 match res {
                     Ok(Some((fc, ec, dir, path))) => {
                         open_dir_in_explorer(&dir);
@@ -1192,13 +1250,13 @@ impl AppShell {
     }
 
     fn run_lang_parser_pack_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lang_parser.busy {
+        if self.busy {
             return;
         }
         let owner = trovepal_core::tray::main_window_handle();
         let file_title = i18n::t("langparser.packJson");
         let dir_title = i18n::t("tools.outputDir");
-        self.lang_parser.busy = true;
+        self.busy = true;
         cx.notify();
 
         let task = cx.spawn_in(window, async move |weak, cx| {
@@ -1221,7 +1279,7 @@ impl AppShell {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.lang_parser.busy = false;
+                this.busy = false;
                 match res {
                     Ok(Some((sum, out_dir))) => {
                         open_dir_in_explorer(&out_dir);
@@ -1241,5 +1299,12 @@ impl AppShell {
             });
         });
         self.push_task(task);
+    }
+}
+
+impl Render for LangParserPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_lang_parser_cache(window, cx);
+        self.page_lang_parser(window, cx)
     }
 }

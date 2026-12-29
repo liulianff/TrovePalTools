@@ -1791,10 +1791,18 @@ impl AppShell {
                     .child(date),
             );
 
+        let row_hash = {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in m.id.bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h as usize
+        };
         let expanded = self.catalog.expanded_id.as_deref() == Some(m.id.as_str());
         let sel_id = m.id.clone();
         h_flex()
-            .id(format!("catalog-row-{}", m.id))
+            .id(("catalog-row", row_hash))
             .w_full()
             .h(px(CATALOG_ROW_H))
             .flex_none()
