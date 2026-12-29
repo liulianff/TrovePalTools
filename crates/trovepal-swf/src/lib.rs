@@ -1,5 +1,6 @@
 //! Headless SWF session. Indexing, preview and exports share the same root ABC set.
 mod doabc;
+mod project;
 mod svg;
 
 use std::sync::{Arc, OnceLock};
@@ -136,6 +137,8 @@ pub enum Output {
     All,
     /// One independent AS3 root per timeline ABC, plus doabc.json.
     ByDoAbc,
+    /// Build verified libraries with the DoABC sources as one atomic export.
+    Project,
     Fla(bool),
     Xfl(bool),
 }
@@ -877,6 +880,21 @@ impl Document {
         output: Output,
         selected: Option<&Source>,
     ) -> Result<PathBuf> {
+        self.export_inner(parent, output, selected, None)
+    }
+
+    /// Explicit tool location for desktop callers without SWF_ANIMATE.
+    pub fn export_project(&self, parent: &Path, animate: &Path) -> Result<PathBuf> {
+        self.export_inner(parent, Output::Project, None, Some(animate))
+    }
+
+    fn export_inner(
+        &self,
+        parent: &Path,
+        output: Output,
+        selected: Option<&Source>,
+        animate: Option<&Path>,
+    ) -> Result<PathBuf> {
         let stem = Path::new(&self.name)
             .file_stem()
             .and_then(|x| x.to_str())
@@ -890,7 +908,7 @@ impl Document {
         let root = staging.as_path();
         fs::create_dir(root).map_err(err)?;
         let scripts = match output {
-            Output::Source | Output::All | Output::ByDoAbc => true,
+            Output::Source | Output::All | Output::ByDoAbc | Output::Project => true,
             Output::Fla(include) | Output::Xfl(include) => {
                 // Write AS3 separately so every relative path is validated before the first write.
                 let opts = swfdec_xfl::ExportOptions {
@@ -917,11 +935,11 @@ impl Document {
                 None
             };
             let mut seen = HashSet::new();
-            let split = matches!(output, Output::ByDoAbc);
+            let split = matches!(output, Output::ByDoAbc | Output::Project);
             let mut packages = doabc::PackageDirs::default();
             let diagnostics = self.render(one, split, true, |tag, path, text| {
                 safe(path)?;
-                if matches!(output, Output::ByDoAbc | Output::All) {
+                if split || matches!(output, Output::All) {
                     packages.collect(tag, &text);
                 }
                 let relative = if split {
@@ -945,6 +963,9 @@ impl Document {
             let dirs = packages.create(root, &self.abcs, split)?;
             if split {
                 self.write_doabc_manifest(root, &dirs)?;
+                if matches!(output, Output::Project) {
+                    project::compile(root, &self.swf.original_file, animate)?;
+                }
             }
             if !diagnostics.is_empty() {
                 fs::write(root.join("as3-fd-diagnostics.txt"), diagnostics).map_err(err)?

@@ -189,7 +189,20 @@ def build(source, output, animate, dependency=None, external=(), *,
                     if hashlib.sha256(unit.read_bytes()).hexdigest() != hashes[origin]:
                         raise ValueError(f"source changed during staging: {origin}")
                     bindings[origin] = unit.relative_to(result).as_posix()
-            report.append(dict(tagIndex=tag, output=swc.name, sources=hashes, packageDirs=packages,
+            if details["preservedMethods"]:
+                mode = "method-fidelity"
+            elif details["avm2Linked"]:
+                mode = "avm2-link"
+            elif any((dependency, details["external"], details["airglobal"], details["flexSDK"],
+                      details["lateBinding"], details["player"] != "10.3", details["dependency"])):
+                mode = "supplemental"
+            elif tag is not None:
+                mode = "separate-implementation"
+            elif case:
+                mode = "indexed-roots"
+            else:
+                mode = "standard"
+            report.append(dict(buildMode=mode, tagIndex=tag, output=swc.name, sources=hashes, packageDirs=packages,
                                compilerRoots=compiler_roots, sourceBindings=bindings,
                                publicDefinitions=sorted(declared), caseFolded=bool(case),
                                **details))

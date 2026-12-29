@@ -9,6 +9,8 @@
   "swf.search": "Find package or class",
   "swf.one": "Export file",
   "swf.all": "Export all AS3",
+  "swf.animateFolder": "Choose Adobe Animate installation folder",
+  "swf.project": "Export and recompile",
   "swf.byDoAbc": "Export by DoABC",
   "swf.fla": "Export FLA",
   "swf.xfl": "Export XFL",

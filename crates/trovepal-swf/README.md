@@ -22,6 +22,37 @@ movie/
   doabc/000027/src/fl/livepreview/LivePreviewParent.as
 ```
 
+## 从桌面端导出并回编
+
+在 SWF 工具中打开可信的 SWF 或 TMOD 内的 SWF，点“导出并回编”，选择输出目录。
+如果尚未设置 `SWF_ANIMATE`，再选择包含 `jre` 和 `Common` 的 Adobe Animate 安装目录。
+应用会在后台调用随程序打包的验证脚本。需要本机 Python 3.10 或更高版本。
+普通“按 DoABC 导出”不调用编译器。
+
+Rust 调用方可用 `doc.export_project(parent, animate)` 指定安装目录，或设置
+`SWF_ANIMATE` 后调用 `doc.export(parent, Output::Project, None)`。
+构建成功后，源码旁的 `build/` 包含 SWC 和 `build.json`。所有实现校验成功才发布整个目录。
+若目标名已存在，会生成带序号的新目录。失败时可以改用“按 DoABC 导出”检查源码。
+
+下面的可选变量由启动应用的进程提供。请使用绝对路径，依赖库由用户指定，应用不会联网下载。
+
+| 变量 | 用途 |
+| --- | --- |
+| `SWF_PYTHON` | Python 可执行文件，默认使用 PATH 中的 python |
+| `SWF_PROVIDERS` | 候选 SWC 和平铺共享源码根，Windows 上用分号分隔 |
+| `SWF_FLEX_SDK`、`SWF_LOCALE` | Apache Flex SDK 源码目录和资源语言，默认 en_US |
+| `SWF_AIRGLOBAL`、`SWF_AIR_PLAYER` | airglobal.swc 路径和 AIR 编译目标，默认 30.0 |
+| `SWF_FFDEC_CLASSPATH` | FFDec 26.5.0 类路径，需 JDK 17+。启用特殊链接的原始 AVM2 核验 |
+| `SWF_ALLOW_LATE_BINDING` | 设置为 1 才允许特殊链接为未解析的局部类型启用晚绑定 |
+
+特殊链接使用打开时的原始字节，包括从 TMOD 读取的内容。临时 SWF 不随结果发布，
+清单用 `verifiedAgainstOpenedMovie` 记录核验。桌面入口不自动启用方法保真模式。
+
+`build.json` 中每份产物有独立的 `buildMode`。汇总时以 SWF 为单位，双实现只计一个样本。
+仅 `standard` 计入默认单根严格构建。其他值依次区分多根单库（`indexed-roots`）、
+多实现（`separate-implementation`）、补充依赖（`supplemental`）、特殊链接（`avm2-link`）
+和显式方法保真（`method-fidelity`）。原始平铺源码的标准回编仍单独运行并报告。
+
 ## 清单格式 v1
 
 `doabc.json` 使用 UTF-8，路径用正斜杠分隔。`movie` 记录输入文件名，`engine` 为

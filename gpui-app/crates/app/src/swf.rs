@@ -965,6 +965,27 @@ impl Workspace {
             let Some(path) = paths.pop() else { return };
             if let Some(mode) = output {
                 let Some(doc) = doc else { return };
+                let animate = if matches!(mode, Output::Project)
+                    && std::env::var_os("SWF_ANIMATE").is_none_or(|s| s.is_empty())
+                {
+                    let Ok(prompt) = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some(t("swf.animateFolder").into()),
+                        })
+                    }) else {
+                        return;
+                    };
+                    let Ok(Ok(Some(mut paths))) = prompt.await else {
+                        return;
+                    };
+                    let Some(folder) = paths.pop() else { return };
+                    Some(folder)
+                } else {
+                    None
+                };
                 if !this
                     .update(cx, |this, cx| {
                         if this.exporting {
@@ -982,7 +1003,12 @@ impl Workspace {
                 }
                 let result = cx
                     .background_executor()
-                    .spawn(async move { guard(|| doc.export(&path, mode, selected.as_ref())) })
+                    .spawn(async move {
+                        guard(|| match animate {
+                            Some(folder) => doc.export_project(&path, &folder),
+                            None => doc.export(&path, mode, selected.as_ref()),
+                        })
+                    })
                     .await;
                 this.update(cx, |this, cx| {
                     this.exporting = false;
@@ -1124,6 +1150,7 @@ impl Render for Workspace {
                         self.selected.is_none() || self.loading,
                     ))
                     .child(export("all", t("swf.all"), Output::All, !has_files))
+                    .child(export("project", t("swf.project"), Output::Project, !has_files))
                     .child(export("by-doabc", t("swf.byDoAbc"), Output::ByDoAbc, !has_files))
                     .child(div().w(px(1.)).h(px(16.)).bg(p.line))
                     .child(

@@ -40,6 +40,7 @@ class DoAbcTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--original-swf") + 1], reference)
             self.assertEqual(cmd[cmd.index("--link-avm2") + 1], "ffdec")
         for row in json.loads((self.out / "build.json").read_text()):
+            self.assertEqual(row["buildMode"], "avm2-link")
             self.assertTrue(row["avm2Linked"])
             self.assertFalse(row["lateBinding"])
             self.assertEqual(row["originalSwf"], str(reference))
@@ -55,6 +56,7 @@ class DoAbcTests(unittest.TestCase):
             self.assertEqual([args[i+1] for i, arg in enumerate(args) if arg == "--preserve-method"],
                              ["p:A.f", ":Common.g"])
         for row in json.loads((self.out / "build.json").read_text()):
+            self.assertEqual(row["buildMode"], "method-fidelity")
             self.assertEqual(row["preservedMethods"], ["p:A.f", ":Common.g"])
 
     def test_reference_without_linker_rejected(self):
@@ -80,6 +82,7 @@ class DoAbcTests(unittest.TestCase):
         reports = json.loads((self.out / "build.json").read_text())
         self.assertEqual([v["tagIndex"] for v in reports], [1, 3])
         for row in reports:
+            self.assertEqual(row["buildMode"], "separate-implementation")
             tag = row["tagIndex"]
             root, = row["compilerRoots"]
             self.assertEqual(set(row["sourceBindings"]), set(row["sources"]))
