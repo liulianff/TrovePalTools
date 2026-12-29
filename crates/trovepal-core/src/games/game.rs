@@ -63,10 +63,8 @@ fn language_name_in_lang_id(lang_dir: &Path) -> String {
             return name;
         }
     }
-    if let Ok(data) = game_tfa::extract_from_tfa(lang_dir, "langid.binfab") {
-        if let Some(data) = data {
-            return crate::game_binfab::language_name_from_lang_id(&data);
-        }
+    if let Ok(Some(data)) = game_tfa::extract_from_tfa(lang_dir, "langid.binfab") {
+        return crate::game_binfab::language_name_from_lang_id(&data);
     }
     String::new()
 }

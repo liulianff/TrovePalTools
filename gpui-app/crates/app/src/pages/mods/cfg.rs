@@ -445,7 +445,7 @@ impl AppShell {
         // 编辑器开着时每帧执行:直接比对 SharedString 与 &str,过去 to_string()
         // 把全文复制一份再做比较(clippy cmp_owned)
         let value = edit.text.read(cx).value();
-        let unchanged = !edit.view_form && &*value == edit.origin;
+        let unchanged = !edit.view_form && *value == edit.origin;
         let body: gpui_kit::AnyElement = if edit.view_form {
             div()
                 .max_h(px(430.))

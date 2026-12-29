@@ -192,11 +192,11 @@ fn save_download_history(records: &[DownloadRecord]) {
     }
     if let Ok(json) = serde_json::to_vec(&persisted) {
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::write(&path, &json);
-                let _ = std::fs::remove_file(&tmp);
-            }
+        if std::fs::write(&tmp, &json).is_ok()
+            && std::fs::rename(&tmp, &path).is_err()
+        {
+            let _ = std::fs::write(&path, &json);
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -679,7 +679,7 @@ impl AppShell {
                                 title: i18n::t("catalog.downloadsClearTitle"),
                                 text: i18n::tf(
                                     "catalog.downloadsClearConfirm",
-                                    &[clear_label.clone()],
+                                    std::slice::from_ref(&clear_label),
                                 ),
                                 ok: i18n::t("catalog.downloadsClearOk"),
                                 danger: true,
@@ -811,7 +811,7 @@ impl AppShell {
                         100.0,
                     ),
                     DownloadStatus::Failed(err) => (
-                        i18n::tf("catalog.downloadStatusFailed", &[err.clone()]),
+                        i18n::tf("catalog.downloadStatusFailed", std::slice::from_ref(err)),
                         crate::theme::Tone::Ruby,
                         false,
                         0.0,
@@ -1200,7 +1200,7 @@ impl AppShell {
 
         let target = self.catalog_target_label();
         let target_text = match &target {
-            Some(label) => i18n::tf("catalog.target", &[label.clone()]),
+            Some(label) => i18n::tf("catalog.target", std::slice::from_ref(label)),
             None => i18n::t("catalog.noTarget"),
         };
 
@@ -1401,7 +1401,7 @@ impl AppShell {
         } else {
             let list_ixs = self.catalog.list.clone();
             let item_sizes = self.catalog.item_sizes.clone();
-            let p_ref = p.clone();
+            let p_ref = *p;
             panel = panel.child(
                 div()
                     .relative()
@@ -2860,10 +2860,11 @@ impl AppShell {
                                         let hits_enabled = cur.conflicts.iter().any(|other| {
                                             all_mods.iter().any(|x| x.file_name == *other && x.enabled)
                                         });
-                                        if hits_enabled && cur.enabled {
-                                            if svc.toggle_mod(&target, stem, false, &known).is_ok() {
-                                                auto_disabled = true;
-                                            }
+                                        if hits_enabled
+                                            && cur.enabled
+                                            && svc.toggle_mod(&target, stem, false, &known).is_ok()
+                                        {
+                                            auto_disabled = true;
                                         }
                                     }
                                 }

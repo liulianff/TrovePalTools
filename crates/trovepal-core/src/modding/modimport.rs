@@ -379,11 +379,11 @@ fn collect_archive_candidates(src_path: &Path) -> Result<Vec<Candidate>, String>
     Ok(out)
 }
 
+type EntryPush<'a> =
+    dyn FnMut(&[u8], &mut dyn FnMut() -> Result<Vec<u8>, String>) -> Result<(), String> + 'a;
+
 #[cfg(not(target_os = "android"))]
-fn extract_7z(
-    src_path: &Path,
-    push: &mut dyn FnMut(&[u8], &mut dyn FnMut() -> Result<Vec<u8>, String>) -> Result<(), String>,
-) -> Result<(), String> {
+fn extract_7z(src_path: &Path, push: &mut EntryPush<'_>) -> Result<(), String> {
     use sevenz_rust::{Password, SevenZReader};
     let mut reader = SevenZReader::open(src_path, Password::empty())
         .map_err(|e| format!("{}: {e}", i18n::t("err.zipInvalid")))?;
@@ -415,15 +415,12 @@ fn extract_7z(
 #[cfg(target_os = "android")]
 fn extract_7z(
     _src_path: &Path,
-    _push: &mut dyn FnMut(&[u8], &mut dyn FnMut() -> Result<Vec<u8>, String>) -> Result<(), String>,
+    _push: &mut EntryPush<'_>,
 ) -> Result<(), String> {
     Err("7z archive extraction is not supported on Android".to_string())
 }
 
-fn extract_rar(
-    src_path: &Path,
-    push: &mut dyn FnMut(&[u8], &mut dyn FnMut() -> Result<Vec<u8>, String>) -> Result<(), String>,
-) -> Result<(), String> {
+fn extract_rar(src_path: &Path, push: &mut EntryPush<'_>) -> Result<(), String> {
     use unrar_rs::RarArchive;
 
     let file = std::fs::File::open(src_path).map_err(|e| e.to_string())?;
@@ -493,11 +490,7 @@ impl std::io::Write for BoundedArchiveBuffer {
     }
 }
 
-fn extract_tar(
-    src_path: &Path,
-    kind: &str,
-    push: &mut dyn FnMut(&[u8], &mut dyn FnMut() -> Result<Vec<u8>, String>) -> Result<(), String>,
-) -> Result<(), String> {
+fn extract_tar(src_path: &Path, kind: &str, push: &mut EntryPush<'_>) -> Result<(), String> {
     let f = std::fs::File::open(src_path).map_err(|e| e.to_string())?;
     let mut collected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
@@ -688,18 +681,13 @@ fn import_candidates(game_dir: &str, cands: Vec<Candidate>) -> TmodImportResult 
 /// 去掉首尾空格与点,限制长度;净化后为空返回空串(调用方保留压缩包内原文件名)。
 fn sanitize_mod_title(title: &str) -> String {
     let mut s = String::with_capacity(title.len());
-    let mut n = 0usize;
-    for r in title.chars() {
-        if n >= MAX_MOD_TITLE_FILENAME_LEN {
-            break;
-        }
+    for r in title.chars().take(MAX_MOD_TITLE_FILENAME_LEN) {
         let ch = if (r as u32) < 0x20 || r == '\u{7f}' || "<>:\"/\\|?*".contains(r) {
             '_'
         } else {
             r
         };
         s.push(ch);
-        n += 1;
     }
     s.trim_matches(|c| c == ' ' || c == '.').to_string()
 }

@@ -101,11 +101,14 @@ pub struct Snapshot {
     pub strings: HashMap<String, String>,
 }
 
+type Table = Arc<HashMap<String, Arc<str>>>;
+type EmbeddedTables = (HashMap<String, HashMap<String, Arc<str>>>, HashMap<String, String>);
+
 pub struct State {
     pub current: String,
     /// 当前语言的合并文案表。用 Arc 包一层：
-    /// 语言切换时换指针即可，读侧（`t()`）可以零拷贝地拿到快照。
-    pub merged: Arc<HashMap<String, String>>,
+    /// 语言切换时换指针即可，读侧（`t()` / `t_arc()`）可以零拷贝地拿到快照。
+    pub merged: Table,
 }
 
 pub static STATE: Lazy<Mutex<State>> = Lazy::new(|| {
@@ -125,11 +128,11 @@ thread_local! {
     /// 为什么值得：`t()` 在渲染路径上每帧被调用约 150 次，原来每次都要抢
     /// `STATE` 的全局 Mutex（还会和托盘/自动检查线程争同一把锁）。
     /// 改成线程本地快照后，热路径只剩一次 Arc 克隆 + HashMap 查找。
-    static SNAP: RefCell<Option<(u64, Arc<HashMap<String, String>>)>> = const { RefCell::new(None) };
+    static SNAP: RefCell<Option<(u64, Table)>> = const { RefCell::new(None) };
 }
 
 /// 取当前线程可见的文案表。换代时（切语言）才回全局锁里换一次指针。
-fn table() -> Arc<HashMap<String, String>> {
+fn table() -> Table {
     let gen = TABLE_GEN.load(Ordering::Acquire);
     if let Some((g, snap)) = SNAP.with(|c| c.borrow().clone()) {
         if g == gen {
@@ -145,14 +148,15 @@ fn table() -> Arc<HashMap<String, String>> {
 }
 
 /// 内嵌语言包解析结果(进程内不变)
-static EMBEDDED: Lazy<(
-    HashMap<String, HashMap<String, String>>,
-    HashMap<String, String>,
-)> = Lazy::new(|| {
-    let mut tables: HashMap<String, HashMap<String, String>> = HashMap::new();
+static EMBEDDED: Lazy<EmbeddedTables> = Lazy::new(|| {
+    let mut tables: HashMap<String, HashMap<String, Arc<str>>> = HashMap::new();
     let mut names: HashMap<String, String> = HashMap::new();
     for (code, raw) in [(BASE_LANG, EMBEDDED_ZH_HANS), ("en", EMBEDDED_EN)] {
         if let Some((name, map)) = parse_file(raw) {
+            let map = map
+                .into_iter()
+                .map(|(k, v)| (k, Arc::<str>::from(v)))
+                .collect();
             tables.insert(code.to_string(), map);
             names.insert(code.to_string(), name);
         }
@@ -160,7 +164,7 @@ static EMBEDDED: Lazy<(
     (tables, names)
 });
 
-fn embedded_table(code: &str) -> Option<&'static HashMap<String, String>> {
+fn embedded_table(code: &str) -> Option<&'static HashMap<String, Arc<str>>> {
     EMBEDDED.0.get(code)
 }
 
@@ -208,7 +212,7 @@ pub fn ensure_files() {
     }
 }
 
-fn refresh_builtin_files(dir: &PathBuf) {
+fn refresh_builtin_files(dir: &std::path::Path) {
     let rev = builtin_rev();
     let rev_path = dir.join(BUILTIN_REV_FILE);
     if let Ok(b) = fs::read_to_string(&rev_path) {
@@ -295,19 +299,19 @@ pub fn langs() -> Vec<UILang> {
 }
 
 /// 装配某语言的全量键表:内嵌 `zh-Hans` 底座 → 内嵌同码语言 → 磁盘文件(最优先)
-fn load_merged(code: &str) -> HashMap<String, String> {
-    let mut out: HashMap<String, String> = HashMap::new();
+fn load_merged(code: &str) -> HashMap<String, Arc<str>> {
+    let mut out: HashMap<String, Arc<str>> = HashMap::new();
     if let Some(base) = embedded_table(BASE_LANG) {
-        out.extend(base.iter().map(|(k, v)| (k.clone(), v.clone())));
+        out.extend(base.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
     }
     if code != BASE_LANG {
         if let Some(m) = embedded_table(code) {
-            out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
+            out.extend(m.iter().map(|(k, v)| (k.clone(), Arc::clone(v))));
         }
     }
     if let Ok(raw) = fs::read_to_string(dir().join(format!("{code}.json"))) {
         if let Some((_, m)) = parse_file(&raw) {
-            out.extend(m);
+            out.extend(m.into_iter().map(|(k, v)| (k, Arc::<str>::from(v))));
         }
     }
     out
@@ -345,12 +349,23 @@ pub fn init(lang: &str) -> String {
     set_language(lang)
 }
 
+/// 零拷贝取当前语言文案（命中时仅克隆 `Arc<str>`）；缺失键回落 key 本身。
+pub fn t_arc(key: &str) -> Arc<str> {
+    let table = table();
+    if let Some(v) = table.get(key) {
+        if !v.is_empty() {
+            return Arc::clone(v);
+        }
+    }
+    Arc::from(key)
+}
+
 /// 取当前语言文案;`{0}{1}...` 依次替换 args;缺失键回落 key 本身(前端同构)
 pub fn t(key: &str) -> String {
     let table = table();
     if let Some(v) = table.get(key) {
         if !v.is_empty() {
-            return v.clone();
+            return v.to_string();
         }
     }
     key.to_string()
@@ -361,7 +376,7 @@ pub fn t(key: &str) -> String {
 /// 单趟扫描替换 `{0}{1}...`:过去每个参数都 `format!("{{{i}}}")` 造占位符串
 /// 再全文 `replace`——渲染路径每帧几十次调用,每次 N 个参数就是 N 次分配
 /// + N 次全文扫描。顺带消掉旧实现的次序耦合(参数文本里含 `{1}` 会被后续
-/// 轮次二次替换)。
+///   轮次二次替换)。
 pub fn tf(key: &str, args: &[String]) -> String {
     let s = t(key);
     if args.is_empty() || !s.contains('{') {
@@ -396,12 +411,18 @@ pub fn tf(key: &str, args: &[String]) -> String {
 
 /// 显式查键(查不到返回 None,不回落),供 `target.` / `via.` 等动态键调用方自定兜底
 pub fn lookup(key: &str) -> Option<String> {
-    table().get(key).filter(|v| !v.is_empty()).cloned()
+    table()
+        .get(key)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string())
 }
 
 /// 当前合并键表的副本(给前端全量下发)
 pub fn strings() -> HashMap<String, String> {
-    (*table()).clone()
+    table()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.to_string()))
+        .collect()
 }
 
 /// 当前语言快照(GetI18n 数据源)
@@ -707,5 +728,27 @@ mod tests {
                 assert!(map.contains_key(key), "missing {key}");
             }
         }
+    }
+
+    #[test]
+    fn zh_and_en_have_identical_keys() {
+        let (_, zh) = parse_file(EMBEDDED_ZH_HANS).expect("zh-Hans.json 应为合法 JSON");
+        let (_, en) = parse_file(EMBEDDED_EN).expect("en.json 应为合法 JSON");
+        let mut only_zh: Vec<&str> = zh
+            .keys()
+            .filter(|k| !en.contains_key(k.as_str()))
+            .map(String::as_str)
+            .collect();
+        let mut only_en: Vec<&str> = en
+            .keys()
+            .filter(|k| !zh.contains_key(k.as_str()))
+            .map(String::as_str)
+            .collect();
+        only_zh.sort_unstable();
+        only_en.sort_unstable();
+        assert!(
+            only_zh.is_empty() && only_en.is_empty(),
+            "双语键不一致 only_zh={only_zh:?} only_en={only_en:?}"
+        );
     }
 }

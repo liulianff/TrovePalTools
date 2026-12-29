@@ -388,7 +388,7 @@ impl AppShell {
         if self.feedback.session.is_some() && !self.feedback.email_notify_synced {
             let entity = cx.entity().clone();
             window.defer(cx, move |window, cx| {
-                let _ = entity.update(cx, |this, cx| {
+                entity.update(cx, |this, cx| {
                     this.sync_email_notify_bg(window, cx);
                 });
             });
@@ -934,7 +934,7 @@ impl AppShell {
                                 .text_color(p.ink)
                                 .child(i18n::tf(
                                     "feedback.auth.loggedInAs",
-                                    &[sess.username.clone()],
+                                    std::slice::from_ref(&sess.username),
                                 )),
                         )
                         .child(
@@ -1845,7 +1845,7 @@ impl AppShell {
                     .border_color(p.line)
                     .text_size(px(12.))
                     .text_color(p.ink2)
-                    .child(i18n::tf("feedback.exported", &[exported_path.clone()])),
+                    .child(i18n::tf("feedback.exported", std::slice::from_ref(exported_path))),
             );
         }
 
@@ -2030,7 +2030,7 @@ impl AppShell {
                     Ok(session) => {
                         this.replace_feedback_account(Some(session.clone()), window, cx);
                         this.push_toast(
-                            i18n::tf("feedback.auth.loginSuccess", &[session.username.clone()]),
+                            i18n::tf("feedback.auth.loginSuccess", std::slice::from_ref(&session.username)),
                             Tone::Success,
                             cx,
                         );

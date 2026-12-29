@@ -16,7 +16,7 @@ pub const THUMB_PX: u32 = 96;
 
 fn to_render_image(img: image::DynamicImage) -> Arc<RenderImage> {
     let mut data = img.into_rgba8();
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new(vec![image::Frame::new(data)]))
@@ -53,7 +53,7 @@ pub fn downsample_rgba(
     if tw != width || th != height {
         img = image::imageops::resize(&img, tw, th, image::imageops::FilterType::Triangle);
     }
-    for pixel in img.chunks_exact_mut(4) {
+    for pixel in img.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))

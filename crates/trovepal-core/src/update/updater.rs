@@ -208,13 +208,13 @@ impl Deref for TimedInnerGuard<'_> {
     type Target = Inner;
 
     fn deref(&self) -> &Self::Target {
-        &**self.guard.as_ref().expect("updater lock guard missing")
+        self.guard.as_ref().expect("updater lock guard missing")
     }
 }
 
 impl DerefMut for TimedInnerGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut **self.guard.as_mut().expect("updater lock guard missing")
+        self.guard.as_mut().expect("updater lock guard missing")
     }
 }
 
@@ -527,7 +527,7 @@ impl Updater {
         if revision != expected_revision {
             diag::warn(
                 "updater",
-                "丢弃补录版本: 目录清单对应的配置已变化".to_string(),
+                "丢弃补录版本: 目录清单对应的配置已变化",
             );
             return Ok(());
         }
@@ -564,7 +564,7 @@ impl Updater {
                 drop(g);
                 diag::warn(
                     "updater",
-                    "丢弃补录版本: 配置在语言包探测期间已变化".to_string(),
+                    "丢弃补录版本: 配置在语言包探测期间已变化",
                 );
                 return Ok(());
             }
@@ -580,7 +580,7 @@ impl Updater {
                 drop(g);
                 diag::warn(
                     "updater",
-                    "丢弃补录版本: 目标版本已被其他操作填写".to_string(),
+                    "丢弃补录版本: 目标版本已被其他操作填写",
                 );
                 return Ok(());
             }
@@ -912,7 +912,7 @@ impl Updater {
         if info.building {
             let d = format!("server-building: v{}", info.version);
             write_status(&d);
-            self.set_state("checking", "state.building", &[info.version.clone()]);
+            self.set_state("checking", "state.building", std::slice::from_ref(&info.version));
             return Outcome::new("deferred", d);
         }
         if !info.available {
@@ -956,7 +956,7 @@ impl Updater {
         if mode == RunMode::Check {
             let d = format!("new-version: v{}", info.version);
             write_status(&d);
-            self.set_state("deferred", "state.newVersionFound", &[info.version.clone()]);
+            self.set_state("deferred", "state.newVersionFound", std::slice::from_ref(&info.version));
             return Outcome::new("deferred", d);
         }
 
@@ -1057,14 +1057,14 @@ impl Updater {
                 "state.downloadDirError"
             };
             let dir_s = download_dir.to_string_lossy().to_string();
-            let d = format!("error: {} ({msg})", i18n::tf(key, &[dir_s.clone()]));
+            let d = format!("error: {} ({msg})", i18n::tf(key, std::slice::from_ref(&dir_s)));
             write_status(&d);
             self.set_state("error", key, &[dir_s]);
             return Outcome::new("error", d);
         }
         let zip_path = download_dir.join(format!("translation_{}.zip", info.version));
 
-        self.set_state("downloading", "state.download", &[info.version.clone()]);
+        self.set_state("downloading", "state.download", std::slice::from_ref(&info.version));
         write_status(&format!("downloading: v{}", info.version));
         self.set_progress(DownloadProgress::default());
         diag::info(
@@ -1122,7 +1122,7 @@ impl Updater {
             self.set_state(
                 "installing",
                 "state.downloadedVerified",
-                &[info.version.clone()],
+                std::slice::from_ref(&info.version),
             );
             return Outcome::new("downloaded", d);
         }
@@ -1140,7 +1140,7 @@ impl Updater {
         self.set_state(
             "installing",
             "state.installingFiles",
-            &[info.version.clone()],
+            std::slice::from_ref(&info.version),
         );
         write_status(&format!("installing: v{} -> {}", info.version, game_dir));
         if let Err(e) = game::ensure_language_dir(&game_dir, &cfg.language) {
@@ -1157,10 +1157,10 @@ impl Updater {
             if is_permission_error_msg(&msg) {
                 let d = format!(
                     "error: {} ({msg})",
-                    i18n::tf("state.permissionError", &[game_dir.clone()])
+                    i18n::tf("state.permissionError", std::slice::from_ref(&game_dir))
                 );
                 write_status(&d);
-                self.set_state("error", "state.permissionError", &[game_dir.clone()]);
+                self.set_state("error", "state.permissionError", std::slice::from_ref(&game_dir));
                 return Outcome::new("error", d);
             }
             let d = format!("error: {} ({msg})", i18n::t("state.mkdirError"));
@@ -1186,7 +1186,7 @@ impl Updater {
                 if is_permission_error_msg(&e) {
                     let d = format!(
                         "error: {} ({e})",
-                        i18n::tf("state.permissionError", &[dir_s.clone()])
+                        i18n::tf("state.permissionError", std::slice::from_ref(&dir_s))
                     );
                     write_status(&d);
                     self.set_state("error", "state.permissionError", &[dir_s]);

@@ -24,11 +24,12 @@ pub(crate) struct SocialItem<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct LicenseItem<'a> {
     pub name: &'a str,
+    #[allow(dead_code)] // 供 gpui-app/web-demo 复用
     pub license: &'a str,
 }
 
 /// 品牌卡视图（logo + 标题 + 版本胶囊 + tagline + 操作按钮 + 社交行）。
-pub(crate) fn brand_card<'a>(
+pub(crate) fn brand_card(
     p: &Palette,
     version: impl Into<SharedString>,
     tagline: impl Into<SharedString>,

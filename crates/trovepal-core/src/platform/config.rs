@@ -60,9 +60,13 @@ pub struct TargetCfg {
 pub struct Config {
     #[serde(rename = "BackendURL")]
     pub backend_url: String,
-    /// 应用更新渠道："" / "auto"（优先官方，失败或未配置时回落 GitHub）、"server"（仅官方）、"github"（仅 GitHub Releases）
+    /// 应用更新渠道："" / "auto"（优先 GitHub，失败时回落官方）、"server"（仅官方）、"github"（仅 GitHub Releases）
     #[serde(rename = "UpdateChannel")]
     pub update_channel: String,
+    /// 可选 GitHub Release 下载加速前缀（如 `https://gh-proxy.com/`）；
+    /// 留空走默认内置镜像，填 `direct` / `off` / `none` 强制直连 GitHub。
+    #[serde(rename = "GithubProxy")]
+    pub github_proxy: String,
     #[serde(rename = "Language")]
     pub language: String,
     #[serde(rename = "DownloadPath")]
@@ -126,6 +130,7 @@ impl Default for Config {
         Self {
             backend_url: String::new(),
             update_channel: String::new(),
+            github_proxy: String::new(),
             language: "zh-Hans".to_string(),
             // 相对路径按应用数据目录解析,见 updater::run_once
             download_path: "downloads".to_string(),
@@ -159,6 +164,7 @@ impl Config {
             self.check_interval_ms = 3_600_000; // 下限 1 分钟,防误填打爆服务端
         }
         self.backend_url = self.backend_url.trim().trim_end_matches('/').to_string();
+        self.github_proxy = self.github_proxy.trim().to_string();
         // 官方域名不再落盘到 configure.ini：统一归空，由编译期注入的
         // endpoints::PRIMARY / FALLBACK 决定；仅保留用户显式填写的自定义地址。
         if !self.backend_url.is_empty() && crate::endpoints::is_official(&self.backend_url) {
@@ -460,6 +466,9 @@ pub fn load(path: &Path) -> ParsedIni {
                 "update_channel" => {
                     cfg.update_channel = val;
                 }
+                "github_proxy" => {
+                    cfg.github_proxy = val;
+                }
                 "language" => {
                     if !val.is_empty() {
                         cfg.language = val;
@@ -550,6 +559,9 @@ pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
     }
     if !cfg.update_channel.is_empty() {
         b.push_str(&format!("update_channel={}\r\n", cfg.update_channel));
+    }
+    if !cfg.github_proxy.is_empty() {
+        b.push_str(&format!("github_proxy={}\r\n", cfg.github_proxy));
     }
     b.push_str(&format!("language={}\r\n", cfg.language));
     b.push_str(&format!("download_path={}\r\n", cfg.download_path));
@@ -768,5 +780,27 @@ mod tests {
         cfg.active_target = "CustomLive".to_string();
         cfg.custom_live = r"E:\Trove".to_string();
         assert!(!cfg.needs_target_choice(&ids(&["SteamLive", "GlyphLive"])));
+    }
+
+    #[test]
+    fn github_proxy_roundtrips_and_omits_when_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "trovepal-cfg-gh-proxy-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("configure.ini");
+
+        let mut cfg = Config::default();
+        save(&path, &cfg).expect("save empty github_proxy");
+        let raw_empty = fs::read_to_string(&path).expect("read ini");
+        assert!(!raw_empty.contains("github_proxy="));
+
+        cfg.github_proxy = "  https://mirror.example.com/  ".to_string();
+        save(&path, &cfg).expect("save custom github_proxy");
+        let loaded = load(&path);
+        assert_eq!(loaded.cfg.github_proxy, "https://mirror.example.com/");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

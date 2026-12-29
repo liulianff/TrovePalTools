@@ -37,7 +37,7 @@ pub const GITHUB_REPO_URL: &str = "https://github.com/liulianff/TrovePalTools";
 /// 用户选择的更新检查渠道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateChannel {
-    /// 优先官方服务器；未配置或网络失败时回落 GitHub Releases。
+    /// 优先检查 GitHub Releases（下载走加速前缀 → 直连），未配置或失败时回落官方/自定义后端服务器。
     Auto,
     /// 仅检查官方/自定义后端服务器（强制 minisign 验签）。
     Server,
@@ -205,27 +205,14 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     false
 }
 
-fn http() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| {
-            crate::diag::error("selfupdate", format!("创建 HTTP 客户端失败 error={e}"));
-            format!("创建 HTTP 客户端失败: {e}")
-        })
+fn http() -> Result<&'static reqwest::blocking::Client, String> {
+    crate::network::http::api()
 }
 
 /// 更新包下载专用客户端：25–80 MB 在慢线路上可能超过 30 秒，
 /// 给足 300 秒（与翻译包下载的 330s 对齐）；连不上/网关错误仍由线路回退兜底。
-fn http_download() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| {
-            crate::diag::error("selfupdate", format!("创建下载客户端失败 error={e}"));
-            format!("创建 HTTP 客户端失败: {e}")
-        })
+fn http_download() -> Result<&'static reqwest::blocking::Client, String> {
+    crate::network::http::download()
 }
 
 /// GitHub 下载加速镜像前缀（构建期可通过 `TROVEPAL_GITHUB_PROXY` 注入自定义前缀）。
@@ -236,29 +223,99 @@ const GITHUB_PROXY_ENV: &str = match option_env!("TROVEPAL_GITHUB_PROXY") {
 
 const GITHUB_MIRROR_PREFIXES: &[&str] = &["https://gh-proxy.com/"];
 
-/// 为 GitHub Release 下载 URL 生成候选列表：自定义前缀 → 内置国内加速前缀 → 直连 GitHub。
-fn github_download_candidates(raw_url: &str) -> Vec<String> {
-    if !raw_url.starts_with("https://github.com/") {
+static RUNTIME_GITHUB_PROXY: once_cell::sync::Lazy<Mutex<String>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(String::new()));
+
+/// 更新运行时 GitHub Release 加速前缀（由 `Service` 在启动与保存配置时同步）。
+pub fn set_runtime_github_proxy(raw: &str) {
+    if let Ok(mut g) = RUNTIME_GITHUB_PROXY.lock() {
+        *g = raw.trim().to_string();
+    }
+}
+
+fn is_direct_proxy_token(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "direct" | "off" | "none")
+}
+
+/// 校验并归一化用户输入的 GitHub 加速前缀。
+/// - 留空：使用默认内置镜像
+/// - `direct` / `off` / `none`：强制直连 GitHub
+/// - `https://...` / `http://...`：自定义加速前缀（需含非空主机名且不含空白）
+pub fn validate_github_proxy(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if is_direct_proxy_token(trimmed) {
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("加速地址不能包含空白字符".to_string());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| {
+            "加速地址需以 https:// 或 http:// 开头，留空恢复默认，或填 direct 直连".to_string()
+        })?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return Err("加速地址缺少有效主机名".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn push_mirror_prefix(out: &mut Vec<String>, prefix: &str, raw_url: &str) {
+    let p = prefix.trim();
+    if !(p.starts_with("https://") || p.starts_with("http://")) {
+        return;
+    }
+    let normalized = if p.ends_with('/') {
+        p.to_string()
+    } else {
+        format!("{p}/")
+    };
+    let url = format!("{normalized}{raw_url}");
+    if !out.contains(&url) {
+        out.push(url);
+    }
+}
+
+/// 为 GitHub Release 下载 URL 生成候选列表（纯函数，便于单测）。
+/// `allow_mirrors` 为 true 时按：运行时配置 → 编译期 `TROVEPAL_GITHUB_PROXY` → 内置镜像 → 直连；
+/// 当缺乏可信校验（无 sha256 且无有效签名）时必须为 false，仅直连 GitHub。
+fn github_download_candidates_with_proxy(
+    raw_url: &str,
+    allow_mirrors: bool,
+    runtime_proxy: &str,
+) -> Vec<String> {
+    if !allow_mirrors || !raw_url.starts_with("https://github.com/") {
         return vec![raw_url.to_string()];
     }
-    let mut out = Vec::with_capacity(GITHUB_MIRROR_PREFIXES.len() + 2);
-    let env_prefix = GITHUB_PROXY_ENV.trim();
-    if !env_prefix.is_empty() {
-        let p = if env_prefix.ends_with('/') {
-            env_prefix.to_string()
-        } else {
-            format!("{env_prefix}/")
-        };
-        out.push(format!("{p}{raw_url}"));
+    let rt = runtime_proxy.trim();
+    if is_direct_proxy_token(rt) {
+        return vec![raw_url.to_string()];
+    }
+    let mut out = Vec::with_capacity(GITHUB_MIRROR_PREFIXES.len() + 3);
+    if !rt.is_empty() {
+        push_mirror_prefix(&mut out, rt, raw_url);
+    }
+    if !GITHUB_PROXY_ENV.trim().is_empty() {
+        push_mirror_prefix(&mut out, GITHUB_PROXY_ENV, raw_url);
     }
     for prefix in GITHUB_MIRROR_PREFIXES {
-        let url = format!("{prefix}{raw_url}");
-        if !out.contains(&url) {
-            out.push(url);
-        }
+        push_mirror_prefix(&mut out, prefix, raw_url);
     }
     out.push(raw_url.to_string());
     out
+}
+
+fn github_download_candidates(raw_url: &str, allow_mirrors: bool) -> Vec<String> {
+    let rt = RUNTIME_GITHUB_PROXY
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    github_download_candidates_with_proxy(raw_url, allow_mirrors, &rt)
 }
 
 /// 按渠道检查最新版本。
@@ -396,29 +453,61 @@ pub fn check_github(current: &str) -> Result<Option<AppUpdate>, String> {
         .map_err(|e| format!("读取 GitHub Release 清单失败: {e}"))?;
     let rel: GithubRelease =
         serde_json::from_str(&text).map_err(|e| format!("解析 GitHub Release 清单失败: {e}"))?;
+    let sig_assets: Vec<(String, String)> = rel
+        .assets
+        .iter()
+        .filter(|a| !a.browser_download_url.is_empty())
+        .map(|a| (a.name.clone(), a.browser_download_url.clone()))
+        .collect();
     let mut upd = match parse_github_release(rel, current)? {
         Some(u) => u,
         None => return Ok(None),
     };
-    // 可选：如果 Release 附带同名 .sig 文件，顺带拉取供 minisign 验签。
+    // 若 Release 附带同名 .sig 文件，拉取供 minisign 验签。
     let sig_name = format!("{}.sig", upd.file_name);
-    if let Ok(rel_raw) = serde_json::from_str::<GithubRelease>(&text) {
-        if let Some(sig_asset) = rel_raw
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(&sig_name))
-        {
-            if let Ok(sig_resp) = client
-                .get(&sig_asset.browser_download_url)
+    if let Some((_, sig_url)) = sig_assets
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&sig_name))
+    {
+        let mut fetched_sig = None;
+        let mut last_err = String::new();
+        for candidate in github_download_candidates(sig_url, true) {
+            match client
+                .get(&candidate)
                 .header("User-Agent", format!("TrovePalTools/{APP_VERSION}"))
                 .send()
             {
-                if sig_resp.status().is_success() {
-                    if let Ok(sig_text) = sig_resp.text() {
-                        upd.signature = sig_text;
+                Ok(sig_resp) if sig_resp.status().is_success() => match sig_resp.text() {
+                    Ok(sig_text) if !sig_text.trim().is_empty() => {
+                        fetched_sig = Some(sig_text);
+                        break;
                     }
-                }
+                    Ok(_) => last_err = "签名文件为空".to_string(),
+                    Err(e) => last_err = format!("读取签名文件失败: {e}"),
+                },
+                Ok(sig_resp) => last_err = format!("HTTP {}", sig_resp.status().as_u16()),
+                Err(e) => last_err = format!("{e}"),
             }
+        }
+        if let Some(sig_text) = fetched_sig {
+            upd.signature = sig_text;
+        } else if !PUBKEY_B64.trim().is_empty() {
+            crate::diag::error(
+                "selfupdate",
+                format!(
+                    "GitHub Release 附带签名文件但拉取失败 version={} file={} error={last_err}",
+                    upd.version, upd.file_name
+                ),
+            );
+            return Err(format!("拉取 GitHub 更新签名失败: {last_err}"));
+        } else {
+            crate::diag::warn(
+                "selfupdate",
+                format!(
+                    "拉取 GitHub 更新签名失败（构建未注入公钥） version={} error={last_err}",
+                    upd.version
+                ),
+            );
         }
     }
     Ok(Some(upd))
@@ -477,7 +566,7 @@ fn check_one(base: &str, current: &str) -> Result<Option<AppUpdate>, (bool, Stri
         let body = resp.text().unwrap_or_default();
         crate::diag::http_failure("selfupdate", "检查更新", &url, status, &body);
         return Err((
-            matches!(status, 502 | 503 | 504),
+            matches!(status, 502..=504),
             format!("检查更新失败: HTTP {status}"),
         ));
     }
@@ -625,8 +714,20 @@ fn decompress_gzip_bounded(gz_bytes: &[u8], expected_size: i64) -> Result<Vec<u8
 /// 优先走 gzip 预压缩通道（体积约为裸 exe 的 1/4），解压后对原始 exe 执行
 /// 相同的大小 / SHA-256 / minisign 验签；压缩通道失败自动回退原始下载。
 pub fn install(upd: &AppUpdate) -> Result<(), String> {
+    let has_sig_verify = !upd.signature.trim().is_empty() && !PUBKEY_B64.trim().is_empty();
+    let has_sha256 = !upd.sha256.trim().is_empty();
+    let allow_mirrors = has_sig_verify || has_sha256;
+    if upd.source == UpdateSource::GitHub && !allow_mirrors {
+        crate::diag::warn(
+            "selfupdate",
+            format!(
+                "GitHub 更新缺少 sha256 与有效签名，跳过第三方镜像仅直连 GitHub version={} file={}",
+                upd.version, upd.file_name
+            ),
+        );
+    }
     let bytes = if !upd.compressed_url.is_empty() && upd.compressed_size > 0 {
-        match fetch_update_package(&upd.compressed_url)
+        match fetch_update_package(&upd.compressed_url, allow_mirrors)
             .and_then(|gz| decompress_gzip_bounded(&gz, upd.size))
         {
             Ok(raw) => {
@@ -645,11 +746,11 @@ pub fn install(upd: &AppUpdate) -> Result<(), String> {
                     "selfupdate",
                     format!("压缩更新通道失败，回退原始下载: {e}"),
                 );
-                fetch_update_package(&upd.url)?
+                fetch_update_package(&upd.url, allow_mirrors)?
             }
         }
     } else {
-        fetch_update_package(&upd.url)?
+        fetch_update_package(&upd.url, allow_mirrors)?
     };
 
     if upd.size > 0 && bytes.len() as i64 != upd.size {
@@ -710,6 +811,14 @@ pub fn install(upd: &AppUpdate) -> Result<(), String> {
                     );
                     e
                 })?;
+            } else if !upd.signature.trim().is_empty() && PUBKEY_B64.trim().is_empty() {
+                crate::diag::warn(
+                    "selfupdate",
+                    format!(
+                        "GitHub Release 附带签名文件但构建未注入 TROVEPAL_UPDATE_PUBKEY version={} file={}",
+                        upd.version, upd.file_name
+                    ),
+                );
             }
         }
     }
@@ -801,8 +910,9 @@ fn configured_of(url: &str) -> String {
     url.split("/api/").next().unwrap_or("").to_string()
 }
 
-/// 下载更新包：官方域名按 `.com` / `.cn` 线路改写后依次尝试。
-fn fetch_update_package(url: &str) -> Result<Vec<u8>, String> {
+/// 下载更新包：官方域名按 `.com` / `.cn` 线路改写后依次尝试；
+/// GitHub 渠道仅在 `allow_mirrors == true` 时使用加速镜像。
+fn fetch_update_package(url: &str, allow_mirrors: bool) -> Result<Vec<u8>, String> {
     // 每次安装尝试都从零开始计进度，避免沿用上一次（失败/重试）的数字
     set_install_progress(DownloadProgress::default());
     let configured = configured_of(url);
@@ -810,7 +920,10 @@ fn fetch_update_package(url: &str) -> Result<Vec<u8>, String> {
     let is_github = url.starts_with("https://github.com/");
     let mut candidates: Vec<(usize, String)> = Vec::new();
     if is_github {
-        for (idx, u) in github_download_candidates(url).into_iter().enumerate() {
+        for (idx, u) in github_download_candidates(url, allow_mirrors)
+            .into_iter()
+            .enumerate()
+        {
             candidates.push((idx, u));
         }
     } else {
@@ -872,7 +985,7 @@ fn fetch_update_bytes(url: &str) -> Result<Vec<u8>, (bool, String)> {
         let body = resp.text().unwrap_or_default();
         crate::diag::http_failure("selfupdate", "下载更新", url, status, &body);
         return Err((
-            matches!(status, 502 | 503 | 504),
+            matches!(status, 502..=504),
             format!("下载更新失败: HTTP {status}"),
         ));
     }
@@ -957,7 +1070,7 @@ mod tests {
         });
 
         set_install_progress(DownloadProgress::default());
-        let bytes = fetch_update_package(&format!("{base}/api/public/app/binary/download"))
+        let bytes = fetch_update_package(&format!("{base}/api/public/app/binary/download"), false)
             .expect("下载应成功");
         assert_eq!(bytes.len(), 3 * 1024 * 1024);
 
@@ -1088,11 +1201,50 @@ mod tests {
     #[test]
     fn github_download_candidates_prepends_mirrors() {
         let raw = "https://github.com/liulianff/TrovePalTools/releases/download/v1.2.0/TrovePalTools.exe.gz";
-        let list = github_download_candidates(raw);
+        let list = github_download_candidates(raw, true);
         assert!(list.len() >= 2);
         assert!(list[0].ends_with(raw));
         assert_ne!(list[0], raw);
         assert_eq!(list.last().map(String::as_str), Some(raw));
+    }
+
+    #[test]
+    fn github_download_candidates_skips_mirrors_when_unverified() {
+        let raw = "https://github.com/liulianff/TrovePalTools/releases/download/v1.2.0/TrovePalTools.exe.gz";
+        let list = github_download_candidates(raw, false);
+        assert_eq!(list, vec![raw.to_string()]);
+        // 即使设置了运行时自定义代理，无校验时也必须跳过镜像
+        let list_rt = github_download_candidates_with_proxy(raw, false, "https://mirror.example.com/");
+        assert_eq!(list_rt, vec![raw.to_string()]);
+    }
+
+    #[test]
+    fn github_download_candidates_respects_runtime_proxy() {
+        let raw = "https://github.com/liulianff/TrovePalTools/releases/download/v1.2.0/TrovePalTools.exe.gz";
+        // 不带尾斜杠会自动补齐且不产生双斜杠，且优先于内置镜像
+        let list = github_download_candidates_with_proxy(raw, true, "https://mirror.example.com");
+        assert_eq!(list[0], format!("https://mirror.example.com/{raw}"));
+        assert_eq!(list.last().map(String::as_str), Some(raw));
+        // 带尾斜杠也不会出现双斜杠
+        let list_slash = github_download_candidates_with_proxy(raw, true, "https://mirror.example.com/");
+        assert_eq!(list_slash[0], format!("https://mirror.example.com/{raw}"));
+        // direct / off 强制直连
+        assert_eq!(github_download_candidates_with_proxy(raw, true, "direct"), vec![raw.to_string()]);
+        assert_eq!(github_download_candidates_with_proxy(raw, true, "OFF"), vec![raw.to_string()]);
+    }
+
+    #[test]
+    fn validate_github_proxy_accepts_and_rejects() {
+        assert_eq!(validate_github_proxy("").unwrap(), "");
+        assert_eq!(validate_github_proxy("  direct ").unwrap(), "direct");
+        assert_eq!(validate_github_proxy("NONE").unwrap(), "none");
+        assert_eq!(
+            validate_github_proxy("https://mirror.example.com/").unwrap(),
+            "https://mirror.example.com/"
+        );
+        assert!(validate_github_proxy("ftp://mirror.example.com/").is_err());
+        assert!(validate_github_proxy("https://").is_err());
+        assert!(validate_github_proxy("https://a b.com/").is_err());
     }
 
     #[test]

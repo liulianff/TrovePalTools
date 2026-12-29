@@ -29,7 +29,7 @@ impl AppShell {
             format!(
                 "{} ({})",
                 st.game_dir,
-                i18n::tf("main.dirSource", &[via_label.clone()])
+                i18n::tf("main.dirSource", std::slice::from_ref(&via_label))
             )
         } else {
             st.game_dir.clone()
@@ -138,7 +138,7 @@ impl AppShell {
                 .into_any_element()
         };
         let dir_row = crate::widgets::with_tip(
-            dir_row.child(self.icon_tile(&p, "folder", 28., true)).child(
+            dir_row.child(self.icon_tile(p, "folder", 28., true)).child(
                 v_flex()
                     .flex_none()
                     .gap(px(1.))

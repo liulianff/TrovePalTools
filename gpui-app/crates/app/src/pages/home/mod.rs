@@ -103,7 +103,7 @@ impl AppShell {
         let download_label = match state.phase.as_str() {
             "downloading" => i18n::t("main.downloading"),
             "installing" => i18n::t("main.installing"),
-            _ => i18n::tf("main.downloadBtn", &[state.latest_version.clone()]),
+            _ => i18n::tf("main.downloadBtn", std::slice::from_ref(&state.latest_version)),
         };
         let check_label = if self.busy {
             i18n::t("main.checking")
@@ -124,7 +124,7 @@ impl AppShell {
         let (badge_text, badge_tone) = match state.phase.as_str() {
             "downloading" | "installing" => (state.display_text(), Tone::Brand),
             "deferred" => (
-                i18n::tf("main.badge.hasNew", &[state.latest_version.clone()]),
+                i18n::tf("main.badge.hasNew", std::slice::from_ref(&state.latest_version)),
                 Tone::Brand,
             ),
             "uptodate" | "updated" => (i18n::t("main.badge.uptodate"), Tone::Jade),
@@ -177,27 +177,27 @@ impl AppShell {
                 Tone::None => p.panel,
                 _ => p.purple,
             };
-            let mut b = widgets::sticker_badge(&p, d.badge_text.clone(), bg);
+            let mut b = widgets::sticker_badge(p, d.badge_text.clone(), bg);
             if d.hero_tone == "ok" {
-                b = b.child(widgets::icon("check", false, 13.).text_color(gpui_kit::rgb(0x1A1424)));
+                b = b.child(widgets::icon("check", false, 13.).text_color(p.sticker_ink()));
             } else {
                 b = b
-                    .child(widgets::icon("spark", false, 13.).text_color(gpui_kit::rgb(0x1A1424)));
+                    .child(widgets::icon("spark", false, 13.).text_color(p.sticker_ink()));
             }
             b.into_any_element()
         } else {
             let (fg, border, bg) = p.tone_colors(d.badge_tone);
-            widgets::badge(&p, d.badge_text.clone(), fg, border, bg, true, false).into_any_element()
+            widgets::badge(p, d.badge_text.clone(), fg, border, bg, true, false).into_any_element()
         };
 
         let gap = if prism { 12. } else { 10. };
-        let body = crate::shared_ui::page_scroll_frame(&p, "home-scroll")
+        let body = crate::shared_ui::page_scroll_frame(p, "home-scroll")
             .track_scroll(&self.page_scroll)
             .child(crate::pages::stagger(
                 "main",
                 0,
                 crate::pages::page_header_with_actions(
-                    &p,
+                    p,
                     i18n::t("nav.main"),
                     i18n::t("main.subtitle"),
                     "main",
@@ -794,7 +794,7 @@ impl AppShell {
     /// 字体删除的危险确认（mygo askDeleteFont）。
     pub(super) fn ask_delete_font(&mut self, file: String, cx: &mut Context<Self>) {
         let title = i18n::t("main.fontDelete");
-        let text = i18n::tf("main.fontDeleteConfirm", &[file.clone()]);
+        let text = i18n::tf("main.fontDeleteConfirm", std::slice::from_ref(&file));
         let ok = i18n::t("common.delete");
         self.ask_confirm(
             title,
@@ -805,7 +805,7 @@ impl AppShell {
                 let f = file.clone();
                 this.spawn_action(cx, move |svc| {
                     svc.delete_font(&f)?;
-                    Ok(i18n::tf("main.fontDeletedOk", &[f.clone()]))
+                    Ok(i18n::tf("main.fontDeletedOk", std::slice::from_ref(&f)))
                 });
             }),
             cx,

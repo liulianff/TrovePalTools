@@ -424,6 +424,7 @@ impl AppShell {
 
     // ---------------------------------------------------------------- 渲染
 
+    #[allow(clippy::too_many_arguments)]
     fn dialog_buttons(
         &self,
         cx: &mut Context<Self>,
@@ -510,7 +511,7 @@ impl AppShell {
             return div().into_any_element();
         };
         let closing = ask.closing;
-        let line1 = i18n::tf("gamemodal.line1", &[ask.version.clone()]);
+        let line1 = i18n::tf("gamemodal.line1", std::slice::from_ref(&ask.version));
         let ok_label = if closing {
             i18n::t("gamemodal.closing")
         } else {
@@ -560,7 +561,7 @@ impl AppShell {
             return div().into_any_element();
         };
         let closing = ask.closing;
-        let text = i18n::tf("gamerun.text", &[ask.action.clone()]);
+        let text = i18n::tf("gamerun.text", std::slice::from_ref(&ask.action));
         let ok_label = if closing {
             i18n::t("gamemodal.closing")
         } else {
@@ -601,7 +602,7 @@ impl AppShell {
             return div().into_any_element();
         };
         let closing = wait.closing;
-        let line1 = i18n::tf("gamemodal.line1", &[wait.version.clone()]);
+        let line1 = i18n::tf("gamemodal.line1", std::slice::from_ref(&wait.version));
         let ok_label = if closing {
             i18n::t("gamemodal.closing")
         } else {
@@ -716,7 +717,7 @@ impl AppShell {
                         if forced {
                             i18n::t("appupdate.forcedTitle")
                         } else {
-                            i18n::tf("upmodal.title", &[version.clone()])
+                            i18n::tf("upmodal.title", std::slice::from_ref(&version))
                         },
                     )),
             );
@@ -763,7 +764,7 @@ impl AppShell {
                     .child(Icon::new(IconName::Info).xsmall())
                     // 说明 ≤6 条时不出现「查看完整说明」按钮，文案也不能提"可展开"
                     .child(if forced {
-                        i18n::tf("appupdate.forcedText", &[version.clone()])
+                        i18n::tf("appupdate.forcedText", std::slice::from_ref(&version))
                     } else if total > 6 {
                         i18n::t("upmodal.hint")
                     } else {
@@ -1275,7 +1276,7 @@ impl AppShell {
             let mut timer = div().h_full().bg(bar_color);
             if prism {
                 timer = timer.rounded(px(2.)).shadow(vec![gpui_kit::BoxShadow {
-                    color: gpui_kit::rgba(0xFFFFFF28).into(),
+                    color: p.ink.opacity(0.16),
                     offset: gpui_kit::point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(1.),

@@ -588,7 +588,7 @@ impl AppShell {
         let total_matched = rows_rc.len();
         let total_files = loaded.files.len();
         let search_non_empty = !self.lang_parser.search_input.read(cx).value().trim().is_empty();
-        let p_file = p.clone();
+        let p_file = *p;
 
         // 左侧文件栏（单线右边框，无套娃圆角）
         let left_rail = v_flex()
@@ -755,7 +755,7 @@ impl AppShell {
             );
 
         // 右侧词条浏览区
-        let p_row = p.clone();
+        let p_row = *p;
         let right_pane = v_flex()
             .flex_1()
             .min_w_0()
@@ -941,7 +941,7 @@ impl AppShell {
                                                                             this.push_toast(
                                                                                 i18n::tf(
                                                                                     "langparser.copied",
-                                                                                    &[k_copy.clone()],
+                                                                                    std::slice::from_ref(&k_copy),
                                                                                 ),
                                                                                 Tone::Info,
                                                                                 cx,

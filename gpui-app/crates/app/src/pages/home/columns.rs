@@ -23,7 +23,7 @@ impl AppShell {
 
         let rows: Vec<AnyElement> = if self.langs.is_empty() {
             vec![self
-                .opt_empty(&p, i18n::t("common.loading"))
+                .opt_empty(p, i18n::t("common.loading"))
                 .into_any_element()]
         } else {
             langs
@@ -48,7 +48,7 @@ impl AppShell {
                     let body = h_flex()
                         .items_center()
                         .min_w_0()
-                        .child(self.opt_radio(&p, l.current))
+                        .child(self.opt_radio(p, l.current))
                         .child(
                             div()
                                 .text_size(px(12.5))
@@ -68,7 +68,7 @@ impl AppShell {
                         )
                         .when(l.empty, |el| {
                             el.child(widgets::badge(
-                                &p,
+                                p,
                                 i18n::t("main.langEmptyBadge"),
                                 rb,
                                 rbd,
@@ -78,12 +78,12 @@ impl AppShell {
                             ))
                         })
                         .when(l.current, |el| {
-                            el.child(self.opt_state(&p, i18n::t("common.inUse")))
+                            el.child(self.opt_state(p, i18n::t("common.inUse")))
                         });
                     let trailing = if l.empty {
                         let del = l.name.clone();
                         Some(self.opt_delete(
-                            &p,
+                            p,
                             &format!("lang-{}", l.name),
                             i18n::t("common.delete"),
                             move |this, cx| this.delete_empty_language(del.clone(), cx),
@@ -94,7 +94,7 @@ impl AppShell {
                     };
                     let pick = pick_name.clone();
                     self.opt_row(
-                        &p,
+                        p,
                         &format!("lang-{}", l.name),
                         l.current,
                         can_pick,
@@ -116,9 +116,9 @@ impl AppShell {
                 .collect()
         };
         self.opt_column(
-            &p,
+            p,
             "lang-col",
-            self.opt_head(&p, "globe", i18n::t("main.langRow"), active, false),
+            self.opt_head(p, "globe", i18n::t("main.langRow"), active, false),
             rows,
         )
     }
@@ -170,12 +170,12 @@ impl AppShell {
                 }
             }
         }
-        rows_model.sort_by(|a, b| b.active.cmp(&a.active));
+        rows_model.sort_by_key(|r| std::cmp::Reverse(r.active));
 
         let head = self
-            .opt_head(&p, "type", i18n::t("main.fontRow"), current, true)
+            .opt_head(p, "type", i18n::t("main.fontRow"), current, true)
             .child(widgets::icon_button(
-                &p,
+                p,
                 "font-import",
                 "upload",
                 crate::pages::t_or("main.fontImport", "导入字体"),
@@ -186,7 +186,7 @@ impl AppShell {
 
         let rows: Vec<AnyElement> = if self.fonts.is_none() {
             vec![self
-                .opt_empty(&p, i18n::t("common.loading"))
+                .opt_empty(p, i18n::t("common.loading"))
                 .into_any_element()]
         } else {
             rows_model
@@ -237,7 +237,7 @@ impl AppShell {
                     let body = h_flex()
                         .items_center()
                         .min_w_0()
-                        .child(self.opt_radio(&p, r.active))
+                        .child(self.opt_radio(p, r.active))
                         .child(glyph)
                         .child(
                             div()
@@ -249,7 +249,7 @@ impl AppShell {
                         )
                         .when(r.is_default, |el| {
                             el.child(widgets::badge(
-                                &p,
+                                p,
                                 i18n::t("main.fontDefault"),
                                 bbg,
                                 bbd,
@@ -269,19 +269,19 @@ impl AppShell {
                         })
                         .child(div().flex_1())
                         .when(r.active, |el| {
-                            el.child(self.opt_state(&p, i18n::t("common.inUse")))
+                            el.child(self.opt_state(p, i18n::t("common.inUse")))
                         })
                         .when(!r.active && r.installed, |el| {
-                            el.child(self.opt_state(&p, i18n::t("common.enable")))
+                            el.child(self.opt_state(p, i18n::t("common.enable")))
                         })
                         .when(!r.installed, |el| {
-                            el.child(self.opt_state(&p, i18n::t("common.download")))
+                            el.child(self.opt_state(p, i18n::t("common.download")))
                         });
 
                     let trailing = if r.installed && !r.active {
                         let del_file = r.file.clone();
                         Some(self.opt_delete(
-                            &p,
+                            p,
                             &format!("font-{}", r.key),
                             i18n::t("main.fontDelete"),
                             move |this, cx| this.ask_delete_font(del_file.clone(), cx),
@@ -297,7 +297,7 @@ impl AppShell {
                     let installed = r.installed;
                     let active = r.active;
                     self.opt_row(
-                        &p,
+                        p,
                         &format!("font-{}", r.key),
                         r.active,
                         !active && !self.busy,
@@ -314,7 +314,7 @@ impl AppShell {
                                 // 未下载 = 需要联网取文件，先确认再下载（避免误点直接落盘）
                                 this.ask_confirm(
                                     i18n::t("main.fontDownloadTitle"),
-                                    i18n::tf("main.fontDownloadConfirm", &[l.clone()]),
+                                    i18n::tf("main.fontDownloadConfirm", std::slice::from_ref(&l)),
                                     i18n::t("common.download"),
                                     false,
                                     Box::new(move |this, cx| {
@@ -322,7 +322,7 @@ impl AppShell {
                                         let l = l.clone();
                                         this.spawn_action(cx, move |svc| {
                                             svc.download_font(&f)?;
-                                            Ok(i18n::tf("main.fontDownloadedOk", &[l.clone()]))
+                                            Ok(i18n::tf("main.fontDownloadedOk", std::slice::from_ref(&l)))
                                         });
                                     }),
                                     cx,
@@ -337,7 +337,7 @@ impl AppShell {
                                         let l = l.clone();
                                         this.spawn_action(cx, move |svc| {
                                             svc.activate_font(&f)?;
-                                            Ok(i18n::tf("main.fontEnabledOk", &[l.clone()]))
+                                            Ok(i18n::tf("main.fontEnabledOk", std::slice::from_ref(&l)))
                                         });
                                     }),
                                     cx,
@@ -350,6 +350,6 @@ impl AppShell {
                 })
                 .collect()
         };
-        self.opt_column(&p, "font-col", head, rows)
+        self.opt_column(p, "font-col", head, rows)
     }
 }

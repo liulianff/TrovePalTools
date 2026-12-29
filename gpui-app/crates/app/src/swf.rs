@@ -203,7 +203,7 @@ fn compute_asset_nav(doc: &Document, cur: &AssetInfo) -> Option<AssetNav> {
     let mut pos = None;
     let mut prev = None;
     let mut next = None;
-    let mut last = None;
+    let mut last: Option<&AssetInfo> = None;
     for a in doc.assets.iter().filter(|a| a.kind == cur.kind) {
         if let Some(p) = pos {
             if total == p + 1 && next.is_none() {
@@ -212,7 +212,7 @@ fn compute_asset_nav(doc: &Document, cur: &AssetInfo) -> Option<AssetNav> {
         }
         if a == cur {
             pos = Some(total);
-            prev = last.map(Clone::clone);
+            prev = last.cloned();
         }
         last = Some(a);
         total += 1;

@@ -483,8 +483,8 @@ fn redact_json_field_ci(input: &str, key_lower: &str) -> String {
             let val_rest = result[after_colon..].trim_start();
             let ws_offset = result[after_colon..].len() - val_rest.len();
             let val_start = after_colon + ws_offset;
-            if val_rest.starts_with('"') {
-                if let Some(close_quote) = val_rest[1..].find('"') {
+            if let Some(after_quote) = val_rest.strip_prefix('"') {
+                if let Some(close_quote) = after_quote.find('"') {
                     let inner_start = val_start + 1;
                     let inner_end = inner_start + close_quote;
                     if &result[inner_start..inner_end] != "[REDACTED]" {

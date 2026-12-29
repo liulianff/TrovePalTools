@@ -206,9 +206,69 @@ fn sync_enabled(mods: &mut [core_mods::Mod], disabled: &HashMap<String, String>)
     changed
 }
 
+struct WakeSignal {
+    state: Arc<(std::sync::Mutex<WakeState>, std::sync::Condvar)>,
+}
+
+struct WakeState {
+    pending: bool,
+    closed: bool,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((
+                std::sync::Mutex::new(WakeState {
+                    pending: false,
+                    closed: false,
+                }),
+                std::sync::Condvar::new(),
+            )),
+        }
+    }
+
+    fn notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let state = Arc::clone(&self.state);
+        Arc::new(move || {
+            let (lock, cvar) = &*state;
+            if let Ok(mut g) = lock.lock() {
+                g.pending = true;
+                cvar.notify_one();
+            }
+        })
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let Ok(mut g) = lock.lock() else {
+            return false;
+        };
+        if !g.pending && !g.closed {
+            if let Ok((ng, _)) = cvar.wait_timeout(g, timeout) {
+                g = ng;
+            } else {
+                return false;
+            }
+        }
+        g.pending = false;
+        !g.closed
+    }
+}
+
+impl Drop for WakeSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut g) = lock.lock() {
+            g.closed = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 pub struct AppShell {
     #[cfg(feature = "swf")]
-    swf: Entity<crate::swf::Workspace>,
+    swf: Option<Entity<crate::swf::Workspace>>,
     pub(crate) service: Arc<Service>,
     pub(crate) page: Page,
     /// 设置页当前 tab（通用/网络加速/外观/安装/数据）
@@ -237,6 +297,7 @@ pub struct AppShell {
     pub(crate) mod_tools: crate::pages::mod_tools::ModToolsUiState,
     pub(crate) custom_live: Entity<InputState>,
     pub(crate) custom_pts: Entity<InputState>,
+    pub(crate) github_proxy_input: Entity<InputState>,
     pub(crate) busy: bool,
     pub(crate) note: Option<SharedString>,
     /// 文件监听当前挂载的目标（跟随模组页查看目标,空=未监听）
@@ -362,9 +423,6 @@ pub struct AppShell {
     pub(crate) mods_list_cache: std::rc::Rc<Vec<usize>>,
     /// 缓存对应的签名（`mods_view_sig` + `mods_rev`）
     mods_list_sig: u64,
-    /// 模组列表当前选中的文件名（保留备用）
-    #[allow(dead_code)]
-    pub(crate) mods_selected: Option<String>,
     /// 模组页视图模式：false=列表，true=网格
     pub(crate) mods_view_grid: bool,
     /// 模组页当前原地展开的模组文件名
@@ -444,12 +502,6 @@ pub struct AppShell {
     pub(crate) skin: crate::theme::Skin,
     /// 自定义主题偏好（配色方案 / 自定义强调色 / 圆角 / 字号）
     pub(crate) theme_prefs: crate::theme::ThemePrefs,
-    /// 设置页自定义强调色输入框（#RRGGBB，保留备用）
-    #[allow(dead_code)]
-    pub(crate) custom_accent_input: Entity<InputState>,
-    /// 设置页原生可视化取色器（二维色盘 + 彩虹色相条 + Hex 输入）
-    #[allow(dead_code)]
-    pub(crate) color_picker: Entity<gpui_kit::component::color_picker::ColorPickerState>,
     /// 自定义二维 HSV 色盘是否展开（默认收起只显示色块）
     pub(crate) picker_open: bool,
     /// 自定义二维 HSV 色盘状态 (h, s, v) 各 0.0..=1.0
@@ -469,11 +521,25 @@ pub struct AppShell {
     demo_log_done: bool,
     /// 根视图焦点：快捷键靠它派发
     focus: gpui_kit::FocusHandle,
+    wake: Arc<WakeSignal>,
     _subs: Vec<Subscription>,
     pub(crate) tasks: Vec<Task<()>>,
 }
 
 impl AppShell {
+    #[cfg(feature = "swf")]
+    fn ensure_swf(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::swf::Workspace> {
+        if let Some(swf) = &self.swf {
+            return swf.clone();
+        }
+        let swf = cx.new(|cx| crate::swf::Workspace::new(window, cx));
+        self.swf = Some(swf.clone());
+        swf
+    }
     /// 后台任务统一入口：入队前先清掉已完成的，避免长会话里 `tasks` 无限增长。
     ///
     /// 为什么必须保留 `Task` 而不是 detached spawn：`Task` 的 Drop 语义是「取消」，
@@ -506,38 +572,22 @@ impl AppShell {
         let theme_prefs = crate::theme::load_prefs();
         let initial_accent_hex = crate::theme::parse_hex_color(&theme_prefs.custom_accent)
             .unwrap_or(0x6366F1);
-        let custom_accent_input = cx.new(|cx| {
-            let val = if theme_prefs.custom_accent.trim().is_empty() {
-                "#6366F1".to_string()
-            } else {
-                theme_prefs.custom_accent.clone()
-            };
-            InputState::new(window, cx)
-                .placeholder("#6366F1")
-                .default_value(val)
-        });
-        let color_picker = cx.new(|cx| {
-            gpui_kit::component::color_picker::ColorPickerState::new(window, cx)
-                .default_value(gpui_kit::rgb(initial_accent_hex))
-        });
-        let color_sub = cx.subscribe_in(
-            &color_picker,
-            window,
-            |this, _, event: &gpui_kit::component::color_picker::ColorPickerEvent, _window, cx| {
-                if let gpui_kit::component::color_picker::ColorPickerEvent::Change(Some(color)) = event {
-                    let rgba = color.to_rgb();
-                    let r = (rgba.r * 255.0).round().clamp(0.0, 255.0) as u32;
-                    let g = (rgba.g * 255.0).round().clamp(0.0, 255.0) as u32;
-                    let b = (rgba.b * 255.0).round().clamp(0.0, 255.0) as u32;
-                    let hex_str = format!("#{r:02X}{g:02X}{b:02X}");
-                    this.apply_custom_accent_hex(hex_str, cx);
-                }
-            },
-        );
         let custom_pts = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t("settings.customPTSPh"))
                 .default_value(cfg.custom_pts.clone())
+        });
+        let github_proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t("about.githubProxyPh"))
+                .default_value(cfg.github_proxy.clone())
+        });
+        let gh_proxy_sub = cx.subscribe_in(&github_proxy_input, window, |this, _, event, _, cx| {
+            if let InputEvent::PressEnter { secondary, .. } = event {
+                if !*secondary {
+                    this.save_github_proxy(cx);
+                }
+            }
         });
         let gate_path = cx.new(|cx| {
             InputState::new(window, cx).placeholder(i18n::t("gatemodal.pathPh"))
@@ -571,10 +621,15 @@ impl AppShell {
             }
         });
 
+        let wake = Arc::new(WakeSignal::new());
+        service.set_wake_callback(wake.notifier());
+        #[cfg(windows)]
+        trovepal_core::tray::set_wake_callback(wake.notifier());
+
         let mut this = Self {
             service,
             #[cfg(feature = "swf")]
-            swf: cx.new(|cx| crate::swf::Workspace::new(window, cx)),
+            swf: None,
             page: Page::Main,
             settings_tab: SettingsTab::General,
             state,
@@ -591,6 +646,7 @@ impl AppShell {
             catalog,
             custom_live,
             custom_pts,
+            github_proxy_input,
             busy: false,
             note: None,
             thumbs: HashMap::new(),
@@ -668,7 +724,6 @@ impl AppShell {
             mods_list_cache: std::rc::Rc::new(Vec::new()),
             // 用 MAX 而不是 0：首次渲染必须重算一次缓存
             mods_list_sig: u64::MAX,
-            mods_selected: None,
             mods_view_grid: false,
             mods_expanded: None,
             mods_inspector_preview: None,
@@ -713,8 +768,6 @@ impl AppShell {
             app_update_progress: (0, 0),
             skin: crate::theme::Skin::Refined,
             theme_prefs,
-            custom_accent_input,
-            color_picker,
             picker_open: false,
             picker_hsv: crate::color_wheel::rgb_to_hsv(initial_accent_hex),
             picker_drag: 0,
@@ -725,7 +778,8 @@ impl AppShell {
             demo_font_done: false,
             demo_log_done: false,
             focus: cx.focus_handle(),
-            _subs: vec![sub, catalog_sub, gate_sub, color_sub],
+            wake,
+            _subs: vec![sub, catalog_sub, gate_sub, gh_proxy_sub],
             tasks: Vec::new(),
         };
 
@@ -749,24 +803,25 @@ impl AppShell {
             }
             "tools" => {
                 this.page = Page::Tools;
+                this.ensure_tools_defaults(window, cx);
             }
             "langparser" => {
                 this.page = Page::LangParser;
+                this.ensure_lang_parser_defaults(window, cx);
             }
             "modtools" => {
                 this.page = Page::ModTools;
+                this.ensure_mod_tools_defaults(window, cx);
             }
             #[cfg(feature = "swf")]
-            "swf" => this.page = Page::Swf,
+            "swf" => {
+                this.page = Page::Swf;
+                let _ = this.ensure_swf(window, cx);
+            }
             "about" => this.page = Page::About,
             "feedback" => this.page = Page::Feedback,
             _ => {}
         }
-
-        // 默认填充文件工具与模组工具的路径（基于当前设置的游戏目录）
-        this.ensure_tools_defaults(window, cx);
-        this.ensure_lang_parser_defaults(window, cx);
-        this.ensure_mod_tools_defaults(window, cx);
 
         // 旧版安装探测在启动即拉一次(主页「旧版安装」横幅要用;有 TTL 与在途
         // 守护,重复调用廉价)。此前只在进设置页/动作后刷新,主页横幅永远空。
@@ -882,7 +937,7 @@ impl AppShell {
             loop {
                 let alive = this
                     .update(cx, |this, cx| {
-                        let due = this.last_app_update_check.map_or(true, |t| {
+                        let due = this.last_app_update_check.is_none_or(|t| {
                             t.elapsed()
                                 >= APP_UPDATE_INTERVAL
                                     .mul_f64(0.9 + rand::random::<f64>() * 0.2)
@@ -1163,7 +1218,7 @@ impl AppShell {
         let theme = cx.theme().clone();
         let c = self.pending_font.as_ref().expect("只在有待选字体时调用");
         let declared = c.declared.clone();
-       let hint = i18n::tf("fontchoice.hint", &[declared.clone()]);
+       let hint = i18n::tf("fontchoice.hint", std::slice::from_ref(&declared));
         let candidates: Vec<gpui_kit::AnyElement> = c
             .candidates
             .iter()
@@ -1331,7 +1386,7 @@ impl AppShell {
                 }
                 if let Ok(Some(upd)) = res {
                     // 运行期间如果又出了更高版本，替换掉待安装的旧清单
-                    let newer = this.app_update.as_ref().map_or(true, |cur| {
+                    let newer = this.app_update.as_ref().is_none_or(|cur| {
                         trovepal_core::selfupdate::is_newer(&upd.version, &cur.version)
                     });
                     if newer {
@@ -1377,7 +1432,7 @@ impl AppShell {
             trovepal_core::tray::notify_for(
                 trovepal_core::tray::NotifyKind::App,
                 &i18n::t("notify.titleApp"),
-                &i18n::tf("notify.newApp", &[upd.version.clone()]),
+                &i18n::tf("notify.newApp", std::slice::from_ref(&upd.version)),
             );
         }
         self.app_update = Some(upd.clone());
@@ -1395,7 +1450,7 @@ impl AppShell {
                     // 有动作在跑:保持 Ready 静默(不弹窗),60s 后重试(最多 10 次);
                     // 不能只等"下次检查"——bg check 的 due 间隔是 12h,会拖半天。
                     self.push_toast(
-                        i18n::tf("toast.appAutoDeferred", &[upd.version.clone()]),
+                        i18n::tf("toast.appAutoDeferred", std::slice::from_ref(&upd.version)),
                         crate::overlay::Tone::Info,
                         cx,
                     );
@@ -1434,7 +1489,7 @@ impl AppShell {
                     }));
                 } else {
                     self.push_toast(
-                        i18n::tf("toast.appAutoInstall", &[upd.version.clone()]),
+                        i18n::tf("toast.appAutoInstall", std::slice::from_ref(&upd.version)),
                         crate::overlay::Tone::Info,
                         cx,
                     );
@@ -1527,9 +1582,9 @@ impl AppShell {
         self.app_update_state = AppUpdateState::Installing;
         self.app_update_progress = (0, 0);
         let started = if reinstall {
-            i18n::tf("toast.appReinstallStarted", &[upd.version.clone()])
+            i18n::tf("toast.appReinstallStarted", std::slice::from_ref(&upd.version))
         } else {
-            i18n::tf("toast.appUpdateStarted", &[upd.version.clone()])
+            i18n::tf("toast.appUpdateStarted", std::slice::from_ref(&upd.version))
         };
         self.push_toast(started, crate::overlay::Tone::Info, cx);
         cx.notify();
@@ -1600,28 +1655,43 @@ impl AppShell {
     /// 更新器在后台线程跑，UI 只按固定节奏取事件与状态。
     /// 这样域层不需要知道 GPUI 的存在，也避免跨线程碰 UI 上下文。
     fn clock_interval(&self) -> Duration {
-        if self.window_visible
-            || self.busy
+        let active = self.busy
             || self.mods_loading
             || self.mods_reload_at.is_some()
+            || !self.toasts.is_empty()
+            || self
+                .saved_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
             || matches!(self.app_update_state, AppUpdateState::Installing)
             || self.captcha_busy
             || self.captcha_want_on
+            || self.captcha_ui.is_on()
             || !self.catalog.downloading.is_empty()
-        {
+            || (self.window_visible && self.page == Page::Catalog);
+        if active {
             Duration::from_millis(400)
+        } else if self.window_visible {
+            Duration::from_millis(1500)
         } else {
             Duration::from_millis(2000)
         }
     }
 
     fn start_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wake = Arc::clone(&self.wake);
         self.push_task(cx.spawn_in(window, async move |this, cx| {
             loop {
                 let interval = this
                     .read_with(cx, |this, _| this.clock_interval())
-                    .unwrap_or(Duration::from_millis(400));
-                cx.background_executor().timer(interval).await;
+                    .unwrap_or(Duration::from_millis(1500));
+                let w = Arc::clone(&wake);
+                let keep_going = cx
+                    .background_executor()
+                    .spawn(async move { w.wait(interval) })
+                    .await;
+                if !keep_going {
+                    break;
+                }
                 let alive = this
                     .update_in(cx, |this, window, cx| {
                         this.tick(window, cx);
@@ -1664,11 +1734,11 @@ impl AppShell {
         for event in self.service.drain_events() {
             match event {
                 Event::State(st) => {
-                    self.state = st;
+                    self.state = *st;
                     dirty = true;
                 }
                 Event::NewVersion(v) => {
-                    let msg = i18n::tf("notify.newTranslation", &[v.clone()]);
+                    let msg = i18n::tf("notify.newTranslation", std::slice::from_ref(&v));
                     // 窗口在托盘里时弹气泡，点击进主页（对齐 mygo OnClick 跳页）
                     if !trovepal_core::tray::main_window_visible() {
                         trovepal_core::tray::notify_for(
@@ -1742,14 +1812,13 @@ impl AppShell {
         }
 
         // 网站验证码反代：状态文件 + hosts 残留轮询（只在启动页/在途/开启时读盘）
-        if self.page == Page::Launch
+        if (self.page == Page::Launch
             || self.captcha_busy
             || self.captcha_want_on
-            || self.captcha_ui.is_on()
+            || self.captcha_ui.is_on())
+            && self.captcha_tick(cx)
         {
-            if self.captcha_tick(cx) {
-                dirty = true;
-            }
+            dirty = true;
         }
 
         if self.expire_toasts() {
@@ -2154,7 +2223,8 @@ impl AppShell {
         match self.service.mod_preview_path(&self.mods_effective_target(), name) {
             Ok(path) => {
                 self.switch_page(Page::Swf, cx);
-                self.swf.update(cx, |view, cx| view.open(path, window, cx));
+                let swf = self.ensure_swf(window, cx);
+                swf.update(cx, |view, cx| view.open(path, window, cx));
             }
             Err(e) => self.push_toast(e, crate::overlay::Tone::Danger, cx),
         }
@@ -2291,7 +2361,7 @@ impl AppShell {
                 let text = match kind {
                     "uptodate" => trovepal_core::i18n::tf(
                         "toast.checkUptodate",
-                        &[this.state.current_version.clone()],
+                        std::slice::from_ref(&this.state.current_version),
                     ),
                     "busy" => outcome.detail.clone(),
                     _ => {
@@ -2566,7 +2636,7 @@ impl AppShell {
     pub(crate) fn delete_empty_language(&mut self, name: String, cx: &mut Context<Self>) {
         self.spawn_action(cx, move |svc| {
             svc.delete_empty_language(&name)?;
-            Ok(i18n::tf("main.langDeleteOk", &[name.clone()]))
+            Ok(i18n::tf("main.langDeleteOk", std::slice::from_ref(&name)))
         });
     }
 
@@ -2725,28 +2795,33 @@ impl AppShell {
         cx.notify();
     }
 
-    pub(crate) fn apply_custom_accent_hex(&mut self, normalized: String, cx: &mut Context<Self>) {
-        self.theme_prefs.scheme = crate::theme::AccentScheme::Custom;
-        self.theme_prefs.custom_accent = normalized;
-        crate::theme::save_prefs(&self.theme_prefs);
-        crate::theme::apply_prefs(cx, &self.theme_prefs, self.cfg.theme != "light");
-        self.saved_at = Some(Instant::now());
-        cx.notify();
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn apply_custom_accent(&mut self, cx: &mut Context<Self>) {
-        let raw = self.custom_accent_input.read(cx).value().to_string();
-        let Some(rgb) = crate::theme::parse_hex_color(&raw) else {
-            self.push_toast(
-                "请输入有效的十六进制颜色，例如 #6366f1".to_string(),
-                crate::overlay::Tone::Warn,
-                cx,
-            );
-            return;
+    /// 保存关于页填写的可选 GitHub Release 下载加速前缀。
+    pub(crate) fn save_github_proxy(&mut self, cx: &mut Context<Self>) {
+        let raw = self.github_proxy_input.read(cx).value();
+        let normalized = match trovepal_core::selfupdate::validate_github_proxy(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                self.push_toast(
+                    i18n::t("about.githubProxyInvalid"),
+                    crate::overlay::Tone::Warn,
+                    cx,
+                );
+                return;
+            }
         };
-        let normalized = format!("#{rgb:06X}");
-        self.apply_custom_accent_hex(normalized, cx);
+        if self.cfg.github_proxy == normalized {
+            return;
+        }
+        self.cfg.github_proxy = normalized;
+        match self.service.save_config(self.cfg.clone()) {
+            Ok(_) => {
+                self.push_toast(i18n::t("toast.saved"), crate::overlay::Tone::Success, cx);
+            }
+            Err(e) => {
+                self.push_toast(e, crate::overlay::Tone::Danger, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_radius_tier(
@@ -4326,7 +4401,7 @@ impl AppShell {
                     self.captcha_want_on = false;
                     self.captcha_action_at = None;
                     self.push_toast(
-                        i18n::tf("toast.captchaFail", &[e.clone()]),
+                        i18n::tf("toast.captchaFail", std::slice::from_ref(e)),
                         crate::overlay::Tone::Danger,
                         cx,
                     );
@@ -4353,7 +4428,7 @@ impl AppShell {
             }
             if !matches!(prev, CaptchaUi::Error(_)) {
                 self.push_toast(
-                    i18n::tf("toast.captchaFail", &[e.clone()]),
+                    i18n::tf("toast.captchaFail", std::slice::from_ref(e)),
                     crate::overlay::Tone::Danger,
                     cx,
                 );
@@ -5054,7 +5129,7 @@ impl AppShell {
                 if prism {
                     s.bg(p.coral).text_color(p.ink)
                 } else {
-                    s.bg(gpui_kit::rgb(0xC4433C)).text_color(gpui_kit::rgb(0xFFFFFF))
+                    s.bg(p.bad).text_color(p.on_bad())
                 }
             });
         } else {
@@ -5074,7 +5149,7 @@ impl AppShell {
         let main_sub = if self.state.current_version.is_empty() {
             i18n::t("main.badge.idle")
         } else {
-            i18n::tf("nav.currentVer", &[self.state.current_version.clone()])
+            i18n::tf("nav.currentVer", std::slice::from_ref(&self.state.current_version))
         };
 
         crate::shared_ui::sidebar(&p, self.sidebar_account_bar(&p, cx))
@@ -5475,7 +5550,7 @@ impl AppShell {
             "settings.logStats",
             &[
                 self.diag_line_count.to_string(),
-                ((self.diag_full.len() + 1023) / 1024).to_string(),
+                self.diag_full.len().div_ceil(1024).to_string(),
             ],
         );
         let body: gpui_kit::AnyElement = match &self.diag_ta {
@@ -5663,7 +5738,10 @@ impl AppShell {
             Page::ModTools => self.page_mod_tools(window, cx).into_any_element(),
             Page::Tools => self.page_tools(window, cx).into_any_element(),
             Page::LangParser => self.page_lang_parser(window, cx).into_any_element(),
-            Page::Swf => self.swf.clone().into_any_element(),
+            Page::Swf => match &self.swf {
+                Some(swf) => swf.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             #[cfg(not(feature = "swf"))]
             Page::Swf => div().into_any_element(),
             Page::Main => self.page_main(cx).into_any_element(),
@@ -5672,7 +5750,7 @@ impl AppShell {
             Page::Catalog => self.page_catalog(window, cx).into_any_element(),
             Page::Settings => self.page_settings(window, cx).into_any_element(),
             Page::Feedback => self.page_feedback(window, cx).into_any_element(),
-            Page::About => self.page_about(cx).into_any_element(),
+            Page::About => self.page_about(window, cx).into_any_element(),
         };
         v_flex()
             .flex_1()
@@ -6023,6 +6101,10 @@ impl Render for AppShell {
         if self.page == Page::LangParser {
             self.refresh_lang_parser_cache(window, cx);
         }
+        #[cfg(feature = "swf")]
+        if self.page == Page::Swf {
+            let _ = self.ensure_swf(window, cx);
+        }
         let theme = cx.theme().clone();
         let p_chrome = crate::theme::palette(self.skin, self.cfg.theme != "light");
         // 预览浮层要盖在整个界面上，所以画在根容器的绝对定位层里
@@ -6091,7 +6173,8 @@ impl Render for AppShell {
                 #[cfg(feature = "swf")]
                 if this.page == Page::Swf {
                     if let Some(path) = paths.paths().first() {
-                        this.swf.update(cx, |view, cx| view.open(path.clone(), window, cx));
+                        let swf = this.ensure_swf(window, cx);
+                        swf.update(cx, |view, cx| view.open(path.clone(), window, cx));
                     }
                     return;
                 }

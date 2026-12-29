@@ -189,7 +189,7 @@ pub fn list_local_fonts(font_dir: &Path, game_font_path: &Path) -> Result<Vec<Lo
             built_in,
         });
     }
-    out.sort_by(|a, b| a.file.to_lowercase().cmp(&b.file.to_lowercase()));
+    out.sort_by_key(|a| a.file.to_lowercase());
     Ok(out)
 }
 
@@ -359,7 +359,7 @@ pub fn detect_game_font_choice(lang_dir: &Path) -> Option<FontChoice> {
     if files.len() < 2 {
         return None;
     }
-    files.sort_by(|a, b| a.file.to_lowercase().cmp(&b.file.to_lowercase()));
+    files.sort_by_key(|a| a.file.to_lowercase());
     Some(FontChoice {
         declared,
         candidates: files,

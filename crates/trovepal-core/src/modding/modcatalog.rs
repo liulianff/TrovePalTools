@@ -85,6 +85,12 @@ impl CatalogDownloadControl {
         self.phase.store(Self::FINISHED, Ordering::Release);
     }
 }
+
+impl Default for CatalogDownloadControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 /// 缩略图上限（Trovesaurus 的 `_m` 图通常几十 KB）
 const MAX_IMAGE_BYTES: usize = 12 << 20;
 /// 完整目录的本地缓存有效期；过期后联网刷新，失败仍回退到旧缓存。

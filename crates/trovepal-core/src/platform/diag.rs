@@ -408,13 +408,13 @@ fn pac_endpoint(url: &str) -> (Option<u16>, bool) {
         return (None, false);
     };
     let authority = rest
-        .split(|ch| matches!(ch, '/' | '?' | '#'))
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or_default()
         .rsplit_once('@')
         .map(|(_, authority)| authority)
         .unwrap_or_else(|| {
-            rest.split(|ch| matches!(ch, '/' | '?' | '#'))
+            rest.split(['/', '?', '#'])
                 .next()
                 .unwrap_or_default()
         });

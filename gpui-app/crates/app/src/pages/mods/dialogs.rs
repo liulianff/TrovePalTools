@@ -23,7 +23,7 @@ impl AppShell {
             )
             .child(crate::overlay::line(
                 &theme,
-                i18n::tf("mods.deleteText", &[file.clone()]),
+                i18n::tf("mods.deleteText", std::slice::from_ref(file)),
             ))
             .child(
                 h_flex()
@@ -82,7 +82,7 @@ impl AppShell {
             )
             .child(crate::overlay::line(
                 &theme,
-                i18n::tf("mods.enableConflictText", &[file.clone()]),
+                i18n::tf("mods.enableConflictText", std::slice::from_ref(file)),
             ))
             .child(
                 v_flex()

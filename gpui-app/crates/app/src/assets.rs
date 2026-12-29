@@ -264,8 +264,9 @@ pub fn icon_path(name: &str, refined: bool) -> SharedString {
     format!("appicon/{}/{name}.svg", if refined { "r" } else { "p" }).into()
 }
 
-static CACHE: LazyLock<Mutex<HashMap<(String, bool), Option<Arc<[u8]>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type IconCache = HashMap<(String, bool), Option<Arc<[u8]>>>;
+
+static CACHE: LazyLock<Mutex<IconCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn icon_bytes(name: &str, refined: bool) -> Option<Arc<[u8]>> {
     let key = (name.to_string(), refined);

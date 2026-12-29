@@ -13,7 +13,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
 
@@ -157,11 +157,7 @@ pub fn report_once(cfg: &config::Config) {
     })
     .to_string();
 
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-    {
+    let client = match crate::network::http::probe() {
         Ok(c) => c,
         Err(e) => {
             diag::debug("usage", format!("创建统计客户端失败：{e}"));

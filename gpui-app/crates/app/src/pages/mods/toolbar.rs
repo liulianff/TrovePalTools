@@ -313,6 +313,7 @@ impl AppShell {
     }
 
     /// 通用小片（分类/作者）。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mods_chip(
         &self,
         p: &Palette,

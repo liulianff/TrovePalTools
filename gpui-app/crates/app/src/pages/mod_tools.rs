@@ -900,7 +900,7 @@ impl AppShell {
             ));
 
         let pack_sizes = Rc::new(vec![Size::new(px(0.), px(PACK_ROW_H)); file_count]);
-        let p_row = p.clone();
+        let p_row = *p;
         let files_card = card(p)
             .flex_1()
             .min_h_0()
@@ -1500,7 +1500,7 @@ impl AppShell {
         );
         let matched_len = matched.len();
         let row_sizes = Rc::new(vec![Size::new(px(0.), px(INSPECT_ROW_H)); matched_len]);
-        let p_row = p.clone();
+        let p_row = *p;
 
         let right_files = card(p)
             .flex_1()

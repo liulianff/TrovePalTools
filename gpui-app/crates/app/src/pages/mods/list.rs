@@ -230,7 +230,7 @@ impl AppShell {
                     .child(grid),
             );
         } else {
-            let p = p.clone();
+            let p = *p;
             let theme = theme.clone();
             let list_ixs = list.clone();
             let item_sizes = self.mods_item_sizes.clone();

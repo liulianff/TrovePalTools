@@ -55,6 +55,7 @@ pub(crate) fn layout(p: &Palette, nav_items: Vec<AnyElement>, content: AnyElemen
 }
 
 /// 单个配色方案预设胶囊（带圆点色块）。
+#[allow(dead_code)] // 供 gpui-app/web-demo 复用
 pub(crate) fn scheme_chip(
     p: &Palette,
     scheme: AccentScheme,

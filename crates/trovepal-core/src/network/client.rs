@@ -1017,7 +1017,7 @@ impl Client {
                 }
             };
             let status = resp.status().as_u16();
-            if matches!(status, 502 | 503 | 504) {
+            if matches!(status, 502..=504) {
                 last_err = format!("网关错误 HTTP {status}");
                 excluded.push(idx);
                 continue;
@@ -1097,7 +1097,7 @@ impl Client {
                 }
             };
             let status = resp.status().as_u16();
-            if matches!(status, 502 | 503 | 504) {
+            if matches!(status, 502..=504) {
                 last_err = format!("网关错误 HTTP {status}");
                 excluded.push(idx);
                 continue;

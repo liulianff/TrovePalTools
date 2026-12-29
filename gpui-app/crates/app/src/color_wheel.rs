@@ -52,7 +52,7 @@ pub fn screen_cursor_pos() -> Option<(f32, f32)> {
 pub fn left_mouse_down() -> bool {
     #[cfg(windows)]
     unsafe {
-        return (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
+        (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0
     }
     #[cfg(not(windows))]
     false

@@ -961,6 +961,7 @@ fn collect_mod_files(root: &Path, dir: &Path, out: &mut Vec<BuildFile>) -> Resul
 }
 
 /// 将源目录打包为 `.tmod` 文件并输出到 `output_dir/<name>.tmod`。
+#[allow(clippy::too_many_arguments)]
 pub fn pack_dir_to_tmod(
     source_dir: &Path,
     output_dir: &Path,
@@ -1018,6 +1019,7 @@ pub fn pack_dir_to_tmod(
 }
 
 /// 按 `(trove_path, 磁盘路径)` 列表直接打包为 `.tmod` 文件（无需源目录）。
+#[allow(clippy::too_many_arguments)]
 pub fn pack_entries_to_tmod(
     entries: &[(String, std::path::PathBuf)],
     output_dir: &Path,

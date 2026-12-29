@@ -383,10 +383,7 @@ pub fn fetch_avatar(backend_url: &str, raw: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     const MAX_BYTES: u64 = 2 * 1024 * 1024;
     let url = avatar_url(backend_url, raw)?;
-    let response = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
+    let response = crate::network::http::no_redirect()
         .ok()?
         .get(url)
         .header(reqwest::header::CACHE_CONTROL, "no-cache")

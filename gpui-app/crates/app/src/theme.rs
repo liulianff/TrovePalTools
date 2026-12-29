@@ -341,6 +341,16 @@ impl Palette {
         px(self.radius_ctrl)
     }
 
+    /// 贴纸徽章等高饱和色块上的深色前景墨色。
+    pub fn sticker_ink(self) -> Hsla {
+        hex(0x1A1424)
+    }
+
+    /// 危险色实底（如窗口关闭按钮悬停）上的前景色。
+    pub fn on_bad(self) -> Hsla {
+        hex(0xFFFFFF)
+    }
+
     /// 状态色调（徽章/状态点）：返回 (文字, 边框, 淡底)。
     pub fn tone_colors(self, tone: Tone) -> (Hsla, Hsla, Hsla) {
         match tone {

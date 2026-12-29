@@ -22,6 +22,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -29,10 +30,61 @@ jobs:
             gpui-app -> target
             crates/trovepal-core -> target
 
-      - name: Check trovepal-app
+      - name: Verify vendor patch
+        shell: pwsh
+        run: |
+          $f = "gpui-app/vendor/gpui_platform_windows/src/events.rs"
+          if (-not (Test-Path $f)) { throw "Missing $f" }
+          $src = Get-Content $f -Raw -Encoding UTF8
+          if ($src -notmatch "TrovePal 本地补丁") { throw "WM_MOVE vendor patch missing" }
+
+      - name: Check i18n key parity and missing literals
+        shell: pwsh
+        run: |
+          $zhObj = Get-Content "crates/trovepal-core/locales/zh-Hans.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $enObj = Get-Content "crates/trovepal-core/locales/en.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $zhKeys = [System.Collections.Generic.HashSet[string]]::new()
+          $enKeys = [System.Collections.Generic.HashSet[string]]::new()
+          foreach ($p in $zhObj.PSObject.Properties) { [void]$zhKeys.Add($p.Name) }
+          foreach ($p in $enObj.PSObject.Properties) { [void]$enKeys.Add($p.Name) }
+          $onlyZh = @($zhKeys | Where-Object { -not $enKeys.Contains($_) })
+          $onlyEn = @($enKeys | Where-Object { -not $zhKeys.Contains($_) })
+          if ($onlyZh.Count -gt 0 -or $onlyEn.Count -gt 0) {
+            throw "i18n parity mismatch: only_zh=$($onlyZh.Count) only_en=$($onlyEn.Count)"
+          }
+          $rx = [regex]'\bi18n::t[f]?\(\s*"([^"]+)"'
+          $missing = [System.Collections.Generic.HashSet[string]]::new()
+          foreach ($d in @("gpui-app/crates/app/src", "crates/trovepal-core/src")) {
+            Get-ChildItem $d -Recurse -Filter "*.rs" | ForEach-Object {
+              $txt = Get-Content $_.FullName -Raw -Encoding UTF8
+              foreach ($m in $rx.Matches($txt)) {
+                $k = $m.Groups[1].Value
+                if (-not $zhKeys.Contains($k) -or -not $enKeys.Contains($k)) {
+                  [void]$missing.Add($k)
+                }
+              }
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Missing i18n keys: $((@($missing | Sort-Object)) -join ', ')"
+          }
+
+      - name: Clippy trovepal-core
+        working-directory: crates/trovepal-core
+        run: cargo clippy --lib --no-deps -- -D warnings
+
+      - name: Clippy trovepal-app
         working-directory: gpui-app
-        run: cargo check -p trovepal-app
+        run: cargo clippy -p trovepal-app --bin TrovePalTools --no-deps -- -D warnings
+
+      - name: Test trovepal-app
+        working-directory: gpui-app
+        run: cargo test -p trovepal-app --quiet
+
+      - name: Test trovepal-swf
+        working-directory: gpui-app
+        run: cargo test -p trovepal-swf --quiet
 
       - name: Test trovepal-core
         working-directory: crates/trovepal-core
-        run: cargo test --lib
+        run: cargo test --lib --quiet

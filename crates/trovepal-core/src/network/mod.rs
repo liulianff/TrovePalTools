@@ -4,4 +4,5 @@ pub mod captcha_proxy;
 pub mod client;
 pub mod endpoints;
 pub mod hosts;
+pub mod http;
 pub mod speedtest;

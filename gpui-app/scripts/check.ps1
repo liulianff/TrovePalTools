@@ -3,23 +3,25 @@
 # 用法（在 gpui-app/ 或任意目录）：
 #   powershell -ExecutionPolicy Bypass -File scripts/check.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -SkipTests
+#   powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -Profile dev
+#   powershell -ExecutionPolicy Bypass -File scripts/check.ps1 -SkipClippy
 #
-# 做三件事：
+# 做五件事：
 #   1. vendor 补丁在位（拖动卡顿修复的前提，见 crates/app/src/vendor_patch_tests.rs）
-#   2. `cargo rustc -D warnings` 编译 src/app —— 零警告门槛
-#   3. 两个 crate 的单元测试
-#
-# 为什么用 `cargo rustc -- -D warnings` 而不是全局 RUSTFLAGS：
-# 设 $env:RUSTFLAGS 会让**所有依赖**按新 flags 重编一遍（30+ 分钟）；
-# cargo rustc 只把参数传给目标 crate，依赖继续用缓存（约 1 分钟）。
+#   2. i18n 双语键一致性 + 代码字面量键缺失扫描（纯 PowerShell）
+#   3. `cargo rustc -D warnings` 编译 trovepal-app —— 零警告门槛
+#   4. `cargo clippy --no-deps -- -D warnings` 检查 trovepal-core 与 trovepal-app
+#   5. 三个 crate 的单元测试
 
 param(
     [switch]$SkipTests,
+    [switch]$SkipClippy,
     [string]$Profile = "fast"
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+$repoRoot = Split-Path -Parent $root
 Push-Location $root
 $failed = @()
 
@@ -78,13 +80,76 @@ Step "vendor 补丁" {
     $global:LASTEXITCODE = 0
 }
 
-# 2. 编译（零警告）
+# 2. i18n 双语键一致性 + 字面量键检查
+Step "i18n 键一致性检查" {
+    $zhPath = Join-Path $repoRoot "crates/trovepal-core/locales/zh-Hans.json"
+    $enPath = Join-Path $repoRoot "crates/trovepal-core/locales/en.json"
+    $zhObj = Get-Content -LiteralPath $zhPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $enObj = Get-Content -LiteralPath $enPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $zhKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+    $enKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($p in $zhObj.PSObject.Properties) { [void]$zhKeys.Add($p.Name) }
+    foreach ($p in $enObj.PSObject.Properties) { [void]$enKeys.Add($p.Name) }
+
+    $onlyZh = @($zhKeys | Where-Object { -not $enKeys.Contains($_) } | Sort-Object)
+    $onlyEn = @($enKeys | Where-Object { -not $zhKeys.Contains($_) } | Sort-Object)
+    if ($onlyZh.Count -gt 0 -or $onlyEn.Count -gt 0) {
+        Write-Host "  zh-Hans 与 en 键不一致: only_zh=$($onlyZh.Count) only_en=$($onlyEn.Count)" -ForegroundColor Red
+        if ($onlyZh.Count -gt 0) { Write-Host "  only_zh: $($onlyZh -join ', ')" -ForegroundColor Red }
+        if ($onlyEn.Count -gt 0) { Write-Host "  only_en: $($onlyEn -join ', ')" -ForegroundColor Red }
+        $global:LASTEXITCODE = 1
+        return
+    }
+
+    $scanDirs = @(
+        (Join-Path $root "crates/app/src"),
+        (Join-Path $repoRoot "crates/trovepal-core/src")
+    )
+    $rx = [regex]'\bi18n::t[f]?\(\s*"([^"]+)"'
+    $missing = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($d in $scanDirs) {
+        Get-ChildItem -LiteralPath $d -Recurse -Filter "*.rs" | ForEach-Object {
+            $txt = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8
+            foreach ($m in $rx.Matches($txt)) {
+                $k = $m.Groups[1].Value
+                if (-not $zhKeys.Contains($k) -or -not $enKeys.Contains($k)) {
+                    [void]$missing.Add($k)
+                }
+            }
+        }
+    }
+    if ($missing.Count -gt 0) {
+        $list = @($missing | Sort-Object)
+        Write-Host "  代码引用了缺失的 i18n 键 ($($list.Count)): $($list -join ', ')" -ForegroundColor Red
+        $global:LASTEXITCODE = 1
+        return
+    }
+    Write-Host "  双语 $($zhKeys.Count) 键完全一致，字面量引用 0 缺失" -ForegroundColor DarkGray
+    $global:LASTEXITCODE = 0
+}
+
+# 3. 编译（零警告）
 Step "cargo rustc -D warnings (-p trovepal-app)" {
     cargo rustc -p trovepal-app --profile $Profile --bin TrovePalTools -- -D warnings
 }
 
+# 4. Clippy 零警告门禁
+if (-not $SkipClippy) {
+    Step "cargo clippy -p trovepal-core --lib --no-deps -- -D warnings" {
+        Push-Location (Join-Path $repoRoot "crates/trovepal-core")
+        try {
+            cargo clippy --lib --no-deps -- -D warnings
+        } finally {
+            Pop-Location
+        }
+    }
+    Step "cargo clippy -p trovepal-app --bin TrovePalTools --no-deps -- -D warnings" {
+        cargo clippy -p trovepal-app --bin TrovePalTools --no-deps -- -D warnings
+    }
+}
+
 if (-not $SkipTests) {
-    # 3. 单元测试
+    # 5. 单元测试
     Step "cargo test -p trovepal-app" { cargo test -p trovepal-app --quiet }
     Step "cargo test -p trovepal-swf" { cargo test -p trovepal-swf --quiet }
     Step "cargo test -p trovepal-core" { cargo test -p trovepal-core --quiet }

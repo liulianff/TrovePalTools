@@ -79,18 +79,14 @@ pub fn refresh(key: &str, bases: &[String]) {
 
 /// 单线路吞吐（字节/秒）；连不上、非 200、数据太少都返回 0。
 fn probe(base: &str) -> f64 {
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(PROBE_TIMEOUT)
-        .connect_timeout(Duration::from_secs(3))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return 0.0,
+    let Ok(client) = crate::network::http::probe() else {
+        return 0.0;
     };
     let url = format!("{base}/api/public/app/binary/download");
     let started = Instant::now();
     let resp = match client
         .get(&url)
+        .timeout(PROBE_TIMEOUT)
         .header("Range", format!("bytes=0-{}", PROBE_BYTES - 1))
         .send()
     {

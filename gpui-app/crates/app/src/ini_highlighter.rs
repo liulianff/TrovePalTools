@@ -73,8 +73,10 @@ impl IniHighlighter {
 
         let mut spans = Vec::new();
         if self.as3 {
-            let mut ty_style = HighlightStyle::default();
-            ty_style.color = Some(self.colors.ty);
+            let ty_style = HighlightStyle {
+                color: Some(self.colors.ty),
+                ..Default::default()
+            };
             static TOKENS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
             let tokens = TOKENS.get_or_init(|| regex::Regex::new(concat!(
                 r#"//[^\n]*|(?s:/\*.*?\*/)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"#,

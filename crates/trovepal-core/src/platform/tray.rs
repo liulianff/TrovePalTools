@@ -82,7 +82,10 @@ pub enum NotifyKind {
 
 static NOTIFY_KIND: AtomicU8 = AtomicU8::new(0);
 
+type WakeCallback = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 static QUEUE: Mutex<Vec<TrayEvent>> = Mutex::new(Vec::new());
+static WAKE: Mutex<Option<WakeCallback>> = Mutex::new(None);
 static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 /// GPUI 主窗口句柄缓存。GPUI 的窗口标题不一定等于配置里的 title，
 /// `FindWindowW` 靠不住，所以按「本进程 + 非托盘隐藏窗口」枚举。
@@ -98,9 +101,20 @@ static NID: Mutex<Option<NidCell>> = Mutex::new(None);
 static NOTIFY_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 static ICON_MODIFY_FAILED_LOGGED: AtomicBool = AtomicBool::new(false);
 
+/// 注册托盘事件到达时的唤醒回调（在释放队列锁后触发）。
+pub fn set_wake_callback(cb: WakeCallback) {
+    if let Ok(mut w) = WAKE.lock() {
+        *w = Some(cb);
+    }
+}
+
 fn push(ev: TrayEvent) {
     if let Ok(mut q) = QUEUE.lock() {
         q.push(ev);
+    }
+    let cb = WAKE.lock().ok().and_then(|w| w.clone());
+    if let Some(cb) = cb {
+        cb();
     }
 }
 
@@ -277,12 +291,10 @@ pub fn notify(title: &str, body: &str) {
     nid.uFlags = NIF_INFO;
     let t = wide(title);
     let b = wide(body);
-    for i in 0..64.min(t.len()) {
-        nid.szInfoTitle[i] = t[i];
-    }
-    for i in 0..256.min(b.len()) {
-        nid.szInfo[i] = b[i];
-    }
+    let t_len = 64.min(t.len());
+    nid.szInfoTitle[..t_len].copy_from_slice(&t[..t_len]);
+    let b_len = 256.min(b.len());
+    nid.szInfo[..b_len].copy_from_slice(&b[..b_len]);
     nid.dwInfoFlags = NIIF_INFO;
     unsafe {
         if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0
@@ -320,9 +332,8 @@ pub fn set_tooltip(text: &str) {
     let mut nid = cell.0;
     nid.uFlags = NIF_TIP;
     let t = wide(text);
-    for i in 0..128.min(t.len()) {
-        nid.szTip[i] = t[i];
-    }
+    let t_len = 128.min(t.len());
+    nid.szTip[..t_len].copy_from_slice(&t[..t_len]);
     unsafe {
         if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0
             && !ICON_MODIFY_FAILED_LOGGED.swap(true, Ordering::Relaxed)
@@ -534,9 +545,8 @@ pub fn install() -> bool {
             nid.uCallbackMessage = WM_TRAY;
             nid.hIcon = icon as HWND;
             let tip = wide("TrovePal Tools");
-            for i in 0..128.min(tip.len()) {
-                nid.szTip[i] = tip[i];
-            }
+            let tip_len = 128.min(tip.len());
+            nid.szTip[..tip_len].copy_from_slice(&tip[..tip_len]);
             if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
                 crate::diag::error(
                     "tray",

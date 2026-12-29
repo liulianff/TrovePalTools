@@ -26,7 +26,7 @@ pub const APP_VERSION: &str = "1.2.1";
 #[derive(Debug, Clone)]
 pub enum Event {
     /// 更新器状态（`state`）
-    State(State),
+    State(Box<State>),
     /// 发现新汉化版本（`notify.newTranslation`）
     NewVersion(String),
     /// 等待用户确认关闭游戏（`game-confirm`）
@@ -37,6 +37,8 @@ pub enum Event {
     ModConfigChanged(String),
 }
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Service {
     updater: Arc<Updater>,
     watch: ModWatch,
@@ -44,6 +46,7 @@ pub struct Service {
     reset_mod_index: std::sync::atomic::AtomicBool,
     import_gate: Mutex<()>,
     events: Arc<Mutex<Vec<Event>>>,
+    wake: Arc<Mutex<Option<WakeCallback>>>,
 }
 
 impl Service {
@@ -105,6 +108,7 @@ impl Service {
             }
         }
         i18n::init(&cfg.ui_lang);
+        crate::selfupdate::set_runtime_github_proxy(&cfg.github_proxy);
         mark(&t0, "i18n+config");
         diag::info(
             "bootstrap",
@@ -120,16 +124,26 @@ impl Service {
         );
 
         let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let wake: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         let (q_state, q_new, q_confirm) = (
             Arc::clone(&events),
             Arc::clone(&events),
             Arc::clone(&events),
         );
+        let (w_state, w_new, w_confirm) = (
+            Arc::clone(&wake),
+            Arc::clone(&wake),
+            Arc::clone(&wake),
+        );
         let hooks = Hooks {
-            on_state: Box::new(move |st| push(&q_state, Event::State(st.clone()))),
-            on_new_version: Box::new(move |v: &str| push(&q_new, Event::NewVersion(v.to_string()))),
+            on_state: Box::new(move |st| {
+                push_and_wake(&q_state, &w_state, Event::State(Box::new(st.clone())))
+            }),
+            on_new_version: Box::new(move |v: &str| {
+                push_and_wake(&q_new, &w_new, Event::NewVersion(v.to_string()))
+            }),
             on_game_confirm: Box::new(move |v: &str| {
-                push(&q_confirm, Event::GameConfirm(v.to_string()))
+                push_and_wake(&q_confirm, &w_confirm, Event::GameConfirm(v.to_string()))
             }),
         };
 
@@ -137,8 +151,9 @@ impl Service {
         mark(&t0, "updater+watch");
 
         let q_mods = Arc::clone(&events);
+        let w_mods = Arc::clone(&wake);
         let watch = ModWatch::new(Arc::new(move |target: &str| {
-            push(&q_mods, Event::ModsChanged(target.to_string()))
+            push_and_wake(&q_mods, &w_mods, Event::ModsChanged(target.to_string()))
         }));
 
         Ok(Self {
@@ -148,6 +163,7 @@ impl Service {
             reset_mod_index: Default::default(),
             import_gate: Mutex::new(()),
             events,
+            wake,
         })
     }
 
@@ -210,6 +226,12 @@ impl Service {
         std::mem::take(&mut *g)
     }
 
+    /// 注册后台事件入队时的唤醒回调（在释放事件队列锁后触发）。
+    pub fn set_wake_callback(&self, cb: WakeCallback) {
+        let mut w = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        *w = Some(cb);
+    }
+
     // ---------- 状态 / 配置 ----------
 
     pub fn state(&self) -> State {
@@ -244,6 +266,7 @@ impl Service {
             }
             return Err(e);
         }
+        crate::selfupdate::set_runtime_github_proxy(&cfg.github_proxy);
         if old.auto_start != cfg.auto_start {
             if let Err(e) = apply_autostart(cfg.auto_start) {
                 diag::error(
@@ -1014,10 +1037,11 @@ impl Service {
         let mut dirs = vec![PathBuf::from(&mods_dir).join("mods")];
         let config = game::trove_cfg_path().map(|path| {
             let events = Arc::clone(&self.events);
+            let wake = Arc::clone(&self.wake);
             crate::modwatch::ConfigWatch {
                 path,
                 emit: Arc::new(move |target| {
-                    push(&events, Event::ModConfigChanged(target.to_string()))
+                    push_and_wake(&events, &wake, Event::ModConfigChanged(target.to_string()))
                 }),
             }
         });
@@ -1174,6 +1198,18 @@ pub struct FontSnapshot {
     pub current: String,
 }
 
+fn push_and_wake(
+    q: &Arc<Mutex<Vec<Event>>>,
+    wake: &Arc<Mutex<Option<WakeCallback>>>,
+    ev: Event,
+) {
+    push(q, ev);
+    let cb = wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
 fn push(q: &Arc<Mutex<Vec<Event>>>, ev: Event) {
     let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
     match &ev {
@@ -1262,8 +1298,8 @@ mod tests {
         push(&queue, Event::ModsChanged("LIVE".into()));
         push(&queue, Event::ModConfigChanged("live".into()));
         push(&queue, Event::ModConfigChanged("PTS".into()));
-        push(&queue, Event::State(State::default()));
-        push(&queue, Event::State(State::default()));
+        push(&queue, Event::State(Box::default()));
+        push(&queue, Event::State(Box::default()));
 
         let drained = std::mem::take(&mut *queue.lock().unwrap());
         assert_eq!(drained.len(), 3);

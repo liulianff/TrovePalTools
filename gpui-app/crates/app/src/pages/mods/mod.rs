@@ -751,7 +751,7 @@ impl AppShell {
                     .with_animation(
                         "skeleton-shine",
                         gpui_kit::Animation::new(std::time::Duration::from_millis(1500)).repeat(),
-                        |el, v| el.left(gpui_kit::relative(-0.45 + v as f32 * 1.45)),
+                        |el, v| el.left(gpui_kit::relative(-0.45 + v * 1.45)),
                     )
             ))
     }

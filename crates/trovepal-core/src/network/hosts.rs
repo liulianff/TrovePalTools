@@ -661,12 +661,15 @@ pub fn run_helper(action: HelperAction) -> ! {
 // ---------------------------------------------------------------- 自动测速
 
 fn remote_version() -> Option<String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .ok()?;
+    let client = crate::network::http::api().ok()?;
     let url = format!("{UPDATE_BASE}public/kiwi-live-us.txt");
-    let text = client.get(url).send().ok()?.text().ok()?;
+    let text = client
+        .get(url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .ok()?
+        .text()
+        .ok()?;
     text.split('|')
         .next()
         .map(|s| s.trim().to_string())
@@ -698,16 +701,13 @@ fn probe_urls(game_dir: &str) -> Vec<String> {
 }
 
 fn doh_v4(domain: &str) -> Vec<Ipv4Addr> {
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
+    let Ok(client) = crate::network::http::api() else {
+        return Vec::new();
     };
     let url = format!("https://dns.alidns.com/resolve?name={domain}&type=A");
     let json: Value = match client
         .get(url)
+        .timeout(Duration::from_secs(5))
         .header("accept", "application/dns-json")
         .send()
         .and_then(|r| r.json())

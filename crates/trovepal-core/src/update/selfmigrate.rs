@@ -162,15 +162,8 @@ struct LatestFull {
     installer: Option<InstallerMeta>,
 }
 
-fn http() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| {
-            crate::diag::error("selfmigrate", format!("创建 HTTP 客户端失败 error={e}"));
-            format!("创建 HTTP 客户端失败: {e}")
-        })
+fn http() -> Result<&'static reqwest::blocking::Client, String> {
+    crate::network::http::download()
 }
 
 /// 当前时间(Unix 秒;config.self_migrate_at 标记用)

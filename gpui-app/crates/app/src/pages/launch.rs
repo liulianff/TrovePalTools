@@ -366,7 +366,7 @@ impl AppShell {
                 .when(!etw.conclusion.is_empty(), |el| {
                     let is_ok = etw.conclusion.contains("成功启动");
                     let conclusion_copy =
-                        i18n::tf("launch.diag.conclusion", &[etw.conclusion.clone()]);
+                        i18n::tf("launch.diag.conclusion", std::slice::from_ref(&etw.conclusion));
                     el.child(
                         h_flex()
                             .w_full()
@@ -603,7 +603,7 @@ impl AppShell {
                 let status = if up.is_empty() {
                     i18n::t("launch.captchaOn")
                 } else {
-                    i18n::tf("launch.captchaOnNode", &[up.clone()])
+                    i18n::tf("launch.captchaOnNode", std::slice::from_ref(up))
                 };
                 (true, false, status, None)
             }

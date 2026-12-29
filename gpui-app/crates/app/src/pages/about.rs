@@ -4,6 +4,7 @@
 //! 按钮 + 社交行）、应用自更新卡、开源许可卡（3 列网格，点名称打开项目页）。
 
 use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{
     ActiveTheme as _, Theme,
 };
@@ -11,7 +12,7 @@ use gpui_kit::px;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use trovepal_core::{endpoints, i18n, service};
 
@@ -45,7 +46,7 @@ const LICENSES: [(&str, &str, &str); 10] = [
 ];
 
 impl AppShell {
-    pub(crate) fn page_about(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn page_about(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let p = self.palette();
 
@@ -64,7 +65,7 @@ impl AppShell {
             .child(crate::pages::stagger("about", 1, div().child(self.notice(cx))))
             .child(v_flex().gap(px(12.))
                 .child(crate::pages::stagger("about", 2, self.about_hero(&p, cx)))
-                .child(crate::pages::stagger("about", 3, self.about_update(&p, &theme, cx)))
+                .child(crate::pages::stagger("about", 3, self.about_update(&p, &theme, window, cx)))
                 .child(crate::pages::stagger("about", 4, self.about_licenses(&p, cx)))
             );
         div()
@@ -182,13 +183,19 @@ impl AppShell {
     }
 
     /// 应用自更新卡（复用 `views::about::update_card`）。
-    fn about_update(&self, p: &Palette, _theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn about_update(
+        &self,
+        p: &Palette,
+        _theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (line, tone_color) = match &self.app_update_state {
             AppUpdateState::Idle => (i18n::t("about.suIdleHint"), p.ink3),
             AppUpdateState::Checking => (i18n::t("about.suChecking"), p.sky),
             AppUpdateState::Ready => match self.app_update.as_ref() {
                 Some(u) => {
-                    let base = i18n::tf("about.suReleased", &[u.version.clone()]);
+                    let base = i18n::tf("about.suReleased", std::slice::from_ref(&u.version));
                     let label = match u.source {
                         trovepal_core::selfupdate::UpdateSource::GitHub => {
                             format!("{base} · GitHub")
@@ -257,7 +264,7 @@ impl AppShell {
                         .primary()
                         .icon("download")
                         .label(match self.app_update.as_ref() {
-                            Some(u) => i18n::tf("about.suDownloadBtn", &[u.version.clone()]),
+                            Some(u) => i18n::tf("about.suDownloadBtn", std::slice::from_ref(&u.version)),
                             None => i18n::t("about.suDownloadBtnNoVer"),
                         })
                         .render(p)
@@ -325,6 +332,47 @@ impl AppShell {
                 .child("GitHub Releases ↗")
                 .into_any_element(),
         );
+        let show_mirror =
+            cur_channel != trovepal_core::selfupdate::UpdateChannel::Server;
+        let ch_section = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(ch_row)
+            .when(show_mirror, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.ink3)
+                                .whitespace_nowrap()
+                                .child(i18n::t("about.githubProxy")),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(widgets::input_shell(
+                                p,
+                                widgets::input_focused(
+                                    self.github_proxy_input.clone(),
+                                    cx,
+                                    window,
+                                ),
+                                Input::new(&self.github_proxy_input).focus_bordered(false),
+                            )),
+                        )
+                        .child(
+                            widgets::button("upd-gh-proxy-save")
+                                .small()
+                                .label(i18n::t("common.save"))
+                                .render(p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_github_proxy(cx);
+                                })),
+                        ),
+                )
+            });
         let progress_pct = if matches!(self.app_update_state, AppUpdateState::Installing) {
             let pr = trovepal_core::selfupdate::install_progress();
             Some(if pr.total.is_some_and(|t| t > 0) && pr.done > 0 {
@@ -341,7 +389,7 @@ impl AppShell {
             line,
             tone_color,
             actions,
-            ch_row,
+            ch_section,
             progress_pct,
         )
     }

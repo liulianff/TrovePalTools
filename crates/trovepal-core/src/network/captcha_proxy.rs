@@ -6,15 +6,17 @@
 //! 转发到国内 Google 节点。
 //!
 //! 安全边界（重要）：
-//! - 根证书只装到 **当前用户 Root**，只在 helper 存活期间存在；helper 退出/关闭
-//!   开关即删除。私钥只在内存，不落盘（临时落盘的只有公钥 PEM）。
-//! - 监听只绑 `127.0.0.1:443`，Host 白名单固定 4 个域名，路径只放行 `/recaptcha`。
-//! - 不落盘任何私钥：CA/叶子证书每次启动在内存里现生成。
-//! - 其余路径返回 404 占位，不做通用代理。
+//! - 持久 CA 证书安装到本机 `LocalMachine\Root`，通过 `NameConstraints` 严格限定
+//!   仅允许 4 个 reCAPTCHA 域名；CA 私钥签发叶子后即丢弃，不落盘。
+//! - 证书与叶子私钥存放在 `ProgramData\TrovePalTools\captcha-ca`，经 `icacls`
+//!   仅授权 `SYSTEM` 与 `Administrators` 访问，并拒绝链接/重解析点。
+//! - 监听只绑 `127.0.0.1:443`，Host 白名单固定 4 个域名，路径只放行 `/recaptcha`；
+//!   其余路径返回 404 占位，不做通用代理。
+//! - 诊断模式（`--no-cert`）使用内存一次性证书，不落盘、不装根证书。
 //!
 //! 生命周期：App 以 UAC 拉起 `--captcha-proxy --parent-pid N`，helper 独占
-//! 443、写 hosts 块、装 CA、服务；父进程退出或 stop 文件出现 → 关监听、
-//! 删 hosts 块、删 CA。
+//! 443、写 hosts 块、复用/安装持久 CA、服务；父进程退出或 stop 文件出现 →
+//! 关监听、删 hosts 块（根证书保留供下次复用，可手动卸载/重置）。
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -1079,7 +1081,7 @@ fn write_response(
     }
     tls.write_all(&out)?;
     tls.flush()?;
-    let _ = tls.conn.send_close_notify();
+    tls.conn.send_close_notify();
     let _ = tls.flush();
     Ok(())
 }
@@ -1120,7 +1122,7 @@ fn handle_client(
     let _ = stream.set_nodelay(true);
 
     let conn = rustls::ServerConnection::new(config)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
 
     let mut buf: Vec<u8> = Vec::with_capacity(8192);

@@ -312,7 +312,7 @@ impl AppShell {
                     )),
             );
         } else {
-            let (fg, soft) = Self::hero_colors(&p, d.hero_tone);
+            let (fg, soft) = Self::hero_colors(p, d.hero_tone);
             card = card.child(
                 h_flex()
                     .w_full()
@@ -376,16 +376,16 @@ impl AppShell {
                             .when(
                                 !d.is_latest
                                     && self.state.current_version != self.state.latest_version,
-                                |el| el.child(self.version_pills(&p, &d)),
+                                |el| el.child(self.version_pills(p, &d)),
                             ),
                     )
-                    .child(self.hero_actions(&p, &d, cx)),
+                    .child(self.hero_actions(p, &d, cx)),
             );
         }
         if d.show_progress {
-            card = card.child(self.hero_progress(&p, &d));
+            card = card.child(self.hero_progress(p, &d));
         }
-        let switch_btn = self.hero_switch_lang_btn(&p, &d, cx);
+        let switch_btn = self.hero_switch_lang_btn(p, &d, cx);
         card.child(
             h_flex()
                 .w_full()
@@ -539,11 +539,11 @@ impl AppShell {
                 );
             }
         }
-        left = left.child(self.hero_actions(&p, &d, cx));
+        left = left.child(self.hero_actions(p, &d, cx));
         if d.show_progress {
-            left = left.child(self.hero_progress(&p, &d));
+            left = left.child(self.hero_progress(p, &d));
         }
-        let switch_btn = self.hero_switch_lang_btn(&p, &d, cx);
+        let switch_btn = self.hero_switch_lang_btn(p, &d, cx);
         left = left.child(
             h_flex()
                 .w_full()

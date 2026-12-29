@@ -487,7 +487,7 @@ pub fn sticker_badge(p: &Palette, text: impl Into<SharedString>, col: gpui_kit::
         .border_2()
         .border_color(p.line2)
         .bg(col)
-        .text_color(gpui_kit::rgb(0x1A1424))
+        .text_color(p.sticker_ink())
         .shadow(hard_shadow(p, 3.))
         .font_weight(W800)
         .text_size(px(12.))

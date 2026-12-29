@@ -182,9 +182,9 @@ pub fn read_all_from_tfa(lang_dir: &Path, ext_filter: &str) -> Result<Vec<(Strin
         if !filter.is_empty() && !ent.name.to_ascii_lowercase().ends_with(&filter) {
             continue;
         }
-        if !archive_cache.contains_key(&ent.archive_index) {
+        if let std::collections::hash_map::Entry::Vacant(e) = archive_cache.entry(ent.archive_index) {
             let arch_path = lang_dir.join(format!("archive{}.tfa", ent.archive_index));
-            archive_cache.insert(ent.archive_index, decode_archive(&arch_path)?);
+            e.insert(decode_archive(&arch_path)?);
         }
         let (raw, read_err) = archive_cache
             .get(&ent.archive_index)
@@ -217,7 +217,7 @@ pub fn unpack_tfa_dir(source_dir: &Path, output_dir: &Path) -> Result<TfaUnpackS
     let mut summary = TfaUnpackSummary::default();
 
     for ent in &entries {
-        if !archive_cache.contains_key(&ent.archive_index) {
+        if let std::collections::hash_map::Entry::Vacant(e) = archive_cache.entry(ent.archive_index) {
             let arch_path = source_dir.join(format!("archive{}.tfa", ent.archive_index));
             let decoded = decode_archive(&arch_path)?;
             if let Some(w) = &decoded.1 {
@@ -225,7 +225,7 @@ pub fn unpack_tfa_dir(source_dir: &Path, output_dir: &Path) -> Result<TfaUnpackS
                     summary.warnings.push(format!("archive{}.tfa 解压警告: {w}", ent.archive_index));
                 }
             }
-            archive_cache.insert(ent.archive_index, decoded);
+            e.insert(decoded);
         }
         let (raw, read_err) = archive_cache
             .get(&ent.archive_index)
@@ -434,7 +434,7 @@ pub fn font_override_name(data: &[u8]) -> String {
             break;
         }
         let n = data[idx] as usize;
-        if n < 4 || n > 512 || idx + 1 + n > data.len() {
+        if !(4..=512).contains(&n) || idx + 1 + n > data.len() {
             continue;
         }
         let v = &data[idx + 1..idx + 1 + n];
