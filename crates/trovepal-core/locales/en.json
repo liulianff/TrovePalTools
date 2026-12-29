@@ -10,6 +10,8 @@
   "swf.one": "Export file",
   "swf.all": "Export all AS3",
   "swf.animateFolder": "Choose Adobe Animate installation folder",
+  "swf.writeBack": "Write edited AS3 to SWF",
+  "swf.editedSource": "Select an edited .as file from doabc/<tag>/src",
   "swf.project": "Export and recompile",
   "swf.byDoAbc": "Export by DoABC",
   "swf.fla": "Export FLA",

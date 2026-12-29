@@ -1,6 +1,8 @@
 //! Headless SWF session. Indexing, preview and exports share the same root ABC set.
 mod doabc;
 mod project;
+mod patch;
+mod writeback;
 mod svg;
 
 use std::sync::{Arc, OnceLock};
@@ -964,7 +966,7 @@ impl Document {
             if split {
                 self.write_doabc_manifest(root, &dirs)?;
                 if matches!(output, Output::Project) {
-                    project::compile(root, &self.swf.original_file, animate)?;
+                    project::compile(root, &self.swf.original_file, animate, None)?;
                 }
             }
             if !diagnostics.is_empty() {

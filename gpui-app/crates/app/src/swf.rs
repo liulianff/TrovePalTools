@@ -942,13 +942,15 @@ impl Workspace {
         })
         .detach()
     }
-    fn pick(&mut self, output: Option<Output>, w: &mut Window, cx: &mut Context<Self>) {
+    fn pick(&mut self, output: Option<Output>, write_back: bool, w: &mut Window, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: output.is_none(),
-            directories: output.is_some(),
+            files: write_back || output.is_none(),
+            directories: !write_back && output.is_some(),
             multiple: false,
             prompt: Some(
-                t(if output.is_some() {
+                t(if write_back {
+                    "swf.editedSource"
+                } else if output.is_some() {
                     "swf.dest"
                 } else {
                     "swf.open"
@@ -1005,6 +1007,7 @@ impl Workspace {
                     .background_executor()
                     .spawn(async move {
                         guard(|| match animate {
+                            _ if write_back => doc.write_back(&path, animate.as_deref()),
                             Some(folder) => doc.export_project(&path, &folder),
                             None => doc.export(&path, mode, selected.as_ref()),
                         })
@@ -1015,7 +1018,7 @@ impl Workspace {
                     match result {
                         Ok(dir) => {
                             this.status = dir.display().to_string();
-                            this.folder = Some(dir)
+                            this.folder = if write_back { dir.parent().map(PathBuf::from) } else { Some(dir) }
                         }
                         Err(e) => this.status = e,
                     }
@@ -1055,7 +1058,7 @@ impl Render for Workspace {
                 .label(label)
                 .disabled(disabled || self.exporting)
                 .render(&p)
-                .on_click(cx.listener(move |this, _, w, cx| this.pick(Some(mode), w, cx)))
+                .on_click(cx.listener(move |this, _, w, cx| this.pick(Some(mode), false, w, cx)))
         };
         let heading = if self.loading {
             t("common.loading")
@@ -1092,7 +1095,7 @@ impl Render for Workspace {
                     .icon("folder")
                     .label(t("swf.open"))
                     .render(&p)
-                    .on_click(cx.listener(|this, _, w, cx| this.pick(None, w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.pick(None, false, w, cx))),
             )
             .child(
                 div()
@@ -1151,6 +1154,16 @@ impl Render for Workspace {
                     ))
                     .child(export("all", t("swf.all"), Output::All, !has_files))
                     .child(export("project", t("swf.project"), Output::Project, !has_files))
+                    .child(
+                        crate::widgets::button("write-back")
+                            .small()
+                            .label(t("swf.writeBack"))
+                            .disabled(!has_files || self.loading || self.exporting)
+                            .render(&p)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.pick(Some(Output::Project), true, w, cx)
+                            })),
+                    )
                     .child(export("by-doabc", t("swf.byDoAbc"), Output::ByDoAbc, !has_files))
                     .child(div().w(px(1.)).h(px(16.)).bg(p.line))
                     .child(

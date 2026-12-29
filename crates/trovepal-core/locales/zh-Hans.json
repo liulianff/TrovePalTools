@@ -10,6 +10,8 @@
   "swf.one": "导出当前文件",
   "swf.all": "导出全部源码",
   "swf.animateFolder": "选择 Adobe Animate 安装目录",
+  "swf.writeBack": "写回新 SWF",
+  "swf.editedSource": "选择 doabc/标签编号/src 下修改过的 .as 文件",
   "swf.project": "导出并回编",
   "swf.byDoAbc": "按 DoABC 导出",
   "swf.fla": "导出 FLA",

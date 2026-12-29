@@ -11,7 +11,12 @@ macro_rules! tool {
     };
 }
 
-pub(super) fn compile(root: &Path, original: &[u8], animate: Option<&Path>) -> Result<()> {
+pub(super) fn compile(
+    root: &Path,
+    original: &[u8],
+    animate: Option<&Path>,
+    edited: Option<&Path>,
+) -> Result<()> {
     let animate = animate
         .map(|p| p.as_os_str().to_owned())
         .or_else(|| env::var_os("SWF_ANIMATE"))
@@ -31,14 +36,18 @@ pub(super) fn compile(root: &Path, original: &[u8], animate: Option<&Path>) -> R
     ] {
         fs::write(work.path().join(name), bytes).map_err(err)?;
     }
-    let build = root.with_file_name("build");
+    let stage = tempfile::tempdir_in(root.parent().ok_or("No staging parent")?).map_err(err)?;
+    let build = stage.path().join("build");
     let mut cmd = Command::new(env::var_os("SWF_PYTHON").unwrap_or_else(|| "python".into()));
-    cmd.args(["-E", "-s", "-B", "-X", "utf8"])
-        .arg(work.path().join("verify_project.py"))
-        .arg(root)
-        .arg(&build)
-        .arg("--animate")
-        .arg(animate);
+    cmd.args(["-E", "-s", "-B", "-X", "utf8"]);
+    if let Some(path) = edited {
+        let script = work.path().join("writeback.py");
+        fs::write(&script, include_bytes!("writeback.py")).map_err(err)?;
+        cmd.arg(script).arg(path);
+    } else {
+        cmd.arg(work.path().join("verify_project.py"));
+    }
+    cmd.arg(root).arg(&build).arg("--animate").arg(animate);
     if let Some(value) = env::var_os("SWF_PROVIDERS") {
         for path in env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()) {
             cmd.arg("--provider").arg(path);
