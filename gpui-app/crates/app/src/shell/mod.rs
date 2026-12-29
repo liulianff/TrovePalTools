@@ -301,8 +301,8 @@ pub struct AppShell {
     pub(crate) tools: Option<Entity<crate::pages::tools::ToolsPage>>,
     /// 语言解析（直接浏览 TFA / binfab）懒加载独立视图
     pub(crate) lang_parser: Option<Entity<crate::pages::lang_parser::LangParserPage>>,
-    /// 模组工具（打包 / 解包）状态
-    pub(crate) mod_tools: crate::pages::mod_tools::ModToolsUiState,
+    /// 模组工具（打包 / 解包）懒加载独立视图
+    pub(crate) mod_tools: Option<Entity<crate::pages::mod_tools::ModToolsPage>>,
     pub(crate) custom_live: Entity<InputState>,
     pub(crate) custom_pts: Entity<InputState>,
     pub(crate) github_proxy_input: Entity<InputState>,
@@ -563,6 +563,20 @@ impl AppShell {
         tools
     }
 
+    pub(super) fn ensure_mod_tools(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::pages::mod_tools::ModToolsPage> {
+        if let Some(mt) = &self.mod_tools {
+            return mt.clone();
+        }
+        let host = cx.entity().downgrade();
+        let mt = cx.new(|cx| crate::pages::mod_tools::ModToolsPage::new(host, window, cx));
+        self.mod_tools = Some(mt.clone());
+        mt
+    }
+
     fn ensure_lang_parser(
         &mut self,
         window: &mut Window,
@@ -635,7 +649,6 @@ impl AppShell {
         });
         let catalog = crate::pages::catalog::CatalogState::new(window, cx);
         let feedback = crate::pages::feedback::FeedbackUiState::new(&cfg.backend_url, window, cx);
-        let mod_tools = crate::pages::mod_tools::ModToolsUiState::new(window, cx);
         let catalog_sub = cx.subscribe_in(&catalog.search, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -793,7 +806,7 @@ impl AppShell {
             feedback,
             tools: None,
             lang_parser: None,
-            mod_tools,
+            mod_tools: None,
             ui_langs: Vec::new(),
             app_update: None,
             app_update_state: AppUpdateState::Idle,
@@ -845,7 +858,7 @@ impl AppShell {
             }
             "modtools" => {
                 this.page = Page::ModTools;
-                this.ensure_mod_tools_defaults(window, cx);
+                let _ = this.ensure_mod_tools(window, cx);
             }
             #[cfg(feature = "swf")]
             "swf" => {
@@ -1220,6 +1233,9 @@ impl Render for AppShell {
         if self.page == Page::Catalog {
             self.refresh_catalog_list(cx);
         }
+        if self.page == Page::ModTools {
+            let _ = self.ensure_mod_tools(window, cx);
+        }
         if self.page == Page::Tools {
             let _ = self.ensure_tools(window, cx);
         }
@@ -1298,7 +1314,9 @@ impl Render for AppShell {
                     return;
                 }
                 if this.page == Page::ModTools {
-                    this.mod_tools_handle_drop(paths.paths().to_vec(), window, cx);
+                    let mt = this.ensure_mod_tools(window, cx);
+                    let dropped = paths.paths().to_vec();
+                    mt.update(cx, |page, cx| page.mod_tools_handle_drop(dropped, window, cx));
                     return;
                 }
                 if this.page == Page::LangParser {

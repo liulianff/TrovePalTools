@@ -338,7 +338,7 @@ impl AppShell {
                             self.page == Page::ModTools, 0, false,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.ensure_mod_tools_defaults(window, cx);
+                            let _ = this.ensure_mod_tools(window, cx);
                             this.switch_page(Page::ModTools, cx);
                         })),
                     )
@@ -565,7 +565,10 @@ impl AppShell {
         let theme = cx.theme().clone();
         let body = match self.page {
             #[cfg(feature = "swf")]
-            Page::ModTools => self.page_mod_tools(window, cx).into_any_element(),
+            Page::ModTools => match &self.mod_tools {
+                Some(mt) => mt.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             Page::Tools => match &self.tools {
                 Some(tools) => tools.clone().into_any_element(),
                 None => div().into_any_element(),

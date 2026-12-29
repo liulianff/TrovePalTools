@@ -268,6 +268,37 @@ impl AppShell {
         }
     }
 
+    /// 获取当前设置的游戏根目录（优先 `service.game_dir()`，其次活跃目标目录）。
+    pub(crate) fn configured_game_dir(&self) -> Option<std::path::PathBuf> {
+        if let Ok(dir) = self.service.game_dir() {
+            if !dir.trim().is_empty() {
+                return Some(std::path::PathBuf::from(dir));
+            }
+        }
+        let active = self.active_target();
+        self.targets
+            .iter()
+            .find(|t| t.id == active)
+            .or_else(|| self.targets.first())
+            .map(|t| std::path::PathBuf::from(&t.dir))
+    }
+
+    /// 当前已登录账号用户名（供模组工具页自动填充空作者框）。
+    pub(crate) fn logged_in_username(&self) -> Option<String> {
+        self.feedback
+            .session
+            .as_ref()
+            .map(|s| s.username.trim().to_string())
+            .filter(|u| !u.is_empty())
+    }
+
+    /// 已登录时把账号用户名转发给已初始化的模组工具页。
+    pub(crate) fn fill_mod_tools_author(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mt) = self.mod_tools.clone() {
+            mt.update(cx, |page, cx| page.fill_mod_tools_author(window, cx));
+        }
+    }
+
     /// 从模组管理一键跳转到「模组工具 → 模组解析 / 解包」并立即解析该 `.tmod`。
     pub(crate) fn open_mod_inspect(
         &mut self,
@@ -276,7 +307,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match self.service.mod_preview_path(&self.mods_effective_target(), name) {
-            Ok(path) => self.open_mod_inspect_path(path, window, cx),
+            Ok(path) => {
+                let mt = self.ensure_mod_tools(window, cx);
+                self.switch_page(Page::ModTools, cx);
+                mt.update(cx, |page, cx| page.open_mod_inspect_path(path, window, cx));
+            }
             Err(e) => self.push_toast(e, crate::overlay::Tone::Danger, cx),
         }
     }

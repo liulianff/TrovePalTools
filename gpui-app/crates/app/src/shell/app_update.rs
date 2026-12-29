@@ -534,21 +534,9 @@ impl AppShell {
         );
         set_ta(&self.feedback.reply_input, "feedback.mine.replyPh", window, cx);
 
-        set_in(
-            &self.mod_tools.inspect_filter,
-            "modtools.fileFilterPh",
-            window,
-            cx,
-        );
-        set_in(&self.mod_tools.pack_out, "tools.tmodOutPh", window, cx);
-        set_in(&self.mod_tools.name, "tools.tmodName", window, cx);
-        set_in(&self.mod_tools.author, "tools.tmodAuthor", window, cx);
-        set_in(&self.mod_tools.game_ver, "tools.tmodGameVer", window, cx);
-        set_in(&self.mod_tools.tags, "tools.tmodTags", window, cx);
-        set_in(&self.mod_tools.notes, "tools.tmodNotes", window, cx);
-        set_in(&self.mod_tools.preview_path, "tools.tmodPreview", window, cx);
-        set_in(&self.mod_tools.unpack_src, "tools.tmodFilePh", window, cx);
-        set_in(&self.mod_tools.unpack_out, "tools.tmodOutPh", window, cx);
+        if let Some(mt) = self.mod_tools.clone() {
+            mt.update(cx, |page, cx| page.refresh_placeholders(window, cx));
+        }
 
         if let Some(tools) = self.tools.clone() {
             tools.update(cx, |page, cx| page.refresh_placeholders(window, cx));

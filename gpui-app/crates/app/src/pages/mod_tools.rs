@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
     ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Window, div, img, px,
+    Render, Subscription, Task, WeakEntity, Window, div, img, px,
 };
 use trovepal_core::{dialog, i18n, tmod};
 
@@ -77,7 +77,9 @@ pub(crate) struct InspectedMod {
     pub total_uncompressed: u64,
 }
 
-pub(crate) struct ModToolsUiState {
+pub(crate) struct ModToolsPage {
+    host: Option<WeakEntity<AppShell>>,
+    tasks: Vec<Task<()>>,
     pub tab: ModToolsTab,
     pub busy: bool,
     pub warnings: Vec<String>,
@@ -110,18 +112,24 @@ pub(crate) struct ModToolsUiState {
     _subs: Vec<Subscription>,
 }
 
-impl ModToolsUiState {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<AppShell>) -> Self {
-        let mk = |ph: String, window: &mut Window, cx: &mut Context<AppShell>| {
+impl ModToolsPage {
+    pub(crate) fn new(
+        host: WeakEntity<AppShell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mk = |ph: gpui_kit::SharedString, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(ph))
         };
-        let inspect_filter = mk(i18n::t("modtools.fileFilterPh"), window, cx);
+        let inspect_filter = mk(crate::pages::t_shared("modtools.fileFilterPh"), window, cx);
         let s1 = cx.subscribe_in(&inspect_filter, window, |_, _, ev, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
             }
         });
-        Self {
+        let mut page = Self {
+            host: Some(host),
+            tasks: Vec::new(),
             tab: ModToolsTab::Pack,
             busy: false,
             warnings: Vec::new(),
@@ -131,18 +139,18 @@ impl ModToolsUiState {
 
             pack_files: Vec::new(),
             pack_scroll: VirtualListScrollHandle::new(),
-            pack_out: mk(i18n::t("tools.tmodOutPh"), window, cx),
-            name: mk(i18n::t("tools.tmodName"), window, cx),
-            author: mk(i18n::t("tools.tmodAuthor"), window, cx),
-            game_ver: mk(i18n::t("tools.tmodGameVer"), window, cx),
-            tags: mk(i18n::t("tools.tmodTags"), window, cx),
-            notes: mk(i18n::t("tools.tmodNotes"), window, cx),
-            preview_path: mk(i18n::t("tools.tmodPreview"), window, cx),
+            pack_out: mk(crate::pages::t_shared("tools.tmodOutPh"), window, cx),
+            name: mk(crate::pages::t_shared("tools.tmodName"), window, cx),
+            author: mk(crate::pages::t_shared("tools.tmodAuthor"), window, cx),
+            game_ver: mk(crate::pages::t_shared("tools.tmodGameVer"), window, cx),
+            tags: mk(crate::pages::t_shared("tools.tmodTags"), window, cx),
+            notes: mk(crate::pages::t_shared("tools.tmodNotes"), window, cx),
+            preview_path: mk(crate::pages::t_shared("tools.tmodPreview"), window, cx),
             preview_file: None,
             preview_image: None,
 
-            unpack_src: mk(i18n::t("tools.tmodFilePh"), window, cx),
-            unpack_out: mk(i18n::t("tools.tmodOutPh"), window, cx),
+            unpack_src: mk(crate::pages::t_shared("tools.tmodFilePh"), window, cx),
+            unpack_out: mk(crate::pages::t_shared("tools.tmodOutPh"), window, cx),
             inspect_filter,
             inspect_scroll: VirtualListScrollHandle::new(),
             inspected: None,
@@ -150,7 +158,93 @@ impl ModToolsUiState {
             create_override: true,
             create_yaml: true,
             _subs: vec![s1],
+        };
+        page.ensure_mod_tools_defaults(window, cx);
+        page
+    }
+
+    fn push_task(&mut self, task: Task<()>) {
+        self.tasks.retain(|t| !t.is_ready());
+        self.tasks.push(task);
+    }
+
+    fn palette(&self, cx: &Context<Self>) -> Palette {
+        self.host
+            .as_ref()
+            .and_then(|h| h.read_with(cx, |s, _| s.palette()).ok())
+            .unwrap_or_else(|| crate::theme::palette(crate::theme::Skin::Refined, true))
+    }
+
+    fn configured_game_dir(&self, cx: &Context<Self>) -> Option<PathBuf> {
+        self.host
+            .as_ref()
+            .and_then(|h| h.read_with(cx, |s, _| s.configured_game_dir()).ok())
+            .flatten()
+    }
+
+    fn logged_in_username(&self, cx: &Context<Self>) -> Option<String> {
+        self.host
+            .as_ref()
+            .and_then(|h| h.read_with(cx, |s, _| s.logged_in_username()).ok())
+            .flatten()
+    }
+
+    fn push_toast(&self, msg: String, tone: Tone, cx: &mut Context<Self>) {
+        if let Some(h) = &self.host {
+            let _ = h.update(cx, |s, cx| s.push_toast(msg, tone, cx));
         }
+    }
+
+    fn pick_folder_btn(
+        &self,
+        p: &Palette,
+        id: &'static str,
+        busy: bool,
+        target: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        widgets::button(id)
+            .label(crate::pages::t_shared("tools.browseFolder"))
+            .icon("folder")
+            .small()
+            .disabled(busy)
+            .render(p)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let title = i18n::t("tools.browseFolder");
+                let owner = trovepal_core::tray::main_window_handle();
+                let target = target.clone();
+                let task = cx.spawn_in(window, async move |_, cx| {
+                    let picked = cx
+                        .background_executor()
+                        .spawn(async move { dialog::pick_folder(&title, owner) })
+                        .await;
+                    if let Ok(Some(path)) = picked {
+                        let _ = cx.update(|window, cx| {
+                            target.update(cx, |s, cx| s.set_value(&path, window, cx));
+                        });
+                    }
+                });
+                this.push_task(task);
+            }))
+            .into_any_element()
+    }
+
+    /// 切换界面语言时刷新常驻输入框占位符。
+    pub(crate) fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::pages::t_shared;
+        let set_in = |e: &Entity<InputState>, key: &str, w: &mut Window, cx: &mut Context<Self>| {
+            e.update(cx, |s, cx| s.set_placeholder(t_shared(key), w, cx));
+        };
+        set_in(&self.inspect_filter, "modtools.fileFilterPh", window, cx);
+        set_in(&self.pack_out, "tools.tmodOutPh", window, cx);
+        set_in(&self.name, "tools.tmodName", window, cx);
+        set_in(&self.author, "tools.tmodAuthor", window, cx);
+        set_in(&self.game_ver, "tools.tmodGameVer", window, cx);
+        set_in(&self.tags, "tools.tmodTags", window, cx);
+        set_in(&self.notes, "tools.tmodNotes", window, cx);
+        set_in(&self.preview_path, "tools.tmodPreview", window, cx);
+        set_in(&self.unpack_src, "tools.tmodFilePh", window, cx);
+        set_in(&self.unpack_out, "tools.tmodOutPh", window, cx);
     }
 }
 
@@ -459,22 +553,7 @@ fn inspect_tmod_sync(path: &Path) -> Result<InspectedMod, String> {
     })
 }
 
-impl AppShell {
-    /// 获取当前设置的游戏根目录（优先 `service.game_dir()`，其次活跃目标目录）。
-    pub(crate) fn configured_game_dir(&self) -> Option<PathBuf> {
-        if let Ok(dir) = self.service.game_dir() {
-            if !dir.trim().is_empty() {
-                return Some(PathBuf::from(dir));
-            }
-        }
-        let active = self.active_target();
-        self.targets
-            .iter()
-            .find(|t| t.id == active)
-            .or_else(|| self.targets.first())
-            .map(|t| PathBuf::from(&t.dir))
-    }
-
+impl ModToolsPage {
     /// 如果输入框仍为空，则填入默认路径。
     pub(crate) fn fill_if_empty(
         entity: &Entity<InputState>,
@@ -491,17 +570,11 @@ impl AppShell {
 
     /// 已登录时把账号用户名自动填入空的作者输入框（不覆盖用户手动输入）。
     pub(crate) fn fill_mod_tools_author(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(username) = self
-            .feedback
-            .session
-            .as_ref()
-            .map(|s| s.username.trim().to_string())
-            .filter(|u| !u.is_empty())
-        else {
+        let Some(username) = self.logged_in_username(cx) else {
             return;
         };
-        if self.mod_tools.author.read(cx).value().trim().is_empty() {
-            self.mod_tools
+        if self.author.read(cx).value().trim().is_empty() {
+            self
                 .author
                 .update(cx, |st, cx| st.set_value(username, window, cx));
         }
@@ -510,28 +583,28 @@ impl AppShell {
     /// 进入模组工具页时自动填充基于游戏目录的默认路径（仅补空，不覆盖用户修改）。
     pub(crate) fn ensure_mod_tools_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_mod_tools_author(window, cx);
-        if self.mod_tools.defaults_applied {
+        if self.defaults_applied {
             return;
         }
-        let Some(game_dir) = self.configured_game_dir() else {
+        let Some(game_dir) = self.configured_game_dir(cx) else {
             return;
         };
         let mods_dir = game_dir.join("mods");
         let unpack_out = game_dir.join("mods_unpacked");
 
-        let po = self.mod_tools.pack_out.clone();
-        let uo = self.mod_tools.unpack_out.clone();
+        let po = self.pack_out.clone();
+        let uo = self.unpack_out.clone();
         Self::fill_if_empty(&po, &mods_dir, window, cx);
         Self::fill_if_empty(&uo, &unpack_out, window, cx);
 
         // 自动从 Trove.cfg (LastModVersion) / manifest.txt 获取游戏模组版本
-        let gv = self.mod_tools.game_ver.clone();
+        let gv = self.game_ver.clone();
         if gv.read(cx).value().trim().is_empty() {
             if let Some(ver) = read_game_version(&game_dir) {
                 gv.update(cx, |st, cx| st.set_value(&ver, window, cx));
             }
         }
-        self.mod_tools.defaults_applied = true;
+        self.defaults_applied = true;
     }
 
     /// 从「模组管理」一键跳转到「模组工具 → 模组解析 / 解包」并立即解析该 `.tmod`。
@@ -542,29 +615,28 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.ensure_mod_tools_defaults(window, cx);
-        self.mod_tools.tab = ModToolsTab::Unpack;
+        self.tab = ModToolsTab::Unpack;
         let path_str = path.to_string_lossy().to_string();
-        self.mod_tools
+        self
             .unpack_src
             .update(cx, |st, cx| st.set_value(&path_str, window, cx));
-        self.mod_tools
+        self
             .inspect_filter
             .update(cx, |st, cx| st.set_value("", window, cx));
-        self.switch_page(crate::shell::Page::ModTools, cx);
         self.run_mod_tools_inspect(cx);
     }
 
     /// 立即在后台解析 `unpack_src` 指向的 `.tmod`（预览图 + 元数据 + 文件清单）。
     pub(crate) fn run_mod_tools_inspect(&mut self, cx: &mut Context<Self>) {
-        if self.mod_tools.inspecting {
+        if self.inspecting {
             return;
         }
-        let src = self.mod_tools.unpack_src.read(cx).value().trim().to_string();
+        let src = self.unpack_src.read(cx).value().trim().to_string();
         if src.is_empty() {
             self.push_toast(i18n::t("modtools.inspectEmpty"), Tone::Warn, cx);
             return;
         }
-        self.mod_tools.inspecting = true;
+        self.inspecting = true;
         cx.notify();
 
         let task = cx.spawn(async move |weak, cx| {
@@ -573,21 +645,21 @@ impl AppShell {
                 .spawn(async move { inspect_tmod_sync(&PathBuf::from(src)) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.mod_tools.inspecting = false;
+                this.inspecting = false;
                 match res {
                     Ok(info) => {
                         let msg = i18n::tf(
                             "modtools.parsedToast",
                             &[info.title.clone(), info.files.len().to_string()],
                         );
-                        this.mod_tools.inspected = Some(info);
-                        this.mod_tools
+                        this.inspected = Some(info);
+                        this
                             .inspect_scroll
                             .set_offset(gpui_kit::point(px(0.), px(0.)));
                         this.push_toast(msg, Tone::Success, cx);
                     }
                     Err(e) => {
-                        this.mod_tools.inspected = None;
+                        this.inspected = None;
                         this.push_toast(e, Tone::Danger, cx);
                     }
                 }
@@ -598,17 +670,17 @@ impl AppShell {
     }
 
     fn mod_tools_scan_overrides(&mut self, cx: &mut Context<Self>) {
-        if self.mod_tools.busy {
+        if self.busy {
             return;
         }
-        let Some(game_dir) = self.configured_game_dir() else {
+        let Some(game_dir) = self.configured_game_dir(cx) else {
             self.mod_tools_set_error(i18n::t("modtools.scanOverrideNone"), cx);
             return;
         };
         let mut found = Vec::new();
         scan_game_overrides(&game_dir, &mut found);
         let mut existing: HashSet<String> = self
-            .mod_tools
+            
             .pack_files
             .iter()
             .map(|f| f.trove_path.clone())
@@ -616,12 +688,12 @@ impl AppShell {
         let mut added = 0usize;
         for item in found {
             if existing.insert(item.trove_path.clone()) {
-                self.mod_tools.pack_files.push(item);
+                self.pack_files.push(item);
                 added += 1;
             }
         }
         if added > 0 {
-            self.mod_tools
+            self
                 .pack_files
                 .sort_by(|a, b| a.trove_path.cmp(&b.trove_path));
             let msg = i18n::tf("modtools.addedCount", &[added.to_string()]);
@@ -651,13 +723,13 @@ impl AppShell {
             self.open_mod_inspect_path(paths[0].clone(), window, cx);
             return;
         }
-        self.mod_tools.tab = ModToolsTab::Pack;
+        self.tab = ModToolsTab::Pack;
         self.mod_tools_add_paths(paths, cx);
     }
 
     /// 将拖入或选择的文件/文件夹加入待打包列表（自动展开目录并按 trove_path 去重）。
     pub(crate) fn mod_tools_add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.mod_tools.busy {
+        if self.busy {
             return;
         }
         let mut incoming = Vec::new();
@@ -684,7 +756,7 @@ impl AppShell {
         }
 
         let mut existing: HashSet<String> = self
-            .mod_tools
+            
             .pack_files
             .iter()
             .map(|f| f.trove_path.clone())
@@ -692,12 +764,12 @@ impl AppShell {
         let mut added = 0usize;
         for item in incoming {
             if existing.insert(item.trove_path.clone()) {
-                self.mod_tools.pack_files.push(item);
+                self.pack_files.push(item);
                 added += 1;
             }
         }
         if added > 0 {
-            self.mod_tools
+            self
                 .pack_files
                 .sort_by(|a, b| a.trove_path.cmp(&b.trove_path));
             let msg = i18n::tf("modtools.addedCount", &[added.to_string()]);
@@ -706,14 +778,14 @@ impl AppShell {
         }
     }
 
-    pub(crate) fn page_mod_tools(
+    fn page_mod_tools(
         &self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = self.palette();
-        let tab = self.mod_tools.tab;
-        let busy = self.mod_tools.busy || self.mod_tools.inspecting;
+        let p = self.palette(cx);
+        let tab = self.tab;
+        let busy = self.busy || self.inspecting;
 
         let tabs = widgets::segmented(
             &p,
@@ -725,7 +797,7 @@ impl AppShell {
             tab.id(),
             false,
             |this: &mut Self, id, _, cx| {
-                this.mod_tools.tab = ModToolsTab::from_id(id);
+                this.tab = ModToolsTab::from_id(id);
                 cx.notify();
             },
             cx,
@@ -759,11 +831,11 @@ impl AppShell {
 
     /// 模组打包工作区：顶部紧凑双栏（左预览图 + 右元信息表），下方自适应高度文件列表 + 底部输出栏。
     fn mod_tools_pack_view(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> Div {
-        let pack_out = self.mod_tools.pack_out.clone();
-        let preview_img = self.mod_tools.preview_image.clone();
+        let pack_out = self.pack_out.clone();
+        let preview_img = self.preview_image.clone();
         let has_preview = preview_img.is_some();
-        let file_count = self.mod_tools.pack_files.len();
-        let total_bytes: u64 = self.mod_tools.pack_files.iter().map(|f| f.size).sum();
+        let file_count = self.pack_files.len();
+        let total_bytes: u64 = self.pack_files.iter().map(|f| f.size).sum();
 
         let left_preview = card(p)
             .id("modtools-preview-drop")
@@ -802,9 +874,9 @@ impl AppShell {
                                         .disabled(busy)
                                         .render(p)
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.mod_tools.preview_image = None;
-                                            this.mod_tools.preview_file = None;
-                                            this.mod_tools
+                                            this.preview_image = None;
+                                            this.preview_file = None;
+                                            this
                                                 .preview_path
                                                 .update(cx, |s, cx| s.set_value("", window, cx));
                                             cx.notify();
@@ -861,7 +933,7 @@ impl AppShell {
                         )
                     }),
             )
-            .child(Input::new(&self.mod_tools.preview_path));
+            .child(Input::new(&self.preview_path));
 
         let right_fields = card(p)
             .flex_1()
@@ -875,28 +947,28 @@ impl AppShell {
                     .child(div().flex_1().min_w_0().child(group_box(
                         p,
                         i18n::t("tools.tmodName"),
-                        Input::new(&self.mod_tools.name),
+                        Input::new(&self.name),
                     )))
                     .child(div().flex_1().min_w_0().child(group_box(
                         p,
                         i18n::t("tools.tmodAuthor"),
-                        Input::new(&self.mod_tools.author),
+                        Input::new(&self.author),
                     )))
                     .child(div().w(px(128.)).flex_none().child(group_box(
                         p,
                         i18n::t("tools.tmodGameVer"),
-                        Input::new(&self.mod_tools.game_ver),
+                        Input::new(&self.game_ver),
                     ))),
             )
             .child(group_box(
                 p,
                 i18n::t("tools.tmodTags"),
-                Input::new(&self.mod_tools.tags),
+                Input::new(&self.tags),
             ))
             .child(group_box(
                 p,
                 i18n::t("tools.tmodNotes"),
-                Input::new(&self.mod_tools.notes),
+                Input::new(&self.notes),
             ));
 
         let pack_sizes = Rc::new(vec![Size::new(px(0.), px(PACK_ROW_H)); file_count]);
@@ -983,7 +1055,7 @@ impl AppShell {
                                         .disabled(busy)
                                         .render(p)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mod_tools.pack_files.clear();
+                                            this.pack_files.clear();
                                             cx.notify();
                                         })),
                                 )
@@ -1032,7 +1104,7 @@ impl AppShell {
                                         move |this, visible_range, _window, cx| {
                                             visible_range
                                                 .filter_map(|ix| {
-                                                    let f = this.mod_tools.pack_files.get(ix)?;
+                                                    let f = this.pack_files.get(ix)?;
                                                     let rel = f.trove_path.clone();
                                                     let sz = fmt_bytes(f.size);
                                                     Some(
@@ -1089,11 +1161,11 @@ impl AppShell {
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
                                                                         if ix < this
-                                                                            .mod_tools
+                                                                            
                                                                             .pack_files
                                                                             .len()
                                                                         {
-                                                                            this.mod_tools
+                                                                            this
                                                                                 .pack_files
                                                                                 .remove(ix);
                                                                             cx.notify();
@@ -1106,7 +1178,7 @@ impl AppShell {
                                                 .collect::<Vec<_>>()
                                         },
                                     )
-                                    .track_scroll(&self.mod_tools.pack_scroll),
+                                    .track_scroll(&self.pack_scroll),
                                 ),
                         )
                         .child(
@@ -1117,7 +1189,7 @@ impl AppShell {
                                 .right_0()
                                 .w(px(SCROLL_STRIP_W))
                                 .child(
-                                    gpui_kit::base::Scrollbar::new(&self.mod_tools.pack_scroll)
+                                    gpui_kit::base::Scrollbar::new(&self.pack_scroll)
                                         .id("modtools-pack-sb")
                                         .axis(gpui_kit::base::ScrollbarAxis::Vertical)
                                         .mode(gpui_kit::base::ScrollbarMode::Always)
@@ -1190,9 +1262,9 @@ impl AppShell {
 
     /// 模组解析 / 解包工作区：顶部路径与解包动作栏，下方左元信息预览 + 右包内文件清单。
     fn mod_tools_unpack_view(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> Div {
-        let unpack_src = self.mod_tools.unpack_src.clone();
-        let unpack_out = self.mod_tools.unpack_out.clone();
-        let inspecting = self.mod_tools.inspecting;
+        let unpack_src = self.unpack_src.clone();
+        let unpack_out = self.unpack_out.clone();
+        let inspecting = self.inspecting;
 
         let toolbar_card = card(p)
             .w_full()
@@ -1240,7 +1312,7 @@ impl AppShell {
                             .on_click(cx.listener(|this, _, _, cx| this.run_mod_tools_inspect(cx))),
                     )
                     .when(
-                        self.mod_tools.inspected.is_some()
+                        self.inspected.is_some()
                             || !unpack_src.read(cx).value().trim().is_empty(),
                         |el| {
                             el.child(
@@ -1251,12 +1323,12 @@ impl AppShell {
                                     .disabled(busy)
                                     .render(p)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.mod_tools.inspected = None;
-                                        this.mod_tools.last_unpack_dir = None;
-                                        this.mod_tools
+                                        this.inspected = None;
+                                        this.last_unpack_dir = None;
+                                        this
                                             .unpack_src
                                             .update(cx, |s, cx| s.set_value("", window, cx));
-                                        this.mod_tools
+                                        this
                                             .inspect_filter
                                             .update(cx, |s, cx| s.set_value("", window, cx));
                                         cx.notify();
@@ -1292,13 +1364,13 @@ impl AppShell {
                             p,
                             "modtools-opt-override",
                             i18n::t("tools.tmodOverride"),
-                            self.mod_tools.create_override,
+                            self.create_override,
                             busy,
                             false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.mod_tools.busy {
-                                this.mod_tools.create_override = !this.mod_tools.create_override;
+                            if !this.busy {
+                                this.create_override = !this.create_override;
                                 cx.notify();
                             }
                         })),
@@ -1308,18 +1380,18 @@ impl AppShell {
                             p,
                             "modtools-opt-yaml",
                             i18n::t("tools.tmodYaml"),
-                            self.mod_tools.create_yaml,
+                            self.create_yaml,
                             busy,
                             false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.mod_tools.busy {
-                                this.mod_tools.create_yaml = !this.mod_tools.create_yaml;
+                            if !this.busy {
+                                this.create_yaml = !this.create_yaml;
                                 cx.notify();
                             }
                         })),
                     )
-                    .when_some(self.mod_tools.last_unpack_dir.clone(), |el, dir| {
+                    .when_some(self.last_unpack_dir.clone(), |el, dir| {
                         el.child(
                             widgets::button("modtools-unpack-open-dir")
                                 .label(i18n::t("tools.openOutput"))
@@ -1331,14 +1403,14 @@ impl AppShell {
                     })
                     .child(
                         widgets::button("modtools-unpack-run")
-                            .label(i18n::t(if self.mod_tools.busy {
+                            .label(i18n::t(if self.busy {
                                 "tools.running"
                             } else {
                                 "tools.unpack"
                             }))
                             .icon("download")
                             .kind(BtnKind::Primary)
-                            .busy(self.mod_tools.busy)
+                            .busy(self.busy)
                             .disabled(busy)
                             .render(p)
                             .on_click(cx.listener(|this, _, _, cx| this.run_mod_tools_unpack(cx))),
@@ -1356,7 +1428,7 @@ impl AppShell {
     }
 
     fn mod_tools_inspector_body(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let Some(info) = &self.mod_tools.inspected else {
+        let Some(info) = &self.inspected else {
             return card(p)
                 .w_full()
                 .h_full()
@@ -1484,7 +1556,7 @@ impl AppShell {
             });
 
         let q = self
-            .mod_tools
+            
             .inspect_filter
             .read(cx)
             .value()
@@ -1529,7 +1601,7 @@ impl AppShell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.mod_tools.inspect_filter)),
+                            .child(Input::new(&self.inspect_filter)),
                     ),
             )
             .when(matched_len == 0, |el| {
@@ -1562,7 +1634,7 @@ impl AppShell {
                                         "modtools-inspect-files-virtual",
                                         row_sizes,
                                         move |this, visible_range, _window, _cx| {
-                                            let Some(info) = &this.mod_tools.inspected else {
+                                            let Some(info) = &this.inspected else {
                                                 return Vec::new();
                                             };
                                             visible_range
@@ -1625,7 +1697,7 @@ impl AppShell {
                                                 .collect::<Vec<_>>()
                                         },
                                     )
-                                    .track_scroll(&self.mod_tools.inspect_scroll),
+                                    .track_scroll(&self.inspect_scroll),
                                 ),
                         )
                         .child(
@@ -1636,7 +1708,7 @@ impl AppShell {
                                 .right_0()
                                 .w(px(SCROLL_STRIP_W))
                                 .child(
-                                    gpui_kit::base::Scrollbar::new(&self.mod_tools.inspect_scroll)
+                                    gpui_kit::base::Scrollbar::new(&self.inspect_scroll)
                                         .id("modtools-inspect-sb")
                                         .axis(gpui_kit::base::ScrollbarAxis::Vertical)
                                         .mode(gpui_kit::base::ScrollbarMode::Always)
@@ -1664,7 +1736,7 @@ impl AppShell {
     }
 
     fn mod_tools_pick_tmod_and_inspect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mod_tools.busy || self.mod_tools.inspecting {
+        if self.busy || self.inspecting {
             return;
         }
         let title = i18n::t("tools.browseFile");
@@ -1675,7 +1747,7 @@ impl AppShell {
                 .await;
             if let Ok(Some(path)) = picked {
                 let _ = weak.update_in(cx, |this, window, cx| {
-                    this.mod_tools
+                    this
                         .unpack_src
                         .update(cx, |s, cx| s.set_value(&path, window, cx));
                     this.run_mod_tools_inspect(cx);
@@ -1686,7 +1758,7 @@ impl AppShell {
     }
 
     fn mod_tools_add_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mod_tools.busy {
+        if self.busy {
             return;
         }
         let title = i18n::t("modtools.addFile");
@@ -1705,7 +1777,7 @@ impl AppShell {
     }
 
     fn mod_tools_add_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mod_tools.busy {
+        if self.busy {
             return;
         }
         let title = i18n::t("modtools.addFolder");
@@ -1730,10 +1802,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mod_tools.busy {
+        if self.busy {
             return;
         }
-        let preview_input = self.mod_tools.preview_path.clone();
+        let preview_input = self.preview_path.clone();
         let task = cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
@@ -1752,8 +1824,8 @@ impl AppShell {
                         .to_string_lossy()
                         .to_lowercase();
                     preview_input.update(cx, |s, cx| s.set_value(&file_name, window, cx));
-                    this.mod_tools.preview_file = Some(img_path);
-                    this.mod_tools.preview_image = decoded;
+                    this.preview_file = Some(img_path);
+                    this.preview_image = decoded;
                     cx.notify();
                 }
                 Err(e) => this.push_toast(e, Tone::Danger, cx),
@@ -1763,11 +1835,11 @@ impl AppShell {
     }
 
     fn mod_tools_pick_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mod_tools.busy {
+        if self.busy {
             return;
         }
         let title = i18n::t("modtools.pickImage");
-        let preview_input = self.mod_tools.preview_path.clone();
+        let preview_input = self.preview_path.clone();
         let task = cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
@@ -1794,8 +1866,8 @@ impl AppShell {
                         .to_string_lossy()
                         .to_lowercase();
                     preview_input.update(cx, |s, cx| s.set_value(&file_name, window, cx));
-                    this.mod_tools.preview_file = Some(img_path);
-                    this.mod_tools.preview_image = decoded;
+                    this.preview_file = Some(img_path);
+                    this.preview_image = decoded;
                     cx.notify();
                 }
             });
@@ -1804,26 +1876,26 @@ impl AppShell {
     }
 
     fn mod_tools_set_error(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.mod_tools.busy = false;
-        self.mod_tools.warnings.clear();
+        self.busy = false;
+        self.warnings.clear();
         self.push_toast(msg, Tone::Danger, cx);
         cx.notify();
     }
 
     fn run_mod_tools_unpack(&mut self, cx: &mut Context<Self>) {
-        if self.mod_tools.busy {
+        if self.busy {
             return;
         }
-        let src = self.mod_tools.unpack_src.read(cx).value().trim().to_string();
-        let out = self.mod_tools.unpack_out.read(cx).value().trim().to_string();
+        let src = self.unpack_src.read(cx).value().trim().to_string();
+        let out = self.unpack_out.read(cx).value().trim().to_string();
         if src.is_empty() || out.is_empty() {
             self.mod_tools_set_error(i18n::t("tools.needPaths"), cx);
             return;
         }
-        let create_override = self.mod_tools.create_override;
-        let create_yaml = self.mod_tools.create_yaml;
-        self.mod_tools.busy = true;
-        self.mod_tools.warnings.clear();
+        let create_override = self.create_override;
+        let create_yaml = self.create_yaml;
+        self.busy = true;
+        self.warnings.clear();
         cx.notify();
 
         let task = cx.spawn(async move |weak, cx| {
@@ -1839,7 +1911,7 @@ impl AppShell {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.mod_tools.busy = false;
+                this.busy = false;
                 match res {
                     Ok(sum) => {
                         let msg = format!(
@@ -1852,9 +1924,9 @@ impl AppShell {
                         } else {
                             Tone::Warn
                         };
-                        this.mod_tools.warnings = sum.warnings;
-                        this.mod_tools.last_unpack_dir = Some(sum.output_dir.clone());
-                        this.mod_tools.last_output_dir = Some(sum.output_dir.clone());
+                        this.warnings = sum.warnings;
+                        this.last_unpack_dir = Some(sum.output_dir.clone());
+                        this.last_output_dir = Some(sum.output_dir.clone());
                         open_dir_in_explorer(&sum.output_dir);
                         this.push_toast(msg, tone, cx);
                     }
@@ -1867,22 +1939,22 @@ impl AppShell {
     }
 
     fn run_mod_tools_pack(&mut self, cx: &mut Context<Self>) {
-        if self.mod_tools.busy {
+        if self.busy {
             return;
         }
-        let out = self.mod_tools.pack_out.read(cx).value().trim().to_string();
+        let out = self.pack_out.read(cx).value().trim().to_string();
         if out.is_empty() {
             self.mod_tools_set_error(i18n::t("tools.needPaths"), cx);
             return;
         }
         let mut entries: Vec<(String, PathBuf)> = self
-            .mod_tools
+            
             .pack_files
             .iter()
             .map(|f| (f.trove_path.clone(), f.disk_path.clone()))
             .collect();
-        let preview = normalize_trove_path(&self.mod_tools.preview_path.read(cx).value());
-        if let Some(pfile) = &self.mod_tools.preview_file {
+        let preview = normalize_trove_path(&self.preview_path.read(cx).value());
+        if let Some(pfile) = &self.preview_file {
             if !preview.is_empty() && !entries.iter().any(|(tp, _)| tp == &preview) {
                 entries.push((preview.clone(), pfile.clone()));
             }
@@ -1891,13 +1963,13 @@ impl AppShell {
             self.mod_tools_set_error(i18n::t("modtools.needFiles"), cx);
             return;
         }
-        let name = self.mod_tools.name.read(cx).value().to_string();
-        let author = self.mod_tools.author.read(cx).value().to_string();
-        let game_ver = self.mod_tools.game_ver.read(cx).value().to_string();
-        let tags = self.mod_tools.tags.read(cx).value().to_string();
-        let notes = self.mod_tools.notes.read(cx).value().to_string();
-        self.mod_tools.busy = true;
-        self.mod_tools.warnings.clear();
+        let name = self.name.read(cx).value().to_string();
+        let author = self.author.read(cx).value().to_string();
+        let game_ver = self.game_ver.read(cx).value().to_string();
+        let tags = self.tags.read(cx).value().to_string();
+        let notes = self.notes.read(cx).value().to_string();
+        self.busy = true;
+        self.warnings.clear();
         cx.notify();
 
         let out_dir = out.clone();
@@ -1918,14 +1990,14 @@ impl AppShell {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.mod_tools.busy = false;
+                this.busy = false;
                 match res {
                     Ok(sum) => {
                         let msg = i18n::tf(
                             "tools.tmodPackDone",
                             &[sum.files.to_string(), sum.output_path],
                         );
-                        this.mod_tools.last_output_dir = Some(out_dir);
+                        this.last_output_dir = Some(out_dir);
                         this.push_toast(
                             format!("{} ({})", msg, fmt_bytes(sum.output_bytes)),
                             Tone::Success,
@@ -1938,5 +2010,11 @@ impl AppShell {
             });
         });
         self.push_task(task);
+    }
+}
+
+impl Render for ModToolsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.page_mod_tools(window, cx)
     }
 }
