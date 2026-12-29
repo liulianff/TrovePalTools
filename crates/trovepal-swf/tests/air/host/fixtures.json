@@ -1,0 +1,199 @@
+{
+  "activitytrackerui.swf": {
+    "bindings": {},
+    "class": "ActivityTrackerUI_fla.ButtonLegend_23"
+  },
+  "armorhud.swf": {
+    "bindings": {},
+    "class": "ArmorHUD_fla.hexFrame_mc_3"
+  },
+  "atlas.swf": {
+    "bindings": {},
+    "class": "Atlas_fla.biomeCandoria_33"
+  },
+  "charsheet.swf": {
+    "bindings": {},
+    "class": "CharSheet_fla.btn_legend_41"
+  },
+  "claims.swf": {
+    "bindings": {},
+    "class": "Claims_fla.ButtonLegend_4"
+  },
+  "clubs.swf": {
+    "bindings": {},
+    "class": "Clubs_fla.buttonLegendPermissions_26"
+  },
+  "collections.swf": {
+    "bindings": {},
+    "class": "Collections_fla.bannerBottom_5"
+  },
+  "collectionsnew.swf": {
+    "bindings": {},
+    "class": "CollectionsNew_fla.ButtonLegendFavorite_70"
+  },
+  "communityleaderboard.swf": {
+    "bindings": {
+      "feedEntries": true
+    },
+    "class": "CommunityLeaderboard_fla.BlockingStatus_17"
+  },
+  "compass.swf": {
+    "bindings": {},
+    "class": "compass_fla._5StarDungeonSkullEyesGlowMC_10"
+  },
+  "cornerstone.swf": {
+    "bindings": {},
+    "class": "Cornerstone_fla.ButtonLegend_12"
+  },
+  "crafting.swf": {
+    "bindings": {
+      "CraftActionPane": {
+        "craftActions": "Crafting_fla.CraftingActions_25",
+        "quantity": "Crafting_fla.quantity_38"
+      },
+      "CraftingActions_25": {
+        "txtKeyboardButton": "flash.text.TextField"
+      }
+    },
+    "class": "Crafting_fla.ButtonLegend_54"
+  },
+  "friendslist.swf": {
+    "bindings": {
+      "LabelButton": {
+        "highlight": "flash.display.MovieClip"
+      }
+    },
+    "class": "FriendsList_fla.ButtonLegend_31"
+  },
+  "gemforge.swf": {
+    "bindings": {},
+    "class": "GemForge_fla.triggerLegend_54"
+  },
+  "gems.swf": {
+    "bindings": {},
+    "class": "Gems_fla.animatedHighlightLarge_27"
+  },
+  "geodeincubator.swf": {
+    "bindings": {},
+    "class": "GeodeIncubator_fla.ButtonLegend_34"
+  },
+  "guideui.swf": {
+    "bindings": {},
+    "class": "GuideUI_fla.ButtonLegend_32"
+  },
+  "inventory.swf": {
+    "bindings": {},
+    "class": "Inventory_fla.ButtonLegend_11"
+  },
+  "kiwistore.swf": {
+    "bindings": {
+      "LabelButton": {
+        "highlight": "flash.display.MovieClip",
+        "textField": "flash.text.TextField"
+      },
+      "PatronTile": {
+        "purchaseButton": "_kiwi.Controls.LabelButton"
+      }
+    },
+    "class": "KiwiStore_fla.buttonLegend_48"
+  },
+  "leaderboard.swf": {
+    "bindings": {},
+    "class": "Leaderboard_fla.ButtonLegend_51"
+  },
+  "lockbox.swf": {
+    "bindings": {},
+    "class": "LockBox_fla.buttonLegend_24"
+  },
+  "map.swf": {
+    "bindings": {},
+    "class": "Map_fla.map_legend_console_43"
+  },
+  "marketplace.swf": {
+    "bindings": {
+      "tabContentMC_10": {
+        "btnCreateListingHighlight": "flash.display.MovieClip",
+        "btnSearchListingsHighlight": "flash.display.MovieClip",
+        "collectedCheckboxHighlight": "flash.display.MovieClip",
+        "eventSticker": "flash.display.MovieClip",
+        "itemFilterMCHighlight": "flash.display.MovieClip",
+        "itemName": "flash.text.TextField",
+        "itemNameHighlight": "flash.display.MovieClip",
+        "listingImage": "flash.display.MovieClip",
+        "listingInfoHighlight": "flash.display.MovieClip",
+        "marketplaceBrowseHeader": "flash.text.TextField",
+        "marketplaceComparisonAllInfo": "flash.text.TextField",
+        "marketplaceComparisonHigh": "flash.text.TextField",
+        "marketplaceComparisonLow": "flash.text.TextField",
+        "marketplaceComparisonMean": "flash.text.TextField",
+        "marketplaceComparisonTitle": "flash.text.TextField",
+        "marketplaceInstructionsHeader": "flash.text.TextField",
+        "marketplaceItemName": "flash.text.TextField",
+        "marketplaceItemType": "flash.text.TextField",
+        "marketplaceOr": "flash.text.TextField",
+        "marketplaceSellHeader": "flash.text.TextField",
+        "marketplaceSellPriceIndividual": "flash.text.TextField",
+        "marketplaceSellPriceTotal": "flash.text.TextField",
+        "priceSortingCheckboxHighlight": "flash.display.MovieClip",
+        "quickSearch": "flash.display.MovieClip",
+        "quickSearchHighlight": "flash.display.MovieClip",
+        "sellPrice": "flash.text.TextField",
+        "sellPriceHighlight": "flash.display.MovieClip",
+        "sellPricePerUnit": "flash.text.TextField",
+        "sellPricePerUnitHighlight": "flash.display.MovieClip",
+        "sellQuantity": "flash.text.TextField",
+        "taxTextField": "flash.text.TextField",
+        "unitText": "flash.text.TextField"
+      }
+    },
+    "class": "MarketPlace_fla.ButtonLegend_68"
+  },
+  "navigationmenu.swf": {
+    "bindings": {},
+    "class": "NavigationMenu_fla.ButtonLegendConsole_32"
+  },
+  "playerhud.swf": {
+    "bindings": {},
+    "class": "PlayerHUD_fla.powerRank_15"
+  },
+  "progressioninfo.swf": {
+    "bindings": {},
+    "class": "ProgressionInfo_fla.itemSlot_60"
+  },
+  "pvphud.swf": {
+    "bindings": {},
+    "class": "PVPHUD_fla.minigameIcon_7"
+  },
+  "rewardcrate.swf": {
+    "bindings": {},
+    "class": "RewardCrate_fla.ButtonLegend_44"
+  },
+  "shortcuttray.swf": {
+    "bindings": {},
+    "class": "ShortcutTray_fla.btn_Console_DPAD_10"
+  },
+  "subclassselect.swf": {
+    "bindings": {},
+    "class": "SubClassSelect_fla.ButtonLegend_3"
+  },
+  "tinyquestofferui.swf": {
+    "bindings": {},
+    "class": "TinyQuestOfferUI_fla.buttonLegend_40"
+  },
+  "tinyquestui.swf": {
+    "bindings": {},
+    "class": "TinyQuestUI_fla.ButtonLegendClaimAll_25"
+  },
+  "trade.swf": {
+    "bindings": {
+      "TradePanel_PC": {
+        "buttonLegend": "Trade_fla.buttonLegend_41"
+      }
+    },
+    "class": "Trade_fla.buttonLegend_41"
+  },
+  "tutorialroyaleintro.swf": {
+    "bindings": {},
+    "class": "TutorialRoyaleIntro_fla.equipped_16"
+  }
+}

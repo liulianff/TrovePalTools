@@ -59,17 +59,25 @@ def plan(unit, edited, tag, relative):
     if header != updated:
         raise ValueError("Keep class headers, metadata and FD delimiters")
     changes = []
+    initializers = set()
     for key in sorted(old.keys() | new.keys()):
         if key not in old or key not in new:
             declaration, body = (new if key in new else old)[key]
-            if key == "constructor" or (body is None and "=" in declaration):
-                raise ValueError("Cannot add/remove constructors or initialized fields")
+            if key == "constructor":
+                raise ValueError("Cannot add/remove constructors")
+            if body is None and "=" in declaration:
+                initializers.add("class-init" if key.startswith("static ") else "constructor")
             changes.append(("+" if key in new else "-") + key)
         elif old[key][0] != new[key][0]:
             raise ValueError(f"Changed declaration: {key}")
         elif old[key][1] != new[key][1]:
             changes.append("append-constructor" if key == "constructor" and
                            old[key][1].strip() == "super();" else key)
+    if initializers:
+        # The compiler owns initialization order (including pre-super assignments).
+        changes = [k for k in changes if k not in initializers and
+                   not (k == "append-constructor" and "constructor" in initializers)]
+        changes.extend(sorted(initializers))
     # Delete from the end of the original declaration order before assigning
     # any automatic slot IDs to new members.
     if changes:

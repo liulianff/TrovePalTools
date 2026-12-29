@@ -232,3 +232,56 @@ fn nested_capture_and_cross_class_edits() {
             .success()
     );
 }
+
+#[test]
+#[ignore = "requires trusted FFDec fixtures, Animate and AIR"]
+fn initialized_fields_and_inherited_override_round_trip() {
+    let input = fixture("flexedit/Main.swf");
+    let tmp = tempfile::tempdir().unwrap();
+    let open = |path: &Path| {
+        Document::open("test.swf".into(), fs::read(path).unwrap(), Engine::Fd).unwrap()
+    };
+    let doc = open(&input);
+    let root = doc.export(tmp.path(), Output::ByDoAbc, None).unwrap();
+    let relative = "doabc/000004/src/pkg/ParentClass.as";
+    let original = fs::read_to_string(root.join(relative)).unwrap();
+    let edited = original
+        .replace(
+            "      public function ParentClass()",
+            r#"      public static var factor:int = int("3");
+      public var extra:int = factor * 2;
+      override public function getAChar() : String
+      {
+         return super.getAChar() + extra;
+      }
+      public function ParentClass()"#,
+        )
+        .replace("super();", "super(); this.extra += 4;");
+    fs::write(root.join(relative), edited).unwrap();
+    let added = doc.write_back(&root.join("doabc.json"), None).unwrap();
+    let saved = open(&added);
+    let next = saved.export(tmp.path(), Output::ByDoAbc, None).unwrap();
+    let text = fs::read_to_string(next.join(relative)).unwrap();
+    assert!(text.contains("override public function getAChar"));
+    assert!(text.contains("var factor:int"));
+    fs::write(next.join(relative), original).unwrap();
+    let removed = saved.write_back(&next.join(relative), None).unwrap();
+    let check = open(&removed)
+        .export(tmp.path(), Output::ByDoAbc, None)
+        .unwrap();
+    let after = fs::read_to_string(check.join(relative)).unwrap();
+    assert!(!after.contains("factor") && !after.contains("extra") && !after.contains("getAChar"));
+    for (path, expected) in [(added, "A10"), (removed, "A")] {
+        assert!(
+            Command::new(env::var_os("SWF_PYTHON").unwrap_or_else(|| "python".into()))
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/air/verify.py"))
+                .arg(&input)
+                .arg(path)
+                .arg("1|1|1|Hello myclass: 5 char:A")
+                .arg(format!("1|1|1|Hello myclass: 5 char:{expected}"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}

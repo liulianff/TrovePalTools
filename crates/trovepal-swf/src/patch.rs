@@ -71,6 +71,9 @@ fn method(abc: &Abc, owner: usize, key: &str) -> Result<u32> {
     if matches!(key, "constructor" | "append-constructor") {
         return Ok(c.iinit);
     }
+    if key == "class-init" {
+        return Ok(abc.classes[owner].cinit);
+    }
     let idx = member(abc, owner, key)?;
     let t = if key.starts_with("static ") {
         &abc.classes[owner].traits[idx]
@@ -478,6 +481,11 @@ pub(super) fn transplant(
             }
         }
     }
+    let from_ns = compiled.instances[donor].protected_ns;
+    let to_ns = dst.instances[owner].protected_ns;
+    if from_ns != 0 && to_ns != 0 {
+        private.insert(from_ns, to_ns);
+    }
     let before = dst.serialize();
     // Compc adds per-file private scopes (e.g. File.as$42) to lookup
     // sets. If no QName declares or references this scope, it must stay
@@ -517,7 +525,7 @@ pub(super) fn transplant(
             };
             match traits[idx].data {
                 TraitData::Method { disp_id: 0, .. } => {}
-                TraitData::Slot { value_index: 0, .. }
+                TraitData::Slot { .. }
                     if !traits[idx + 1..]
                         .iter()
                         .any(|t| matches!(t.data, TraitData::Slot { slot_id: 0, .. })) => {}
@@ -535,9 +543,8 @@ pub(super) fn transplant(
                 &compiled.instances[donor].traits[idx]
             }
             .clone();
-            if t.kind & 0x20 != 0 {
-                return Err("Cannot add overrides".into());
-            }
+            // Keep ATTR_Override. Compc type-checks the hierarchy as one unit.
+            // Dispatch ids are allocated by the VM against the original base.
             for &id in &t.metadata {
                 let meta = compiled
                     .metadatas
@@ -592,9 +599,10 @@ pub(super) fn transplant(
                 TraitData::Slot {
                     slot_id,
                     type_index,
-                    value_index: 0,
-                    ..
+                    value_index,
+                    value_kind,
                 } => {
+                    *value_index = map.literal(*value_kind, *value_index)?;
                     *slot_id = 0;
                     *type_index = map.multiname(*type_index, 0)?;
                 }
