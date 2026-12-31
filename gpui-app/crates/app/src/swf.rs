@@ -267,10 +267,22 @@ fn category_from_id(id: &str) -> Option<(AssetKind, &'static str)> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SwfSection {
+    #[default]
+    Preview,
+    Source,
+    SimPack,
+}
+
 pub struct Workspace {
     game_dir: Option<PathBuf>,
+    section: SwfSection,
+    export_modal: bool,
     recorder_busy: bool,
     sim_pack_count: Option<usize>,
+    sim_pack_url: Entity<InputState>,
+    sim_pack_anon: Entity<InputState>,
     shared_world: Arc<std::sync::Mutex<serde_json::Value>>,
     shared_events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     movie: Option<Movie>,
@@ -312,6 +324,12 @@ impl Workspace {
     pub(crate) fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| {
             s.set_placeholder(crate::pages::t_shared("swf.search"), window, cx);
+        });
+        self.sim_pack_url.update(cx, |s, cx| {
+            s.set_placeholder(crate::pages::t_shared("swf.live.simPackUrlHint"), window, cx);
+        });
+        self.sim_pack_anon.update(cx, |s, cx| {
+            s.set_placeholder(crate::pages::t_shared("swf.live.simPackAnonHint"), window, cx);
         });
     }
 
@@ -413,10 +431,22 @@ impl Workspace {
             .ok()
             .flatten()
             .map(|p| p.scenes.len());
+        let sim_pack_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(trovepal_core::sim_pack::load_sim_pack_url())
+                .placeholder(t("swf.live.simPackUrlHint"))
+        });
+        let sim_pack_anon = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t("swf.live.simPackAnonHint"))
+        });
         Self {
             game_dir: None,
+            section: SwfSection::Preview,
+            export_modal: false,
             recorder_busy: false,
             sim_pack_count,
+            sim_pack_url,
+            sim_pack_anon,
             shared_world: Arc::new(std::sync::Mutex::new(serde_json::Value::Null)),
             shared_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             movie: None,
@@ -663,6 +693,8 @@ impl Workspace {
 
     fn reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.inspector.take();
+        self.export_modal = false;
+        self.section = SwfSection::Preview;
         self.movie = None;
         self.revision += 1;
         self.search_rev = self.search_rev.wrapping_add(1);
@@ -743,10 +775,18 @@ impl Workspace {
                     Ok(Opened::Movie(doc, archive, movie)) => {
                         this.movie = movie;
                         this.archive = archive;
+                        this.export_modal = false;
+                        this.section = if this.movie.is_some() {
+                            SwfSection::Preview
+                        } else {
+                            SwfSection::Source
+                        };
                         this.diagnostics = doc.warnings.join("\n");
                         this.rebuild_indexes(&doc);
                         this.doc = Some(Arc::from(doc));
-                        this.start_preview(w, cx);
+                        if this.section == SwfSection::Preview {
+                            this.start_preview(w, cx);
+                        }
                     }
                     Err(e) => this.status = e,
                 }
@@ -1208,10 +1248,21 @@ impl Workspace {
         .detach();
     }
 
+    fn sim_anon_names(&self, cx: &App) -> Vec<String> {
+        self.sim_pack_anon
+            .read(cx)
+            .value()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
     fn convert_cfg_dialog(&mut self, cx: &mut Context<Self>) {
         if self.recorder_busy {
             return;
         }
+        let anon = self.sim_anon_names(cx);
         let open = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1246,7 +1297,7 @@ impl Workspace {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let incoming = trovepal_core::sim_pack::parse_recorder_cfg(&cfg_path, &[])?;
+                    let incoming = trovepal_core::sim_pack::parse_recorder_cfg(&cfg_path, &anon)?;
                     let base = if out_path.is_file() {
                         let raw = std::fs::read_to_string(&out_path)
                             .map_err(|e| format!("读取已有 JSON 失败: {e}"))?;
@@ -1288,6 +1339,7 @@ impl Workspace {
         if self.recorder_busy {
             return;
         }
+        let anon = self.sim_anon_names(cx);
         let open = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1315,7 +1367,7 @@ impl Workspace {
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
                     if is_cfg {
-                        let incoming = trovepal_core::sim_pack::parse_recorder_cfg(&path, &[])?;
+                        let incoming = trovepal_core::sim_pack::parse_recorder_cfg(&path, &anon)?;
                         let base = trovepal_core::sim_pack::load_installed().ok().flatten();
                         let merged = trovepal_core::sim_pack::merge_sim_packs(base, incoming);
                         let raw = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
@@ -1341,52 +1393,687 @@ impl Workspace {
         })
         .detach();
     }
+
+    fn download_pack_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.recorder_busy {
+            return;
+        }
+        let url = self.sim_pack_url.read(cx).value().trim().to_owned();
+        if let Err(e) = trovepal_core::sim_pack::save_sim_pack_url(&url) {
+            self.status = e;
+            cx.notify();
+            return;
+        }
+        if url.is_empty() {
+            self.status = t("swf.live.simPackUrlHint");
+            cx.notify();
+            return;
+        }
+        self.recorder_busy = true;
+        self.status = t("swf.live.simPackDownloading");
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { trovepal_core::sim_pack::download_and_install(&url) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.recorder_busy = false;
+                match res {
+                    Ok(pack) => {
+                        let count = pack.scenes.len();
+                        this.sim_pack_count = Some(count);
+                        this.status = tf("swf.live.simPackImported", &[count.to_string()]);
+                    }
+                    Err(e) => this.status = e,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn export_pack_dialog(&mut self, cx: &mut Context<Self>) {
+        let anon = self.sim_anon_names(cx);
+        let Ok(Some(mut pack)) = trovepal_core::sim_pack::load_installed() else {
+            return;
+        };
+        trovepal_core::sim_pack::anonymize_sim_pack(&mut pack, &anon);
+        let start = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let save = cx.prompt_for_new_path(&start, Some("swf-sim-pack.json"));
+        let count = pack.scenes.len();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(out_path))) = save.await else {
+                return;
+            };
+            let res = serde_json::to_vec_pretty(&pack)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| recorder_build::write_atomic(&out_path, &bytes));
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.status = tf("swf.live.simPackExported", &[count.to_string()]);
+                        this.folder = out_path.parent().map(PathBuf::from);
+                    }
+                    Err(e) => this.status = e,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn clear_pack(&mut self, cx: &mut Context<Self>) {
+        match trovepal_core::sim_pack::remove_installed() {
+            Ok(()) => {
+                self.sim_pack_count = None;
+                self.status = t("swf.live.simPackCleared");
+            }
+            Err(e) => self.status = e,
+        }
+        cx.notify();
+    }
+}
+
+impl Workspace {
+    fn switch_section(&mut self, next: SwfSection, w: &mut Window, cx: &mut Context<Self>) {
+        self.export_modal = false;
+        self.section = next;
+        match next {
+            SwfSection::Preview => {
+                if self.doc.is_some() && self.movie.is_some() {
+                    self.start_preview(w, cx);
+                }
+            }
+            SwfSection::Source => {
+                self.stop_preview(cx);
+            }
+            SwfSection::SimPack => {
+                self.sim_pack_count = trovepal_core::sim_pack::load_installed()
+                    .ok()
+                    .flatten()
+                    .map(|p| p.scenes.len());
+                self.stop_preview(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_top_bar(&self, p: &crate::theme::Palette, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let doc = self.doc.as_ref();
+        let can_preview = doc.is_none() || self.movie.is_some();
+        let archive_badge = self.archive.as_ref().and_then(|(path, _)| {
+            path.file_name().map(|n| n.to_string_lossy().into_owned())
+        });
+        let seg = |id: &'static str, section: SwfSection, label: String, disabled: bool| {
+            let active = self.section == section;
+            div()
+                .id(id)
+                .px(px(12.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .text_size(px(12.))
+                .whitespace_nowrap()
+                .when(disabled, |el| el.opacity(0.45))
+                .when(active, |el| {
+                    el.bg(p.panel)
+                        .text_color(p.ink)
+                        .font_weight(crate::widgets::W600)
+                })
+                .when(!active, |el| {
+                    el.text_color(p.ink3).when(!disabled, |el| {
+                        el.cursor_pointer().hover(move |s| s.text_color(p.ink))
+                    })
+                })
+                .when(!disabled, |el| {
+                    el.on_click(cx.listener(move |this, _, w, cx| {
+                        this.switch_section(section, w, cx);
+                    }))
+                })
+                .child(label)
+        };
+        let has_files = doc.is_some_and(|d| !d.files.is_empty());
+        let has_open_item = doc.is_some() || self.choices.is_some() || self.binary.is_some();
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(44.))
+            .items_center()
+            .gap_3()
+            .px_4()
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .items_center()
+                    .gap_2()
+                    .when_some(doc, |el, d| {
+                        el.child(
+                            crate::widgets::button("open-swf")
+                                .small()
+                                .icon("folder")
+                                .label(t("swf.open"))
+                                .render(p)
+                                .on_click(cx.listener(|this, _, w, cx| this.pick(None, false, w, cx))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(crate::widgets::W600)
+                                .text_color(p.ink)
+                                .truncate()
+                                .child(d.name.clone()),
+                        )
+                        .when_some(archive_badge, |el, badge| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(200.))
+                                    .px_2()
+                                    .py(px(1.))
+                                    .rounded(p.radius_sm())
+                                    .bg(p.panel2)
+                                    .text_size(px(11.))
+                                    .text_color(p.ink3)
+                                    .truncate()
+                                    .child(badge),
+                            )
+                        })
+                    })
+                    .when(doc.is_none(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(crate::widgets::W600)
+                                .text_color(p.ink)
+                                .child(t("swf.title")),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(p.radius_sm())
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.panel2)
+                    .child(seg("mode-preview", SwfSection::Preview, t("swf.live.modePreview"), !can_preview))
+                    .child(seg("mode-source", SwfSection::Source, t("swf.live.modeSource"), false))
+                    .child(seg("mode-sim-pack", SwfSection::SimPack, t("swf.tabSimPack"), false)),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
+                    .when(self.section == SwfSection::Source && doc.is_some(), |el| {
+                        el.child(
+                            crate::widgets::button("write-back")
+                                .small()
+                                .label(t(if self.archive.is_some() {
+                                    "swf.writeMod"
+                                } else {
+                                    "swf.writeBack"
+                                }))
+                                .disabled(!has_files || self.loading || self.exporting)
+                                .render(p)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.pick(Some(Output::Project), true, w, cx)
+                                })),
+                        )
+                        .child(
+                            crate::widgets::button("open-export-modal")
+                                .small()
+                                .label(t("swf.exportMenu"))
+                                .disabled(!has_files || self.loading || self.exporting)
+                                .render(p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_modal = true;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(has_open_item, |el| {
+                        el.child(
+                            crate::widgets::button("close-swf")
+                                .small()
+                                .quiet()
+                                .icon("close")
+                                .label(t("common.close"))
+                                .render(p)
+                                .on_click(cx.listener(|this, _, w, cx| this.reset(w, cx))),
+                        )
+                    }),
+            )
+    }
+
+    fn render_sim_pack_page(
+        &self,
+        p: &crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let busy = self.recorder_busy;
+        let has_pack = self.sim_pack_count.is_some();
+        let pack_badge = match self.sim_pack_count {
+            Some(n) => div()
+                .flex_none()
+                .px_2()
+                .py(px(2.))
+                .rounded(p.radius_sm())
+                .bg(p.accent_soft)
+                .text_size(px(11.5))
+                .font_weight(crate::widgets::W600)
+                .text_color(p.accent_text)
+                .child(tf("swf.live.simPackLoaded", &[n.to_string()])),
+            None => div()
+                .flex_none()
+                .px_2()
+                .py(px(2.))
+                .rounded(p.radius_sm())
+                .bg(p.panel2)
+                .text_size(px(11.5))
+                .text_color(p.ink3)
+                .child(t("swf.live.simPackEmpty")),
+        };
+        v_flex()
+            .id("swf-sim-pack-page")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .p_6()
+            .items_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(680.))
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_3()
+                            .p_5()
+                            .rounded(p.radius())
+                            .border_1()
+                            .border_color(p.line)
+                            .bg(p.panel)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(crate::widgets::W600)
+                                            .text_color(p.ink)
+                                            .child(t("swf.live.sectionSimPack")),
+                                    )
+                                    .child(pack_badge),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .child(
+                                        crate::widgets::button("sim-page-import")
+                                            .small()
+                                            .primary()
+                                            .disabled(busy)
+                                            .label(t("swf.live.simPackImport"))
+                                            .render(p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_pack_dialog(cx)
+                                            })),
+                                    )
+                                    .when(has_pack, |el| {
+                                        el.child(
+                                            crate::widgets::button("sim-page-export")
+                                                .small()
+                                                .disabled(busy)
+                                                .label(t("swf.live.simPackExport"))
+                                                .render(p)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.export_pack_dialog(cx)
+                                                })),
+                                        )
+                                        .child(
+                                            crate::widgets::button("sim-page-clear")
+                                                .small()
+                                                .quiet()
+                                                .disabled(busy)
+                                                .label(t("swf.live.simPackClear"))
+                                                .render(p)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.clear_pack(cx)
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.sim_pack_url).small()),
+                                    )
+                                    .child(
+                                        crate::widgets::button("sim-page-download")
+                                            .small()
+                                            .disabled(busy)
+                                            .label(t(if busy {
+                                                "swf.live.simPackDownloading"
+                                            } else {
+                                                "swf.live.simPackDownload"
+                                            }))
+                                            .render(p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.download_pack_dialog(cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_3()
+                            .p_5()
+                            .rounded(p.radius())
+                            .border_1()
+                            .border_color(p.line)
+                            .bg(p.panel)
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(crate::widgets::W600)
+                                    .text_color(p.ink)
+                                    .child(t("swf.live.sectionRecorder")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.ink3)
+                                    .child(t("swf.simStepGuide")),
+                            )
+                            .child(Input::new(&self.sim_pack_anon).small())
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .child(
+                                        crate::widgets::button("landing-gen-recorder")
+                                            .small()
+                                            .disabled(busy)
+                                            .label(t(if busy {
+                                                "swf.live.genRecorderBusy"
+                                            } else {
+                                                "swf.live.genRecorderMod"
+                                            }))
+                                            .render(p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.build_recorder_dialog(cx)
+                                            })),
+                                    )
+                                    .child(
+                                        crate::widgets::button("landing-cfg-to-json")
+                                            .small()
+                                            .disabled(busy)
+                                            .label(t("swf.live.cfgToJson"))
+                                            .render(p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.convert_cfg_dialog(cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(!self.status.is_empty(), |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded(p.radius_sm())
+                                .border_1()
+                                .border_color(p.line)
+                                .bg(p.panel2)
+                                .text_size(px(12.))
+                                .text_color(p.ink2)
+                                .child(div().flex_1().min_w_0().truncate().child(self.status.clone()))
+                                .when_some(self.folder.clone(), |el, path| {
+                                    el.child(
+                                        crate::widgets::button("folder")
+                                            .small()
+                                            .quiet()
+                                            .icon("folder")
+                                            .label(t("swf.folder"))
+                                            .render(p)
+                                            .on_click(move |_, _, _| {
+                                                let _ = std::process::Command::new("explorer.exe")
+                                                    .arg(&path)
+                                                    .spawn();
+                                            }),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_export_modal(
+        &self,
+        p: &crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let has_files = self.doc.as_ref().is_some_and(|d| !d.files.is_empty());
+        let scripts = has_files && self.scripts;
+        let export_item = |id: &'static str, label: String, mode: Output, disabled: bool| {
+            crate::widgets::button(id)
+                .small()
+                .label(label)
+                .disabled(disabled || self.exporting)
+                .render(p)
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.export_modal = false;
+                    this.pick(Some(mode), false, w, cx);
+                }))
+        };
+        crate::overlay::scrim(cx.theme())
+            .id("swf-export-scrim")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.export_modal = false;
+                cx.notify();
+            }))
+            .child(
+                crate::overlay::panel(cx.theme(), 440.)
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(crate::widgets::W600)
+                                    .text_color(p.ink)
+                                    .child(t("swf.exportTitle")),
+                            )
+                            .child(
+                                crate::widgets::button("close-export-modal")
+                                    .small()
+                                    .quiet()
+                                    .icon("close")
+                                    .render(p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(crate::widgets::W600)
+                                    .text_color(p.ink3)
+                                    .child(t("swf.exportSectionSource")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(export_item(
+                                        "one",
+                                        t("swf.one"),
+                                        Output::Source,
+                                        self.selected.is_none() || self.loading,
+                                    ))
+                                    .child(export_item("all", t("swf.all"), Output::All, !has_files))
+                                    .child(export_item(
+                                        "project",
+                                        t("swf.project"),
+                                        Output::Project,
+                                        !has_files,
+                                    ))
+                                    .child(export_item(
+                                        "by-doabc",
+                                        t("swf.byDoAbc"),
+                                        Output::ByDoAbc,
+                                        !has_files,
+                                    )),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.)).bg(p.line))
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(crate::widgets::W600)
+                                    .text_color(p.ink3)
+                                    .child(t("swf.exportSectionFlash")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(export_item("fla", t("swf.fla"), Output::Fla(scripts), false))
+                                    .child(export_item("xfl", t("swf.xfl"), Output::Xfl(scripts), false))
+                                    .child(
+                                        h_flex()
+                                            .id("scripts")
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .h(px(26.))
+                                            .px(px(8.))
+                                            .rounded(p.radius_sm())
+                                            .cursor_pointer()
+                                            .when(!has_files, |el| el.opacity(0.45).cursor_default())
+                                            .when(has_files, |el| {
+                                                el.hover(move |s| s.bg(p.hover)).on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        this.scripts = !this.scripts;
+                                                        cx.notify()
+                                                    },
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(14.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(if scripts { p.accent } else { p.line2 })
+                                                    .bg(if scripts { p.accent } else { p.input })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(scripts, |el| {
+                                                        el.child(
+                                                            crate::widgets::icon("check", true, 10.)
+                                                                .text_color(p.accent_ink),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(p.ink2)
+                                                    .whitespace_nowrap()
+                                                    .child(t("swf.scripts")),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette(crate::theme::active_skin(), cx.theme().is_dark());
         let doc = self.doc.as_ref();
+        let top_bar = self.render_top_bar(&p, cx);
 
-        // State A: Empty landing workspace (centered Open card + subordinate Sim Pack card).
-        if doc.is_none() && self.choices.is_none() && self.binary.is_none() && !self.loading {
-            let busy = self.recorder_busy;
-            let pack_badge = match self.sim_pack_count {
-                Some(n) => div()
-                    .flex_none()
-                    .px_2()
-                    .py(px(2.))
-                    .rounded(p.radius_sm())
-                    .bg(p.accent_soft)
-                    .text_size(px(11.5))
-                    .font_weight(crate::widgets::W600)
-                    .text_color(p.accent_text)
-                    .child(tf("swf.live.simPackLoaded", &[n.to_string()])),
-                None => div()
-                    .flex_none()
-                    .px_2()
-                    .py(px(2.))
-                    .rounded(p.radius_sm())
-                    .bg(p.panel2)
-                    .text_size(px(11.5))
-                    .text_color(p.ink3)
-                    .child(t("swf.live.simPackEmpty")),
-            };
+        if self.section == SwfSection::SimPack {
             return v_flex()
                 .size_full()
+                .text_sm()
                 .bg(p.bg)
                 .text_color(p.ink)
-                .items_center()
-                .justify_center()
-                .p_6()
+                .child(top_bar)
+                .child(self.render_sim_pack_page(&p, cx))
+                .into_any_element();
+        }
+
+        // Empty landing workspace (single calm centered Open card).
+        if doc.is_none() && self.choices.is_none() && self.binary.is_none() && !self.loading {
+            return v_flex()
+                .size_full()
+                .text_sm()
+                .bg(p.bg)
+                .text_color(p.ink)
+                .child(top_bar)
                 .child(
                     v_flex()
-                        .w_full()
-                        .max_w(px(640.))
-                        .gap_4()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
                         .child(
                             v_flex()
                                 .w_full()
+                                .max_w(px(500.))
                                 .items_center()
                                 .gap_3()
                                 .p_6()
@@ -1396,7 +2083,7 @@ impl Render for Workspace {
                                 .bg(p.panel)
                                 .child(
                                     div()
-                                        .size(px(44.))
+                                        .size(px(46.))
                                         .rounded(p.radius())
                                         .bg(p.accent_soft)
                                         .flex()
@@ -1430,116 +2117,12 @@ impl Render for Workspace {
                                             cx.listener(|this, _, w, cx| this.pick(None, false, w, cx)),
                                         ),
                                 ),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_3()
-                                .p_4()
-                                .rounded(p.radius())
-                                .border_1()
-                                .border_color(p.line)
-                                .bg(p.panel)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .flex_wrap()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(crate::widgets::W600)
-                                                .text_color(p.ink)
-                                                .child(t("swf.startSimSection")),
-                                        )
-                                        .child(pack_badge),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(p.ink3)
-                                        .child(t("swf.startSimHint")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_2()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .child(
-                                            crate::widgets::button("landing-gen-recorder")
-                                                .small()
-                                                .disabled(busy)
-                                                .label(t(if busy {
-                                                    "swf.live.genRecorderBusy"
-                                                } else {
-                                                    "swf.live.genRecorderMod"
-                                                }))
-                                                .render(&p)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.build_recorder_dialog(cx)
-                                                })),
-                                        )
-                                        .child(
-                                            crate::widgets::button("landing-cfg-to-json")
-                                                .small()
-                                                .disabled(busy)
-                                                .label(t("swf.live.cfgToJson"))
-                                                .render(&p)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.convert_cfg_dialog(cx)
-                                                })),
-                                        )
-                                        .child(
-                                            crate::widgets::button("landing-import-pack")
-                                                .small()
-                                                .disabled(busy)
-                                                .label(t("swf.startImportPack"))
-                                                .render(&p)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.import_pack_dialog(cx)
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .when(!self.status.is_empty(), |el| {
-                            el.child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(p.radius_sm())
-                                    .border_1()
-                                    .border_color(p.line)
-                                    .bg(p.panel2)
-                                    .text_size(px(12.))
-                                    .text_color(p.ink2)
-                                    .child(div().flex_1().min_w_0().truncate().child(self.status.clone()))
-                                    .when_some(self.folder.clone(), |el, path| {
-                                        el.child(
-                                            crate::widgets::button("folder")
-                                                .small()
-                                                .icon("folder")
-                                                .label(t("swf.folder"))
-                                                .render(&p)
-                                                .on_click(move |_, _, _| {
-                                                    let _ = std::process::Command::new("explorer.exe")
-                                                        .arg(&path)
-                                                        .spawn();
-                                                }),
-                                        )
-                                    }),
-                            )
-                        }),
+                        ),
                 )
                 .into_any_element();
         }
 
-        // State B: Multi-SWF TMOD entry picker (centered card with search and sizes).
+        // Multi-SWF TMOD entry picker.
         if let Some((archive_path, entries)) = self.choices.clone() {
             if doc.is_none() {
                 let archive_name = archive_path
@@ -1611,108 +2194,83 @@ impl Render for Workspace {
                 }
                 return v_flex()
                     .size_full()
+                    .text_sm()
                     .bg(p.bg)
                     .text_color(p.ink)
-                    .items_center()
-                    .justify_center()
-                    .p_6()
+                    .child(top_bar)
                     .child(
                         v_flex()
-                            .w_full()
-                            .max_w(px(640.))
-                            .max_h(relative(0.84))
-                            .rounded(p.radius())
-                            .border_1()
-                            .border_color(p.line)
-                            .bg(p.panel)
-                            .overflow_hidden()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .p_6()
                             .child(
-                                h_flex()
-                                    .flex_none()
+                                v_flex()
                                     .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_4()
-                                    .py_3()
-                                    .bg(p.panel2)
-                                    .border_b_1()
+                                    .max_w(px(640.))
+                                    .max_h(relative(0.84))
+                                    .rounded(p.radius())
+                                    .border_1()
                                     .border_color(p.line)
+                                    .bg(p.panel)
+                                    .overflow_hidden()
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(13.5))
-                                            .font_weight(crate::widgets::W600)
-                                            .text_color(p.ink)
-                                            .truncate()
-                                            .child(archive_name),
-                                    )
-                                    .child(
-                                        div()
+                                        h_flex()
                                             .flex_none()
-                                            .text_size(px(11.5))
-                                            .text_color(p.ink3)
-                                            .child(total_label),
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_4()
+                                            .py_3()
+                                            .bg(p.panel2)
+                                            .border_b_1()
+                                            .border_color(p.line)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(13.5))
+                                                    .font_weight(crate::widgets::W600)
+                                                    .text_color(p.ink)
+                                                    .truncate()
+                                                    .child(archive_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.ink3)
+                                                    .child(total_label),
+                                            ),
                                     )
                                     .child(
-                                        crate::widgets::button("open-swf")
-                                            .small()
-                                            .label(t("swf.open"))
-                                            .render(&p)
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.pick(None, false, w, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        crate::widgets::button("close-swf")
-                                            .small()
-                                            .quiet()
-                                            .icon("close")
-                                            .label(t("common.close"))
-                                            .render(&p)
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.reset(w, cx)
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_none()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_3()
-                                    .px_3()
-                                    .py_2()
-                                    .border_b_1()
-                                    .border_color(p.line)
-                                    .child(div().flex_1().child(Input::new(&self.search).small()))
-                                    .child(
-                                        div()
+                                        h_flex()
                                             .flex_none()
-                                            .text_size(px(11.5))
-                                            .text_color(p.ink3)
-                                            .child(t("swf.pickerHint")),
-                                    ),
-                            )
-                            .child(list),
+                                            .w_full()
+                                            .items_center()
+                                            .gap_3()
+                                            .px_3()
+                                            .py_2()
+                                            .border_b_1()
+                                            .border_color(p.line)
+                                            .child(div().flex_1().child(Input::new(&self.search).small()))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.ink3)
+                                                    .child(t("swf.pickerHint")),
+                                            ),
+                                    )
+                                    .child(list),
+                            ),
                     )
                     .into_any_element();
             }
         }
 
-        // State C: Active document (flat full-bleed header + preview OR source/assets).
         let has_files = doc.is_some_and(|d| !d.files.is_empty());
-        let scripts = has_files && self.scripts;
-        let previewing = self.inspector.is_some();
-        let export = |id: &'static str, label: String, mode: Output, disabled: bool| {
-            crate::widgets::button(id)
-                .small()
-                .quiet()
-                .label(label)
-                .disabled(disabled || self.exporting)
-                .render(&p)
-                .on_click(cx.listener(move |this, _, w, cx| this.pick(Some(mode), false, w, cx)))
-        };
+        let previewing = self.section == SwfSection::Preview && self.inspector.is_some();
         let heading = if self.loading {
             t("common.loading")
         } else if let Some(label) = &self.binary {
@@ -1731,243 +2289,6 @@ impl Render for Workspace {
         } else {
             t("swf.empty")
         };
-
-        let archive_badge = self.archive.as_ref().and_then(|(path, _)| {
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        });
-
-        let mut header_row = h_flex()
-            .flex_none()
-            .w_full()
-            .h(px(44.))
-            .items_center()
-            .gap(px(10.))
-            .px_3()
-            .bg(p.panel)
-            .border_b_1()
-            .border_color(p.line)
-            .child(
-                crate::widgets::button("open-swf")
-                    .small()
-                    .icon("folder")
-                    .label(t("swf.open"))
-                    .render(&p)
-                    .on_click(cx.listener(|this, _, w, cx| this.pick(None, false, w, cx))),
-            );
-        let mut actions_row: Option<gpui_kit::Div> = None;
-        if let Some(d) = doc {
-            let can_preview = self.movie.is_some();
-            header_row = header_row
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w(px(100.))
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(crate::widgets::W600)
-                                .text_color(p.ink)
-                                .truncate()
-                                .child(d.name.clone()),
-                        )
-                        .when_some(archive_badge, |el, badge| {
-                            el.child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(220.))
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded(p.radius_sm())
-                                    .bg(p.panel2)
-                                    .text_size(px(11.))
-                                    .text_color(p.ink3)
-                                    .truncate()
-                                    .child(badge),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .p(px(2.))
-                        .gap(px(2.))
-                        .rounded(p.radius_sm())
-                        .border_1()
-                        .border_color(p.line)
-                        .bg(p.panel2)
-                        .child(crate::widgets::with_tip(
-                            div()
-                                .id("mode-preview")
-                                .px(px(10.))
-                                .py(px(3.))
-                                .rounded(px(4.))
-                                .text_size(px(12.))
-                                .whitespace_nowrap()
-                                .when(!can_preview, |el| el.opacity(0.45))
-                                .when(previewing, |el| {
-                                    el.bg(p.panel)
-                                        .text_color(p.ink)
-                                        .font_weight(crate::widgets::W600)
-                                })
-                                .when(!previewing, |el| {
-                                    el.text_color(p.ink3).when(can_preview, |el| {
-                                        el.cursor_pointer().hover(move |s| s.text_color(p.ink))
-                                    })
-                                })
-                                .when(can_preview, |el| {
-                                    el.on_click(
-                                        cx.listener(|this, _, w, cx| this.start_preview(w, cx)),
-                                    )
-                                })
-                                .child(t("swf.live.modePreview")),
-                            t(if can_preview {
-                                "swf.live.modePreview"
-                            } else {
-                                "swf.live.blocked"
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .id("mode-source")
-                                .px(px(10.))
-                                .py(px(3.))
-                                .rounded(px(4.))
-                                .text_size(px(12.))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .when(!previewing, |el| {
-                                    el.bg(p.panel)
-                                        .text_color(p.ink)
-                                        .font_weight(crate::widgets::W600)
-                                })
-                                .when(previewing, |el| {
-                                    el.text_color(p.ink3).hover(move |s| s.text_color(p.ink))
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| this.stop_preview(cx)))
-                                .child(t("swf.live.modeSource")),
-                        ),
-                )
-                .child(
-                    crate::widgets::button("close-swf")
-                        .small()
-                        .quiet()
-                        .icon("close")
-                        .label(t("common.close"))
-                        .render(&p)
-                        .on_click(cx.listener(|this, _, w, cx| this.reset(w, cx))),
-                );
-
-            if !previewing {
-                actions_row = Some(
-                    h_flex()
-                        .flex_none()
-                        .w_full()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(4.))
-                        .px_3()
-                        .py(px(6.))
-                        .border_b_1()
-                        .border_color(p.line)
-                        .bg(p.panel2)
-                        .child(export(
-                            "one",
-                            t("swf.one"),
-                            Output::Source,
-                            self.selected.is_none() || self.loading,
-                        ))
-                        .child(export("all", t("swf.all"), Output::All, !has_files))
-                        .child(export("project", t("swf.project"), Output::Project, !has_files))
-                        .child(export("by-doabc", t("swf.byDoAbc"), Output::ByDoAbc, !has_files))
-                        .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(p.line))
-                        .child(
-                            crate::widgets::button("write-back")
-                                .small()
-                                .label(t(if self.archive.is_some() {
-                                    "swf.writeMod"
-                                } else {
-                                    "swf.writeBack"
-                                }))
-                                .disabled(!has_files || self.loading || self.exporting)
-                                .render(&p)
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.pick(Some(Output::Project), true, w, cx)
-                                })),
-                        )
-                        .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(p.line))
-                        .child(export("fla", t("swf.fla"), Output::Fla(scripts), false))
-                        .child(export("xfl", t("swf.xfl"), Output::Xfl(scripts), false))
-                        .child(
-                            h_flex()
-                                .id("scripts")
-                                .flex_none()
-                                .items_center()
-                                .gap(px(6.))
-                                .h(px(26.))
-                                .px(px(8.))
-                                .rounded(p.radius_sm())
-                                .cursor_pointer()
-                                .when(!has_files, |el| el.opacity(0.45).cursor_default())
-                                .when(has_files, |el| {
-                                    el.hover(move |s| s.bg(p.hover)).on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.scripts = !this.scripts;
-                                            cx.notify()
-                                        },
-                                    ))
-                                })
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .size(px(14.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(if scripts { p.accent } else { p.line2 })
-                                        .bg(if scripts { p.accent } else { p.input })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(scripts, |el| {
-                                            el.child(
-                                                crate::widgets::icon("check", true, 10.)
-                                                    .text_color(p.accent_ink),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(p.ink2)
-                                        .whitespace_nowrap()
-                                        .child(t("swf.scripts")),
-                                ),
-                        ),
-                );
-            }
-        } else {
-            header_row = header_row
-                .child(div().flex_1().min_w_0().truncate().child(heading.clone()))
-                .when(self.binary.is_some(), |el| {
-                    el.child(
-                        crate::widgets::button("close-swf")
-                            .small()
-                            .quiet()
-                            .icon("close")
-                            .label(t("common.close"))
-                            .render(&p)
-                            .on_click(cx.listener(|this, _, w, cx| this.reset(w, cx))),
-                    )
-                });
-        }
-
-        let mut toolbar = v_flex().flex_none().w_full().child(header_row);
-        if let Some(row) = actions_row {
-            toolbar = toolbar.child(row);
-        }
 
         let mut body = h_flex().items_stretch().flex_1().min_h_0();
         if doc.is_some() {
@@ -2427,14 +2748,17 @@ impl Render for Workspace {
             });
 
         v_flex()
+            .relative()
             .size_full()
             .text_sm()
             .bg(p.bg)
             .text_color(p.ink)
-            .child(toolbar)
+            .child(top_bar)
             .map(|el| match &self.inspector {
-                Some(panel) => el.child(div().flex_1().min_h_0().w_full().child(panel.clone())),
-                None => el.child(body),
+                Some(panel) if previewing => {
+                    el.child(div().flex_1().min_h_0().w_full().child(panel.clone()))
+                }
+                _ => el.child(body),
             })
             .when(!previewing && !self.diagnostics.is_empty(), |el| {
                 el.child(crate::widgets::with_tip(
@@ -2457,6 +2781,9 @@ impl Render for Workspace {
                 ))
             })
             .when(!previewing, |el| el.child(footer))
+            .when(self.export_modal && doc.is_some(), |el| {
+                el.child(self.render_export_modal(&p, cx))
+            })
             .into_any_element()
     }
 }

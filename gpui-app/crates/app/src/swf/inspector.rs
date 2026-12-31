@@ -178,9 +178,7 @@ pub(super) struct Inspector {
     external_pack: Option<trovepal_core::sim_pack::SimPack>,
     mod_cfg_entries: Vec<(String, String)>,
     active_host_rules: Vec<J>,
-    sim_pack_url: Entity<InputState>,
-    sim_pack_anon: Entity<InputState>,
-    sim_pack_busy: bool,
+    quick_mode: bool,
     open_started: Instant,
     first_frame_ms: Option<u64>,
     init_done_ms: Option<u64>,
@@ -412,14 +410,7 @@ impl Inspector {
             .and_then(|base| trovepal_core::sim_pack::load_tmod_cfg_for_swf(base, &movie.file_name))
             .map(|(entries, _)| entries)
             .unwrap_or_default();
-        let sim_pack_url = cx.new(|cx| {
-            InputState::new(w, cx)
-                .default_value(trovepal_core::sim_pack::load_sim_pack_url())
-                .placeholder(t("swf.live.simPackUrlHint"))
-        });
-        let sim_pack_anon = cx.new(|cx| {
-            InputState::new(w, cx).placeholder(t("swf.live.simPackAnonHint"))
-        });
+
         let mut view = Self {
             wake,
             movie,
@@ -434,14 +425,12 @@ impl Inspector {
             auto_failed: false,
             ready_session: 0,
             debug_open: false,
-            log_open: true,
+            log_open: false,
             status_is_ready: false,
             external_pack,
             mod_cfg_entries,
             active_host_rules: Vec::new(),
-            sim_pack_url,
-            sim_pack_anon,
-            sim_pack_busy: false,
+            quick_mode: false,
             open_started: Instant::now(),
             first_frame_ms: None,
             init_done_ms: None,
@@ -512,13 +501,11 @@ impl Inspector {
         .detach();
         view
     }
-    fn sim_env_tab(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> AnyElement {
-        let pack_status = if let Some(pack) = &self.external_pack {
+    fn env_info_tab(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+        let pack_note = self.external_pack.as_ref().map(|pack| {
             tf("swf.live.simPackLoaded", &[pack.scenes.len().to_string()])
-        } else {
-            t("swf.live.simPackEmpty")
-        };
-        let mod_cfg_badge = self
+        });
+        let mod_cfg_note = self
             .movie
             .tmod_base
             .as_ref()
@@ -529,115 +516,13 @@ impl Inspector {
                     &[base.clone(), self.mod_cfg_entries.len().to_string()],
                 )
             });
-        let has_pack = self.external_pack.is_some();
-        let pack_busy = busy || self.sim_pack_busy;
         v_flex()
-            .id("sim-env-scroll")
+            .id("env-info-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .gap_4()
+            .gap_3()
             .pr_1()
-            // Section 1: External simulation pack
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(crate::widgets::W600)
-                                    .text_color(p.ink)
-                                    .child(t("swf.live.sectionSimPack")),
-                            )
-                            .when_some(mod_cfg_badge, |el, badge| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py(px(1.))
-                                        .rounded(p.radius_sm())
-                                        .bg(p.accent_soft)
-                                        .text_size(px(11.))
-                                        .text_color(p.accent_text)
-                                        .child(badge),
-                                )
-                            }),
-                    )
-                    .child(div().text_size(px(11.5)).text_color(p.ink3).child(pack_status))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                button("import-sim-pack")
-                                    .small()
-                                    .disabled(pack_busy)
-                                    .label(t("swf.live.simPackImport"))
-                                    .render(p)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.import_sim_pack_dialog(w, cx);
-                                    })),
-                            )
-                            .when(has_pack, |el| {
-                                el.child(
-                                    button("clear-sim-pack")
-                                        .small()
-                                        .quiet()
-                                        .disabled(pack_busy)
-                                        .label(t("swf.live.simPackClear"))
-                                        .render(p)
-                                        .on_click(cx.listener(|v, _, w, cx| {
-                                            match trovepal_core::sim_pack::remove_installed() {
-                                                Ok(()) => {
-                                                    v.external_pack = None;
-                                                    v.reload_with(ReloadMode::Current, w, cx);
-                                                    v.status = t("swf.live.simPackCleared");
-                                                }
-                                                Err(e) => v.fail(e),
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.sim_pack_url).small()),
-                            )
-                            .child(
-                                button("download-sim-pack")
-                                    .small()
-                                    .disabled(pack_busy)
-                                    .label(t(if self.sim_pack_busy {
-                                        "swf.live.simPackDownloading"
-                                    } else {
-                                        "swf.live.simPackDownload"
-                                    }))
-                                    .render(p)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.download_sim_pack(w, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            // Section 2: Recorder & anonymize export
             .child(
                 v_flex()
                     .w_full()
@@ -647,53 +532,7 @@ impl Inspector {
                     .border_color(p.line)
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(crate::widgets::W600)
-                            .text_color(p.ink)
-                            .child(t("swf.live.sectionRecorder")),
-                    )
-                    .child(Input::new(&self.sim_pack_anon).small())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                button("build-recorder-mod")
-                                    .small()
-                                    .disabled(pack_busy)
-                                    .label(t(if self.sim_pack_busy {
-                                        "swf.live.genRecorderBusy"
-                                    } else {
-                                        "swf.live.genRecorderMod"
-                                    }))
-                                    .render(p)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.build_recorder_dialog(w, cx);
-                                    })),
-                            )
-                            .when(has_pack, |el| {
-                                el.child(
-                                    button("export-sim-pack")
-                                        .small()
-                                        .disabled(pack_busy)
-                                        .label(t("swf.live.simPackExport"))
-                                        .render(p)
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.export_sim_pack_dialog(cx);
-                                        })),
-                                )
-                            }),
-                    ),
-            )
-            // Section 3: Runtime environment switches
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
+                            .text_size(px(12.))
                             .font_weight(crate::widgets::W600)
                             .text_color(p.ink)
                             .child(t("swf.live.sectionRuntime")),
@@ -776,8 +615,23 @@ impl Inspector {
                                         cx.notify();
                                     }))
                             }),
-                    ),
+                    )
+                    .when(pack_note.is_some() || mod_cfg_note.is_some(), |el| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .text_size(px(11.5))
+                                .when_some(pack_note, |el, note| {
+                                    el.child(div().text_color(p.ink3).child(note))
+                                })
+                                .when_some(mod_cfg_note, |el, note| {
+                                    el.child(div().text_color(p.accent_text).child(note))
+                                }),
+                        )
+                    }),
             )
+            .child(self.compatibility(p))
             .into_any_element()
     }
     fn world_summary(&self) -> String {
@@ -969,194 +823,6 @@ impl Inspector {
             }
         }
         rules
-    }
-    fn anon_names(&self, cx: &App) -> Vec<String> {
-        self.sim_pack_anon
-            .read(cx)
-            .value()
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    }
-    fn build_recorder_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sim_pack_busy {
-            return;
-        }
-        let Some(game_dir) = self.dir.clone() else {
-            self.fail(t("swf.live.genRecorderNoGame"));
-            cx.notify();
-            return;
-        };
-        let start = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let save = cx.prompt_for_new_path(&start, Some("TrovePalParamRecorder.tmod"));
-        cx.spawn_in(w, async move |this, cx| {
-            let Ok(Ok(Some(out_path))) = save.await else {
-                return;
-            };
-            this.update(cx, |v, cx| {
-                v.sim_pack_busy = true;
-                v.error = false;
-                v.status_is_ready = false;
-                v.status = t("swf.live.genRecorderBusy");
-                cx.notify();
-            })
-            .ok();
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    super::recorder_build::build_recorder_tmod(
-                        &game_dir,
-                        &out_path,
-                        None,
-                        "TrovePalParamRecorder",
-                        "TrovePalTools",
-                        false,
-                    )
-                })
-                .await;
-            this.update(cx, |v, cx| {
-                v.sim_pack_busy = false;
-                match res {
-                    Ok(summary) => {
-                        v.error = false;
-                        v.status = tf(
-                            "swf.live.genRecorderDone",
-                            &[summary.instrumented.to_string(), summary.skipped.to_string()],
-                        );
-                    }
-                    Err(e) => v.fail(e),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-    fn export_sim_pack_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(mut pack) = self.external_pack.clone() else {
-            return;
-        };
-        let anon = self.anon_names(cx);
-        trovepal_core::sim_pack::anonymize_sim_pack(&mut pack, &anon);
-        let start = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let save = cx.prompt_for_new_path(&start, Some("swf-sim-pack.json"));
-        let count = pack.scenes.len();
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(out_path))) = save.await else {
-                return;
-            };
-            let res = serde_json::to_vec_pretty(&pack)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| super::recorder_build::write_atomic(&out_path, &bytes));
-            this.update(cx, |v, cx| {
-                match res {
-                    Ok(()) => {
-                        v.error = false;
-                        v.status_is_ready = false;
-                        v.status = tf("swf.live.simPackExported", &[count.to_string()]);
-                    }
-                    Err(e) => v.fail(e),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-    fn import_sim_pack_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let anon = self.anon_names(cx);
-        let open = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(t("swf.live.simPackImport").into()),
-        });
-        cx.spawn_in(w, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = open.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let is_cfg = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
-                    if is_cfg {
-                        let incoming = trovepal_core::sim_pack::parse_recorder_cfg(&path, &anon)?;
-                        let base = trovepal_core::sim_pack::load_installed().ok().flatten();
-                        let merged = trovepal_core::sim_pack::merge_sim_packs(base, incoming);
-                        let raw = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
-                        trovepal_core::sim_pack::install_from_str(&raw)
-                    } else {
-                        trovepal_core::sim_pack::install_from_file(&path)
-                    }
-                })
-                .await;
-            this.update_in(cx, |v, w, cx| {
-                match res {
-                    Ok(pack) => {
-                        let count = pack.scenes.len();
-                        v.external_pack = Some(pack);
-                        v.reload_with(ReloadMode::Current, w, cx);
-                        v.status = tf("swf.live.simPackImported", &[count.to_string()]);
-                    }
-                    Err(e) => v.fail(e),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-    fn download_sim_pack(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sim_pack_busy {
-            return;
-        }
-        let url = self.sim_pack_url.read(cx).value().trim().to_owned();
-        if let Err(e) = trovepal_core::sim_pack::save_sim_pack_url(&url) {
-            self.fail(e);
-            cx.notify();
-            return;
-        }
-        if url.is_empty() {
-            self.fail(t("swf.live.simPackUrlHint"));
-            cx.notify();
-            return;
-        }
-        self.sim_pack_busy = true;
-        self.status_is_ready = false;
-        self.status = t("swf.live.simPackDownloading");
-        cx.notify();
-        cx.spawn_in(w, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { trovepal_core::sim_pack::download_and_install(&url) })
-                .await;
-            this.update_in(cx, |v, w, cx| {
-                v.sim_pack_busy = false;
-                match res {
-                    Ok(pack) => {
-                        let count = pack.scenes.len();
-                        v.external_pack = Some(pack);
-                        v.reload_with(ReloadMode::Current, w, cx);
-                        v.status = tf("swf.live.simPackImported", &[count.to_string()]);
-                    }
-                    Err(e) => v.fail(e),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
     fn ready_status(&self) -> String {
         let mode = label(self.auto_init_plan().mode_label_key());
@@ -2473,59 +2139,58 @@ impl Render for Inspector {
         let mut controls = h_flex()
             .flex_none()
             .w_full()
-            .h(px(38.))
+            .h(px(36.))
             .px_3()
             .gap_1()
             .items_center()
             .bg(p.panel2)
             .border_b_1()
             .border_color(p.line);
-        for (op, key) in [
-            (
-                if self.paused { "resume" } else { "pause" },
-                if self.paused {
+        let pause_op = if self.paused { "resume" } else { "pause" };
+        controls = controls.child(
+            button(pause_op)
+                .small()
+                .quiet()
+                .label(t(if self.paused {
                     "swf.live.resume"
                 } else {
                     "swf.live.pause"
-                },
-            ),
-            ("step", "swf.live.step"),
-            ("reload", "swf.live.reload"),
-        ] {
+                }))
+                .disabled(busy)
+                .render(&p)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.send(json!({"op": pause_op}));
+                    cx.notify()
+                })),
+        );
+        if self.paused || self.debug_open {
             controls = controls.child(
-                button(op)
+                button("step")
                     .small()
                     .quiet()
-                    .label(t(key))
+                    .label(t("swf.live.step"))
                     .disabled(busy)
                     .render(&p)
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        match op {
-                            "reload" => v.reload_with(ReloadMode::Current, w, cx),
-                            _ => v.send(json!({"op":op})),
-                        }
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.send(json!({"op": "step"}));
                         cx.notify()
                     })),
             );
         }
         controls = controls
-            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(p.line))
             .child(
-                button("size")
+                button("reload")
                     .small()
                     .quiet()
-                    .label(t(if self.native_size {
-                        "swf.live.fit"
-                    } else {
-                        "swf.live.size"
-                    }))
+                    .label(t("swf.live.reload"))
                     .disabled(busy)
                     .render(&p)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.native_size = !v.native_size;
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.reload_with(ReloadMode::Current, w, cx);
                         cx.notify()
                     })),
             )
+            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(p.line))
             .child(crate::widgets::with_tip(
                 h_flex()
                     .id("toggle-simulate")
@@ -2611,6 +2276,22 @@ impl Render for Inspector {
         }
         controls = controls
             .child(div().flex_1())
+            .child(
+                button("size")
+                    .small()
+                    .quiet()
+                    .label(t(if self.native_size {
+                        "swf.live.fit"
+                    } else {
+                        "swf.live.size"
+                    }))
+                    .disabled(busy)
+                    .render(&p)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.native_size = !v.native_size;
+                        cx.notify()
+                    })),
+            )
             .child(
                 button("capture")
                     .small()
@@ -2752,11 +2433,9 @@ impl Render for Inspector {
                 .border_color(p.line);
             for (i, key) in [
                 (0, "swf.live.tabCalls"),
-                (3, "swf.live.tabQuick"),
                 (2, "swf.live.tabPreset"),
-                (5, "swf.live.tabSimEnv"),
                 (1, "swf.live.tabHost"),
-                (4, "swf.live.tabAudit"),
+                (4, "swf.live.tabEnvInfo"),
             ] {
                 let active = i == self.tab;
                 tabs = tabs.child(
@@ -2786,14 +2465,58 @@ impl Render for Inspector {
                         .child(t(key)),
                 );
             }
-            let right = if self.tab == 5 {
-                self.sim_env_tab(&p, busy, cx)
-            } else if self.tab == 4 {
-                self.compatibility(&p)
-            } else if self.tab == 3 {
-                self.quick_form(&p, cx).into_any_element()
+            let right = if self.tab == 4 {
+                self.env_info_tab(&p, busy, cx)
             } else if self.tab == 0 {
-                self.form(&p, cx)
+                if self.pack.groups.is_empty() {
+                    self.form(&p, cx)
+                } else {
+                    let qm = self.quick_mode;
+                    let pill = |id: &'static str, active: bool, lbl: String, next: bool| {
+                        div()
+                            .id(id)
+                            .px(px(10.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .text_size(px(11.5))
+                            .cursor_pointer()
+                            .when(active, |el| {
+                                el.bg(p.panel)
+                                    .text_color(p.ink)
+                                    .font_weight(crate::widgets::W600)
+                            })
+                            .when(!active, |el| {
+                                el.text_color(p.ink3).hover(move |s| s.text_color(p.ink))
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.quick_mode = next;
+                                cx.notify()
+                            }))
+                            .child(lbl)
+                    };
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .p(px(2.))
+                                .gap(px(2.))
+                                .rounded(p.radius_sm())
+                                .border_1()
+                                .border_color(p.line)
+                                .bg(p.panel2)
+                                .child(pill("calls-all", !qm, t("swf.live.subCallsAll"), false))
+                                .child(pill("calls-quick", qm, t("swf.live.subCallsQuick"), true)),
+                        )
+                        .child(if qm {
+                            self.quick_form(&p, cx).into_any_element()
+                        } else {
+                            self.form(&p, cx)
+                        })
+                        .into_any_element()
+                }
             } else if self.tab == 1 {
                 self.host_form(&p, cx)
             } else {
@@ -3049,7 +2772,7 @@ impl Render for Inspector {
             };
             root = root.child(
                 v_flex()
-                    .w(px(410.))
+                    .w(px(390.))
                     .min_w(px(350.))
                     .max_w(relative(0.46))
                     .min_h_0()
