@@ -26,7 +26,7 @@ pub use games::{
     game, game_binfab, game_font, game_legacy, game_tfa, game_ttfname, gamedir, launch,
     launch_diag, target_write_lock,
 };
-pub use modding::{modcatalog, modconfig, modimport, mods, modwatch, tmod};
+pub use modding::{modcatalog, modconfig, modimport, mods, modwatch, sim_pack, tmod};
 pub use network::{captcha_proxy, client, endpoints, hosts, speedtest};
 #[cfg(windows)]
 pub use platform::tray;

@@ -1,5 +1,7 @@
 //! SWF tools. The document stays alive when navigating between pages.
 mod inspector;
+#[path = "swf/recorder_build.rs"]
+mod recorder_build;
 use inspector::{Inspector, Movie};
 use crate::ini_highlighter::{IniColors, IniHighlighter};
 use gpui_kit::base::input::EditorState;
@@ -96,7 +98,12 @@ fn load(path: PathBuf, entry: Option<tmod::FileInfo>, engine: Engine) -> Result<
     if let Some(text) = trovepal_swf::binary_preview(&bytes) {
         return Ok(Opened::Binary(format!("{name} · {} B", bytes.len()), text));
     }
-    let movie = Movie::from_bytes(&name,&bytes);
+    let tmod_base = archive.as_ref().and_then(|(p, _)| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+    });
+    let movie = Movie::from_bytes(&name, &bytes, tmod_base);
     Document::open(name, bytes, engine).map(|doc| Opened::Movie(Box::new(doc), archive, movie))
 }
 
@@ -262,6 +269,7 @@ fn category_from_id(id: &str) -> Option<(AssetKind, &'static str)> {
 
 pub struct Workspace {
     game_dir: Option<PathBuf>,
+    recorder_busy: bool,
     shared_world: Arc<std::sync::Mutex<serde_json::Value>>,
     shared_events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     movie: Option<Movie>,
@@ -398,6 +406,7 @@ impl Workspace {
         ];
         Self {
             game_dir: None,
+            recorder_busy: false,
             shared_world: Arc::new(std::sync::Mutex::new(serde_json::Value::Null)),
             shared_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             movie: None,
@@ -1121,6 +1130,150 @@ fn guard<T>(job: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         .unwrap_or_else(|_| Err("SWF processing failed".into()))
 }
 
+impl Workspace {
+    fn build_recorder_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.recorder_busy {
+            return;
+        }
+        let Some(game_dir) = self.game_dir.clone() else {
+            self.status = t("swf.live.genRecorderNoGame");
+            cx.notify();
+            return;
+        };
+        let start = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let save = cx.prompt_for_new_path(&start, Some("TrovePalParamRecorder.tmod"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(out_path))) = save.await else {
+                return;
+            };
+            let ok = this
+                .update(cx, |this, cx| {
+                    if this.recorder_busy {
+                        return false;
+                    }
+                    this.recorder_busy = true;
+                    this.folder = None;
+                    this.status = t("swf.live.genRecorderBusy");
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !ok {
+                return;
+            }
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    guard(|| {
+                        recorder_build::build_recorder_tmod(
+                            &game_dir,
+                            &out_path,
+                            None,
+                            "TrovePalParamRecorder",
+                            "TrovePalTools",
+                            false,
+                        )
+                        .map(|summary| (out_path, summary))
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.recorder_busy = false;
+                match res {
+                    Ok((path, summary)) => {
+                        this.status = tf(
+                            "swf.live.genRecorderDone",
+                            &[summary.instrumented.to_string(), summary.skipped.to_string()],
+                        );
+                        this.folder = path.parent().map(PathBuf::from);
+                    }
+                    Err(e) => this.status = e,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn convert_cfg_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.recorder_busy {
+            return;
+        }
+        let open = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("swf.live.cfgToJson").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = open.await else {
+                return;
+            };
+            let Some(cfg_path) = paths.into_iter().next() else {
+                return;
+            };
+            let start = cfg_path
+                .parent()
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                .unwrap_or_else(std::env::temp_dir);
+            let Ok(save) = this.update(cx, |_, cx| cx.prompt_for_new_path(&start, Some("swf-sim-pack.json"))) else {
+                return;
+            };
+            let Ok(Ok(Some(out_path))) = save.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.recorder_busy = true;
+                this.folder = None;
+                this.status = t("common.loading");
+                cx.notify();
+            })
+            .ok();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let incoming = trovepal_core::sim_pack::parse_recorder_cfg(&cfg_path, &[])?;
+                    let base = if out_path.is_file() {
+                        let raw = std::fs::read_to_string(&out_path)
+                            .map_err(|e| format!("读取已有 JSON 失败: {e}"))?;
+                        let parsed: trovepal_core::sim_pack::SimPack =
+                            serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+                                .map_err(|e| format!("解析已有 JSON 失败: {e}"))?;
+                        trovepal_core::sim_pack::validate_sim_pack(&parsed)?;
+                        Some(parsed)
+                    } else {
+                        None
+                    };
+                    let merged = trovepal_core::sim_pack::merge_sim_packs(base, incoming);
+                    trovepal_core::sim_pack::validate_sim_pack(&merged)?;
+                    let bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
+                    recorder_build::write_atomic(&out_path, &bytes)?;
+                    let text = String::from_utf8_lossy(&bytes);
+                    let _ = trovepal_core::sim_pack::install_from_str(&text);
+                    Ok::<_, String>((out_path, merged.scenes.len()))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.recorder_busy = false;
+                match res {
+                    Ok((path, count)) => {
+                        this.status = tf("swf.live.simPackExported", &[count.to_string()]);
+                        this.folder = path.parent().map(PathBuf::from);
+                    }
+                    Err(e) => this.status = e,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette(crate::theme::Skin::Refined, cx.theme().is_dark());
@@ -1187,6 +1340,30 @@ impl Render for Workspace {
                     .child(t("swf.beta")),
             );
         let mut actions_row: Option<gpui_kit::Div> = None;
+        if doc.is_none() {
+            let busy = self.recorder_busy;
+            header_row = header_row
+                .child(
+                    crate::widgets::button("landing-gen-recorder")
+                        .small()
+                        .disabled(busy)
+                        .label(t(if busy {
+                            "swf.live.genRecorderBusy"
+                        } else {
+                            "swf.live.genRecorderMod"
+                        }))
+                        .render(&p)
+                        .on_click(cx.listener(|this, _, _, cx| this.build_recorder_dialog(cx))),
+                )
+                .child(
+                    crate::widgets::button("landing-cfg-to-json")
+                        .small()
+                        .disabled(busy)
+                        .label(t("swf.live.cfgToJson"))
+                        .render(&p)
+                        .on_click(cx.listener(|this, _, _, cx| this.convert_cfg_dialog(cx))),
+                );
+        }
         if let Some(d) = doc {
             let previewing = self.inspector.is_some();
             let preview_btn = crate::widgets::button("mode-preview")

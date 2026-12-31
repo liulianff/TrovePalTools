@@ -2,6 +2,7 @@
 mod doabc;
 mod project;
 mod patch;
+pub mod recorder;
 mod writeback;
 mod svg;
 

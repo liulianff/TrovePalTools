@@ -5,4 +5,5 @@ pub mod modconfig;
 pub mod modimport;
 pub mod mods;
 pub mod modwatch;
+pub mod sim_pack;
 pub mod tmod;

@@ -12,6 +12,11 @@ description = "TrovePal Tools 的 GPUI Kit 版界面"
 name = "TrovePalTools"
 path = "src/main.rs"
 
+[[bin]]
+name = "swf-sim-tool"
+path = "src/bin/swf_sim_tool.rs"
+required-features = ["swf"]
+
 [build-dependencies]
 # exe 图标+版本资源嵌入（build.rs；仅 Windows 目标生效）
 winresource = "0.1"

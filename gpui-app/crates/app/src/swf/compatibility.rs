@@ -15,7 +15,10 @@ pub(super) fn auto_init_table() -> &'static J {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum AutoInitPlan {
-    Simulated { steps: Vec<J> },
+    Simulated { steps: Vec<J>, external: bool },
+    ExternalReplay { steps: Vec<J>, host_rules: Vec<J> },
+    ModReplay { steps: Vec<J>, with_cfg: bool },
+    ModCfgOnly { steps: Vec<J> },
     Replay { steps: Vec<J> },
     DisabledByUser,
     NativeMatched,
@@ -27,19 +30,39 @@ impl AutoInitPlan {
     }
     pub(super) fn steps(&self) -> &[J] {
         match self {
-            Self::Simulated { steps } | Self::Replay { steps } => steps,
+            Self::Simulated { steps, .. }
+            | Self::ExternalReplay { steps, .. }
+            | Self::ModReplay { steps, .. }
+            | Self::ModCfgOnly { steps }
+            | Self::Replay { steps } => steps,
+            _ => &[],
+        }
+    }
+    pub(super) fn host_rules(&self) -> &[J] {
+        match self {
+            Self::ExternalReplay { host_rules, .. } => host_rules,
             _ => &[],
         }
     }
     pub(super) fn has_preset(&self) -> bool {
         matches!(
             self,
-            Self::Simulated { .. } | Self::Replay { .. } | Self::DisabledByUser
+            Self::Simulated { .. }
+                | Self::ExternalReplay { .. }
+                | Self::ModReplay { .. }
+                | Self::ModCfgOnly { .. }
+                | Self::Replay { .. }
+                | Self::DisabledByUser
         )
     }
     pub(super) fn mode_label_key(&self) -> &'static str {
         match self {
-            Self::Simulated { .. } => "modeSimulated",
+            Self::Simulated { external: true, .. } => "modeExternalPack",
+            Self::Simulated { external: false, .. } => "modeSimulated",
+            Self::ExternalReplay { .. } => "modeExternalPack",
+            Self::ModReplay { with_cfg: true, .. } => "modeModReplayCfg",
+            Self::ModReplay { with_cfg: false, .. } => "modeModReplay",
+            Self::ModCfgOnly { .. } => "modeModCfg",
             Self::Replay { .. } => "modePreset",
             Self::DisabledByUser => "modeNativeDisabled",
             Self::NativeMatched => "modeNative",
@@ -47,6 +70,168 @@ impl AutoInitPlan {
         }
     }
 }
+
+pub(super) fn filter_steps_for_catalog(steps: &[J], catalog: &[J]) -> Vec<J> {
+    if catalog.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut kept_invoke = false;
+    for step in steps {
+        if step.get("advanceFrames").is_some() {
+            if out.last().is_none_or(|prev: &J| prev.get("advanceFrames").is_none()) {
+                out.push(step.clone());
+            }
+            continue;
+        }
+        let Some(name) = step["invoke"].as_str() else {
+            continue;
+        };
+        let Some(def) = catalog.iter().find(|f| f["name"].as_str() == Some(name)) else {
+            continue;
+        };
+        let argc = step["args"].as_array().map_or(0, Vec::len);
+        let ok = match def.get("params").and_then(J::as_array) {
+            Some(params) if !params.is_empty() => presets::accepts(params, argc),
+            _ => def["typed"] != true || def["rest"] == true || argc == 0,
+        };
+        if ok {
+            out.push(step.clone());
+            kept_invoke = true;
+        }
+    }
+    if !kept_invoke {
+        return Vec::new();
+    }
+    while out.last().is_some_and(|s| s.get("advanceFrames").is_some()) {
+        out.pop();
+    }
+    out.truncate(256);
+    out
+}
+
+pub(super) fn build_mod_cfg_steps(entries: &[(String, String)], catalog: &[J]) -> Vec<J> {
+    if entries.is_empty() || catalog.is_empty() {
+        return Vec::new();
+    }
+    let has_loader = catalog
+        .iter()
+        .any(|f| f["name"].as_str() == Some("loadModConfiguration"));
+    if !has_loader {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .take(128)
+        .map(|(k, v)| json!({"invoke": "loadModConfiguration", "args": [k, v]}))
+        .collect()
+}
+
+fn prepend_steps(prefix: &[J], body: &[J]) -> Vec<J> {
+    if prefix.is_empty() {
+        return body.to_vec();
+    }
+    let mut out = Vec::with_capacity((prefix.len() + body.len() + 1).min(256));
+    if body.first().is_some_and(|s| s.get("advanceFrames").is_some()) {
+        out.push(body[0].clone());
+        out.extend(prefix.iter().cloned());
+        out.extend(body[1..].iter().cloned());
+    } else {
+        out.push(json!({"advanceFrames": 2}));
+        out.extend(prefix.iter().cloned());
+        out.extend(body.iter().cloned());
+    }
+    out.truncate(256);
+    out
+}
+
+pub(super) fn resolve_auto_init_full(
+    audit: Option<&J>,
+    swf_stem: &str,
+    simulate_enabled: bool,
+    table: &J,
+    external_pack: Option<&trovepal_core::sim_pack::SimPack>,
+    catalog: &[J],
+    mod_cfg_entries: &[(String, String)],
+) -> AutoInitPlan {
+    let cfg_steps = build_mod_cfg_steps(mod_cfg_entries, catalog);
+    let stem = swf_stem.to_ascii_lowercase();
+    let has_external = external_pack.is_some_and(|p| p.scenes.contains_key(&stem));
+    let has_builtin_hash = audit
+        .and_then(|a| a["name"].as_str())
+        .is_some_and(|n| table["scenes"].get(n).is_some());
+    let has_builtin_stem = table["scenes"].get(&stem).is_some();
+
+    if !simulate_enabled {
+        return if has_external || has_builtin_hash || has_builtin_stem {
+            AutoInitPlan::DisabledByUser
+        } else if audit.is_some() {
+            AutoInitPlan::NativeMatched
+        } else {
+            AutoInitPlan::NativeUnmatched
+        };
+    }
+
+    // 1. External real-parameter simulation pack (validated against live catalog).
+    if let Some(scene) = external_pack.and_then(|p| p.scenes.get(&stem)) {
+        let filtered = filter_steps_for_catalog(&scene.steps, catalog);
+        if !filtered.is_empty() {
+            let steps = prepend_steps(&cfg_steps, &filtered);
+            let vanilla_sim = audit.is_some_and(|a| a["simulated"] == true);
+            return if vanilla_sim {
+                AutoInitPlan::Simulated {
+                    steps,
+                    external: true,
+                }
+            } else {
+                AutoInitPlan::ExternalReplay {
+                    steps,
+                    host_rules: scene.host_rules.clone(),
+                }
+            };
+        }
+    }
+
+    // 2. Exact byte-hash verified vanilla auto-init policy.
+    if let Some(audit) = audit {
+        let plan = resolve_auto_init(Some(audit), true, table);
+        if !matches!(plan, AutoInitPlan::NativeMatched | AutoInitPlan::NativeUnmatched) {
+            return plan;
+        }
+    }
+
+    // 3. Modded SWF fallback: reuse built-in stem steps ONLY via catalog signature check,
+    //    never enabling host_scene.rs bytecode patching.
+    if audit.is_none() {
+        if let Some(entry) = table["scenes"].get(&stem) {
+            if let Some(raw_steps) = entry.get("steps").and_then(J::as_array) {
+                if raw_steps.len() <= 256 && raw_steps.iter().all(valid_step) {
+                    let filtered = filter_steps_for_catalog(raw_steps, catalog);
+                    if !filtered.is_empty() {
+                        let with_cfg = !cfg_steps.is_empty();
+                        let steps = prepend_steps(&cfg_steps, &filtered);
+                        return AutoInitPlan::ModReplay { steps, with_cfg };
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. ModCfg only (when SWF registers loadModConfiguration).
+    if !cfg_steps.is_empty() {
+        let mut steps = vec![json!({"advanceFrames": 2})];
+        steps.extend(cfg_steps);
+        steps.truncate(256);
+        return AutoInitPlan::ModCfgOnly { steps };
+    }
+
+    if audit.is_some() {
+        AutoInitPlan::NativeMatched
+    } else {
+        AutoInitPlan::NativeUnmatched
+    }
+}
+
 pub(super) fn resolve_auto_init(
     audit: Option<&J>,
     simulate_enabled: bool,
@@ -79,7 +264,10 @@ pub(super) fn resolve_auto_init(
     };
     let want_sim = entry["simulate"] == true && audit["simulated"] == true;
     if want_sim {
-        AutoInitPlan::Simulated { steps }
+        AutoInitPlan::Simulated {
+            steps,
+            external: false,
+        }
     } else if !steps.is_empty() {
         AutoInitPlan::Replay { steps }
     } else {
@@ -208,7 +396,7 @@ impl Inspector {
 }
 #[cfg(test)]
 mod tests {
-    use super::{resolve_auto_init, AutoInitPlan, ReplayOrigin};
+    use super::{resolve_auto_init, resolve_auto_init_full, AutoInitPlan, ReplayOrigin};
     use serde_json::json;
 
     #[test]
@@ -320,6 +508,80 @@ mod tests {
             resolve_auto_init(Some(find("dpsui")), true, &escalated),
             AutoInitPlan::NativeMatched
         );
+
+        // External pack + modded SWF + ModCfg resolution tests
+        let catalog = vec![
+            json!({"name": "loadModConfiguration", "params": [{"type":"String"},{"type":"String"}]}),
+            json!({"name": "SET_MESSAGE", "params": [{"type":"String"},{"type":"String"}]}),
+            json!({"name": "ADD_RESPONSE", "params": [{"type":"String"},{"type":"Boolean"}]}),
+            json!({"name": "SETUP_COMPLETE", "params": []}),
+        ];
+        let mut ext = trovepal_core::sim_pack::SimPack::empty("test");
+        ext.scenes.insert(
+            "messagedialog".into(),
+            trovepal_core::sim_pack::SimScene {
+                swf: "messagedialog.swf".into(),
+                captured_at: String::new(),
+                steps: vec![
+                    json!({"advanceFrames": 5}),
+                    json!({"invoke": "SET_MESSAGE", "args": ["Real msg", ""]}),
+                    json!({"invoke": "UNKNOWN_CB", "args": [1]}),
+                    json!({"invoke": "SETUP_COMPLETE", "args": []}),
+                ],
+                host_rules: vec![json!({"name": "GetLocale", "value": "zh-cn"})],
+            },
+        );
+        let cfg = vec![("list".to_string(), "a=1".to_string())];
+        let mod_ext = resolve_auto_init_full(
+            None,
+            "messagedialog",
+            true,
+            table,
+            Some(&ext),
+            &catalog,
+            &cfg,
+        );
+        assert!(!mod_ext.uses_simulation());
+        assert_eq!(mod_ext.mode_label_key(), "modeExternalPack");
+        assert!(mod_ext.steps().iter().any(|s| s["invoke"] == "loadModConfiguration"));
+        assert!(mod_ext.steps().iter().any(|s| s["invoke"] == "SET_MESSAGE"));
+        assert!(!mod_ext.steps().iter().any(|s| s["invoke"] == "UNKNOWN_CB"));
+        assert_eq!(mod_ext.host_rules().len(), 1);
+
+        let mod_fallback = resolve_auto_init_full(
+            None,
+            "messagedialog",
+            true,
+            table,
+            None,
+            &catalog,
+            &cfg,
+        );
+        assert!(!mod_fallback.uses_simulation());
+        assert_eq!(mod_fallback.mode_label_key(), "modeModReplayCfg");
+
+        let cfg_only = resolve_auto_init_full(
+            None,
+            "unknownmod",
+            true,
+            table,
+            None,
+            &catalog,
+            &cfg,
+        );
+        assert_eq!(cfg_only.mode_label_key(), "modeModCfg");
+        assert_eq!(cfg_only.steps().len(), 2);
+
+        let no_loader = resolve_auto_init_full(
+            None,
+            "unknownmod",
+            true,
+            table,
+            None,
+            &[json!({"name": "other", "params": []})],
+            &cfg,
+        );
+        assert_eq!(no_loader, AutoInitPlan::NativeUnmatched);
     }
     #[test]
     fn audit_packs_are_valid() {

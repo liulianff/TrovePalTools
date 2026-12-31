@@ -31,6 +31,7 @@ struct Session {
     commands: Receiver<J>,
     local_chat: bool,
     chat_echo: Option<String>,
+    mod_cfg_saved: std::collections::BTreeMap<String, String>,
     signatures: Vec<J>,
     rules: J,
     host_state: String,
@@ -101,6 +102,7 @@ pub fn start(bytes: &[u8]) {
         current: J::Null,
         local_chat: config["localChat"] == true,
         chat_echo: None,
+        mod_cfg_saved: Default::default(),
         session: 0,
         frame: 0,
         seq: 0,
@@ -171,6 +173,7 @@ pub fn reset(bytes: &[u8]) -> Option<Vec<u8>> {
         s.host_state = host_rules::INITIAL.into();
         s.frame = 0;
         s.chat_echo = None;
+        s.mod_cfg_saved.clear();
         s.warnings.clear();
         s.full = copy.is_some();
         s.args_hint = None;
@@ -391,6 +394,23 @@ pub unsafe fn respond(s: &State, player: P, r: P, name: &str, m: &Message) -> i3
                     with(|d| d.chat_echo = Some(text.to_owned()));
                 }
                 json!(message.is_some())
+            }
+            "UIComponent.OnSaveConfig" => {
+                source = "本地预览";
+                if let (Some(swf), Some(key), Some(val)) = (
+                    args.first().and_then(J::as_str),
+                    args.get(1).and_then(J::as_str),
+                    args.get(2).and_then(J::as_str),
+                ) {
+                    if val.len() <= 16384 {
+                        with(|d| {
+                            if d.mod_cfg_saved.len() < 256 {
+                                d.mod_cfg_saved.insert(format!("{swf}:{key}"), val.to_owned());
+                            }
+                        });
+                    }
+                }
+                json!(true)
             }
             // AS3 ignores the immediate result. Data arrives through the
             // ordered replay callbacks after returning from Iggy.

@@ -27,20 +27,29 @@ use transport::Connection;
 pub(super) struct Movie {
     scene: &'static str,
     rule_scene: String,
+    file_name: String,
+    swf_stem: String,
+    tmod_base: Option<String>,
     original: bool,
     audit: Option<&'static J>,
     size: (u32, u32),
     bytes: Arc<[u8]>,
 }
 impl Movie {
-    pub(super) fn from_bytes(name: &str, b: &[u8]) -> Option<Self> {
+    pub(super) fn from_bytes(name: &str, b: &[u8], tmod_base: Option<String>) -> Option<Self> {
         use iggy_preview::embedded::{eligible, identify};
         if !eligible(b) {
             return None;
         }
         // A filename only selects a preset. All movies use the same sandbox.
         let pinned = identify(b);
-        let scene = pinned.unwrap_or_else(|| match name.to_ascii_lowercase().as_str() {
+        let lower = name.to_ascii_lowercase();
+        let swf_stem = std::path::Path::new(&lower)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&lower)
+            .to_owned();
+        let scene = pinned.unwrap_or(match lower.as_str() {
             "chat.swf" => "chat",
             "gems.swf" => "gems",
             "compass.swf" => "compass",
@@ -55,6 +64,9 @@ impl Movie {
                 .and_then(|a| a["name"].as_str())
                 .unwrap_or_else(|| template_scene(name, scene))
                 .to_owned(),
+            file_name: name.to_owned(),
+            swf_stem,
+            tmod_base,
             audit,
             scene,
             original: pinned.is_some() || audit.is_some(),
@@ -108,6 +120,22 @@ fn build_replay(steps: VecDeque<J>, baseline: Vec<J>, origin: ReplayOrigin) -> R
         wait: 0,
     })
 }
+fn replay_failure_outcome(
+    origin: ReplayOrigin,
+    index: usize,
+    msg: &str,
+) -> (bool, bool, &'static str, String) {
+    if origin == ReplayOrigin::Auto {
+        (
+            true,
+            false,
+            "resume",
+            format!("{} · {msg}", t("swf.live.autoInitFailed")),
+        )
+    } else {
+        (false, false, "capture", format!("#{index} · {msg}"))
+    }
+}
 fn is_duplicate_ready(ready: bool, ready_session: u64, session: u64) -> bool {
     ready && ready_session == session
 }
@@ -146,6 +174,12 @@ pub(super) struct Inspector {
     ready_session: u64,
     debug_open: bool,
     status_is_ready: bool,
+    external_pack: Option<trovepal_core::sim_pack::SimPack>,
+    mod_cfg_entries: Vec<(String, String)>,
+    active_host_rules: Vec<J>,
+    sim_pack_url: Entity<InputState>,
+    sim_pack_anon: Entity<InputState>,
+    sim_pack_busy: bool,
     open_started: Instant,
     first_frame_ms: Option<u64>,
     init_done_ms: Option<u64>,
@@ -370,6 +404,21 @@ impl Inspector {
         // A full channel already represents a pending redraw. The mailbox holds
         // only the newest complete frame, even while the window is busy.
         let (wake, updates) = async_channel::bounded(1);
+        let external_pack = trovepal_core::sim_pack::load_installed().ok().flatten();
+        let mod_cfg_entries = movie
+            .tmod_base
+            .as_deref()
+            .and_then(|base| trovepal_core::sim_pack::load_tmod_cfg_for_swf(base, &movie.file_name))
+            .map(|(entries, _)| entries)
+            .unwrap_or_default();
+        let sim_pack_url = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(trovepal_core::sim_pack::load_sim_pack_url())
+                .placeholder(t("swf.live.simPackUrlHint"))
+        });
+        let sim_pack_anon = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(t("swf.live.simPackAnonHint"))
+        });
         let mut view = Self {
             wake,
             movie,
@@ -385,6 +434,12 @@ impl Inspector {
             ready_session: 0,
             debug_open: false,
             status_is_ready: false,
+            external_pack,
+            mod_cfg_entries,
+            active_host_rules: Vec::new(),
+            sim_pack_url,
+            sim_pack_anon,
+            sim_pack_busy: false,
             open_started: Instant::now(),
             first_frame_ms: None,
             init_done_ms: None,
@@ -621,11 +676,217 @@ impl Inspector {
         }
     }
     fn auto_init_plan(&self) -> compatibility::AutoInitPlan {
-        compatibility::resolve_auto_init(
+        compatibility::resolve_auto_init_full(
             self.movie.audit,
+            &self.movie.swf_stem,
             self.simulate_enabled,
             compatibility::auto_init_table(),
+            self.external_pack.as_ref(),
+            &self.catalog,
+            &self.mod_cfg_entries,
         )
+    }
+    fn merged_rules(&self) -> Vec<J> {
+        let mut rules = self.host.applied.clone();
+        for row in &self.active_host_rules {
+            if iggy_preview::host_rules::valid(row)
+                && !rules.contains(row)
+                && iggy_preview::host_rules::valid_list(
+                    &[rules.as_slice(), std::slice::from_ref(row)].concat(),
+                )
+            {
+                rules.push(row.clone());
+            }
+        }
+        rules
+    }
+    fn anon_names(&self, cx: &App) -> Vec<String> {
+        self.sim_pack_anon
+            .read(cx)
+            .value()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+    fn build_recorder_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sim_pack_busy {
+            return;
+        }
+        let Some(game_dir) = self.dir.clone() else {
+            self.fail(t("swf.live.genRecorderNoGame"));
+            cx.notify();
+            return;
+        };
+        let start = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let save = cx.prompt_for_new_path(&start, Some("TrovePalParamRecorder.tmod"));
+        cx.spawn_in(w, async move |this, cx| {
+            let Ok(Ok(Some(out_path))) = save.await else {
+                return;
+            };
+            this.update(cx, |v, cx| {
+                v.sim_pack_busy = true;
+                v.error = false;
+                v.status_is_ready = false;
+                v.status = t("swf.live.genRecorderBusy");
+                cx.notify();
+            })
+            .ok();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    super::recorder_build::build_recorder_tmod(
+                        &game_dir,
+                        &out_path,
+                        None,
+                        "TrovePalParamRecorder",
+                        "TrovePalTools",
+                        false,
+                    )
+                })
+                .await;
+            this.update(cx, |v, cx| {
+                v.sim_pack_busy = false;
+                match res {
+                    Ok(summary) => {
+                        v.error = false;
+                        v.status = tf(
+                            "swf.live.genRecorderDone",
+                            &[summary.instrumented.to_string(), summary.skipped.to_string()],
+                        );
+                    }
+                    Err(e) => v.fail(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+    fn export_sim_pack_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(mut pack) = self.external_pack.clone() else {
+            return;
+        };
+        let anon = self.anon_names(cx);
+        trovepal_core::sim_pack::anonymize_sim_pack(&mut pack, &anon);
+        let start = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let save = cx.prompt_for_new_path(&start, Some("swf-sim-pack.json"));
+        let count = pack.scenes.len();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(out_path))) = save.await else {
+                return;
+            };
+            let res = serde_json::to_vec_pretty(&pack)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| super::recorder_build::write_atomic(&out_path, &bytes));
+            this.update(cx, |v, cx| {
+                match res {
+                    Ok(()) => {
+                        v.error = false;
+                        v.status_is_ready = false;
+                        v.status = tf("swf.live.simPackExported", &[count.to_string()]);
+                    }
+                    Err(e) => v.fail(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+    fn import_sim_pack_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let anon = self.anon_names(cx);
+        let open = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("swf.live.simPackImport").into()),
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = open.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let is_cfg = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
+                    if is_cfg {
+                        let incoming = trovepal_core::sim_pack::parse_recorder_cfg(&path, &anon)?;
+                        let base = trovepal_core::sim_pack::load_installed().ok().flatten();
+                        let merged = trovepal_core::sim_pack::merge_sim_packs(base, incoming);
+                        let raw = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
+                        trovepal_core::sim_pack::install_from_str(&raw)
+                    } else {
+                        trovepal_core::sim_pack::install_from_file(&path)
+                    }
+                })
+                .await;
+            this.update_in(cx, |v, w, cx| {
+                match res {
+                    Ok(pack) => {
+                        let count = pack.scenes.len();
+                        v.external_pack = Some(pack);
+                        v.reload_with(ReloadMode::Current, w, cx);
+                        v.status = tf("swf.live.simPackImported", &[count.to_string()]);
+                    }
+                    Err(e) => v.fail(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+    fn download_sim_pack(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sim_pack_busy {
+            return;
+        }
+        let url = self.sim_pack_url.read(cx).value().trim().to_owned();
+        if let Err(e) = trovepal_core::sim_pack::save_sim_pack_url(&url) {
+            self.fail(e);
+            cx.notify();
+            return;
+        }
+        if url.is_empty() {
+            self.fail(t("swf.live.simPackUrlHint"));
+            cx.notify();
+            return;
+        }
+        self.sim_pack_busy = true;
+        self.status_is_ready = false;
+        self.status = t("swf.live.simPackDownloading");
+        cx.notify();
+        cx.spawn_in(w, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { trovepal_core::sim_pack::download_and_install(&url) })
+                .await;
+            this.update_in(cx, |v, w, cx| {
+                v.sim_pack_busy = false;
+                match res {
+                    Ok(pack) => {
+                        let count = pack.scenes.len();
+                        v.external_pack = Some(pack);
+                        v.reload_with(ReloadMode::Current, w, cx);
+                        v.status = tf("swf.live.simPackImported", &[count.to_string()]);
+                    }
+                    Err(e) => v.fail(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
     fn ready_status(&self) -> String {
         let mode = label(self.auto_init_plan().mode_label_key());
@@ -682,14 +943,12 @@ impl Inspector {
         self.status_is_ready = false;
         self.pending = None;
         self.status = if let Some(replay) = self.replay.take() {
-            if replay.origin == ReplayOrigin::Auto {
-                self.auto_failed = true;
-                self.send(json!({"op":"resume"}));
-                format!("{} · {msg}", t("swf.live.autoInitFailed"))
-            } else {
-                self.send(json!({"op":"capture"}));
-                format!("#{} · {}", replay.index, msg)
-            }
+            let (auto_failed, is_ready, op, status) =
+                replay_failure_outcome(replay.origin, replay.index, &msg);
+            self.auto_failed = self.auto_failed || auto_failed;
+            self.status_is_ready = is_ready;
+            self.send(json!({"op": op}));
+            status
         } else {
             msg
         };
@@ -822,6 +1081,7 @@ impl Inspector {
         let simulate = match mode {
             ReloadMode::Current => {
                 let plan = self.auto_init_plan();
+                self.active_host_rules = plan.host_rules().to_vec();
                 let steps: VecDeque<J> = plan.steps().iter().cloned().collect();
                 if steps.is_empty() {
                     self.replay = None;
@@ -838,10 +1098,12 @@ impl Inspector {
                 plan.uses_simulation()
             }
             ReloadMode::Native => {
+                self.active_host_rules.clear();
                 self.replay = None;
                 false
             }
             ReloadMode::ManualReplay => {
+                self.active_host_rules.clear();
                 let Ok(steps) = serde_json::from_str::<VecDeque<J>>(&self.plan.read(cx).value())
                 else {
                     return self.fail(t("swf.live.invalid"));
@@ -879,7 +1141,7 @@ impl Inspector {
         let events = self.shared_events.lock().unwrap().clone();
         self.send(json!({
             "op":"reload",
-            "rules":self.host.applied,
+            "rules":self.merged_rules(),
             "full":self.full,
             "simulate":simulate,
             "scene":self.movie.rule_scene,
@@ -957,6 +1219,7 @@ impl Inspector {
                 if !self.auto_attempted {
                     self.auto_attempted = true;
                     let plan = self.auto_init_plan();
+                    self.active_host_rules = plan.host_rules().to_vec();
                     want_sim = plan.uses_simulation();
                     let steps: VecDeque<J> = plan.steps().iter().cloned().collect();
                     if !steps.is_empty() {
@@ -977,7 +1240,7 @@ impl Inspector {
                 let events = self.shared_events.lock().unwrap().clone();
                 self.send(json!({
                     "op":"configure",
-                    "rules":self.host.applied,
+                    "rules":self.merged_rules(),
                     "full":self.full,
                     "simulate":want_sim,
                     "localChat":self.movie.scene=="chat",
@@ -2235,10 +2498,141 @@ impl Render for Inspector {
                 let show_world = self.simulated_scene() || has_rules || self.world_inputs.is_some()
                     || self.shared_world.lock().unwrap().is_object();
                 let editing_rules = self.rules_editor.clone();
+                let pack_status = if let Some(pack) = &self.external_pack {
+                    tf("swf.live.simPackLoaded", &[pack.scenes.len().to_string()])
+                } else {
+                    t("swf.live.simPackEmpty")
+                };
+                let mod_cfg_badge = self
+                    .movie
+                    .tmod_base
+                    .as_ref()
+                    .filter(|_| !self.mod_cfg_entries.is_empty())
+                    .map(|base| {
+                        tf(
+                            "swf.live.simPackModCfg",
+                            &[base.clone(), self.mod_cfg_entries.len().to_string()],
+                        )
+                    });
+                let has_pack = self.external_pack.is_some();
+                let pack_busy = busy || self.sim_pack_busy;
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .gap_1()
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .gap_1()
+                            .p_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(div().text_color(p.ink2).child(pack_status))
+                                    .when_some(mod_cfg_badge, |el, badge| {
+                                        el.child(div().text_color(p.accent_text).child(badge))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        button("import-sim-pack")
+                                            .small()
+                                            .disabled(pack_busy)
+                                            .label(t("swf.live.simPackImport"))
+                                            .render(&p)
+                                            .on_click(cx.listener(|v, _, w, cx| {
+                                                v.import_sim_pack_dialog(w, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(rems(8.))
+                                            .child(Input::new(&self.sim_pack_url).small()),
+                                    )
+                                    .child(
+                                        button("download-sim-pack")
+                                            .small()
+                                            .disabled(pack_busy)
+                                            .label(t(if self.sim_pack_busy {
+                                                "swf.live.simPackDownloading"
+                                            } else {
+                                                "swf.live.simPackDownload"
+                                            }))
+                                            .render(&p)
+                                            .on_click(cx.listener(|v, _, w, cx| {
+                                                v.download_sim_pack(w, cx);
+                                            })),
+                                    )
+                                    .when(has_pack, |el| {
+                                        el.child(
+                                            button("clear-sim-pack")
+                                                .small()
+                                                .disabled(pack_busy)
+                                                .label(t("swf.live.simPackClear"))
+                                                .render(&p)
+                                                .on_click(cx.listener(|v, _, w, cx| {
+                                                    match trovepal_core::sim_pack::remove_installed() {
+                                                        Ok(()) => {
+                                                            v.external_pack = None;
+                                                            v.reload_with(ReloadMode::Current, w, cx);
+                                                            v.status = t("swf.live.simPackCleared");
+                                                        }
+                                                        Err(e) => v.fail(e),
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        button("build-recorder-mod")
+                                            .small()
+                                            .disabled(pack_busy)
+                                            .label(t(if self.sim_pack_busy {
+                                                "swf.live.genRecorderBusy"
+                                            } else {
+                                                "swf.live.genRecorderMod"
+                                            }))
+                                            .render(&p)
+                                            .on_click(cx.listener(|v, _, w, cx| {
+                                                v.build_recorder_dialog(w, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(rems(8.))
+                                            .child(Input::new(&self.sim_pack_anon).small()),
+                                    )
+                                    .when(has_pack, |el| {
+                                        el.child(
+                                            button("export-sim-pack")
+                                                .small()
+                                                .disabled(pack_busy)
+                                                .label(t("swf.live.simPackExport"))
+                                                .render(&p)
+                                                .on_click(cx.listener(|v, _, _, cx| {
+                                                    v.export_sim_pack_dialog(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
                     .child(div().text_color(p.ink3).child(self.replay_help()))
                     .child(
                         div()
@@ -2785,6 +3179,24 @@ mod value_tests {
         assert_eq!(rules[0]["scene"], "chat");
         assert_eq!(rules[1]["calls"][1]["name"], "setDpsText");
         assert!(super::insert_template("[", "dpsui").is_err());
+    }
+
+    #[test]
+    fn replay_failure_outcome_restores_input_on_auto_and_captures_on_manual() {
+        use super::{replay_failure_outcome, ReplayOrigin};
+        let (auto_failed, is_ready, op, status) =
+            replay_failure_outcome(ReplayOrigin::Auto, 3, "boom");
+        assert!(auto_failed);
+        assert!(!is_ready);
+        assert_eq!(op, "resume");
+        assert!(status.contains("boom"));
+
+        let (auto_failed, is_ready, op, status) =
+            replay_failure_outcome(ReplayOrigin::Manual, 3, "boom");
+        assert!(!auto_failed);
+        assert!(!is_ready);
+        assert_eq!(op, "capture");
+        assert_eq!(status, "#3 · boom");
     }
 
     #[test]
