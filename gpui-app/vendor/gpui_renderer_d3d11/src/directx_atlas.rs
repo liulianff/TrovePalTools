@@ -2,7 +2,8 @@ use etagere::AtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
     Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
     },
     Dxgi::Common::{
@@ -144,7 +145,10 @@ impl AtlasBackend for DirectXAtlasTextures {
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        if let Err(err) = texture.upload(&self.device_context, tile.bounds, bytes) {
+            self.remove(tile);
+            return Err(err);
+        }
         Ok(tile)
     }
 
@@ -256,9 +260,17 @@ impl DirectXAtlasTextures {
                 Count: 1,
                 Quality: 0,
             },
-            Usage: D3D11_USAGE_DEFAULT,
+            Usage: if dedicated && is_image {
+                D3D11_USAGE_DYNAMIC
+            } else {
+                D3D11_USAGE_DEFAULT
+            },
             BindFlags: bind_flag.0 as u32,
-            CPUAccessFlags: 0,
+            CPUAccessFlags: if dedicated && is_image {
+                D3D11_CPU_ACCESS_WRITE.0 as u32
+            } else {
+                0
+            },
             MiscFlags: 0,
         };
         let mut texture: Option<ID3D11Texture2D> = None;
@@ -344,26 +356,40 @@ impl DirectXAtlasTexture {
         device_context: &ID3D11DeviceContext,
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
-    ) {
-        // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
-        // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
-        // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
-        // out instead. This is a first-insert path rather than a per-frame one, so the check is
-        // effectively free.
+    ) -> anyhow::Result<()> {
         let row_bytes = bounds.size.width.to_bytes(self.bytes_per_pixel as u8) as usize;
-        let expected = row_bytes * bounds.size.height.0.max(0) as usize;
-        if bytes.len() < expected {
-            log::error!(
-                "DirectXAtlasTexture::upload: source slice is {} bytes but the {}x{} region \
-                 requires {} bytes; skipping upload to avoid a driver over-read",
-                bytes.len(),
-                bounds.size.width.0,
-                bounds.size.height.0,
-                expected,
-            );
-            return;
-        }
+        let rows = bounds.size.height.0 as usize;
+        // Atlas dimensions are bounded by MAX_ATLAS_SIZE. Check the source
+        // before either upload path reads any bytes.
+        anyhow::ensure!(bytes.len() >= row_bytes * rows, "short atlas pixel buffer");
         unsafe {
+            // A dedicated image occupies the entire texture. WRITE_DISCARD
+            // would invalidate neighbouring tiles in a packed atlas.
+            if self.dedicated && self.is_image {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                device_context.Map(
+                    &self.texture,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )?;
+                let stride = mapped.RowPitch as usize;
+                if stride < row_bytes || mapped.pData.is_null() {
+                    device_context.Unmap(&self.texture, 0);
+                    anyhow::bail!("invalid D3D11 image mapping");
+                }
+                // Rows can be padded by the driver. Do not read write-combined memory.
+                for y in 0..rows {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr().add(y * row_bytes),
+                        mapped.pData.cast::<u8>().add(y * stride),
+                        row_bytes,
+                    );
+                }
+                device_context.Unmap(&self.texture, 0);
+                return Ok(());
+            }
             device_context.UpdateSubresource(
                 &self.texture,
                 0,
@@ -380,6 +406,7 @@ impl DirectXAtlasTexture {
                 0,
             );
         }
+        Ok(())
     }
 
     fn decrement_ref_count(&mut self) {
@@ -450,6 +477,70 @@ mod tests {
             })
             .expect("allocation should succeed")
             .expect("callback returns Some")
+    }
+
+    #[test]
+    fn dedicated_image_rejects_short_input_and_preserves_padded_rows() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let key = make_image_key(1);
+        let size = Size {
+            width: DevicePixels(513),
+            height: DevicePixels(7),
+        };
+        let pitch = 513 * 4;
+        let data: Vec<u8> = (0..pitch * 7).map(|i| (i % 251) as u8).collect();
+        let short = &data[..data.len() - 1];
+        assert!(
+            atlas
+                .get_or_insert_with(key.clone(), &mut || {
+                    Ok(Some((size, Cow::Borrowed(short))))
+                })
+                .is_err()
+        );
+        let tile = atlas
+            .get_or_insert_with(key.clone(), &mut || Ok(Some((size, Cow::Borrowed(&data)))))
+            .unwrap()
+            .unwrap();
+        let state = atlas.state.lock();
+        let backend = &state.backend;
+        let image = backend.texture(tile.texture_id).unwrap();
+        let ctx = &backend.device_context;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            image.texture.GetDesc(&mut desc);
+            assert_eq!(desc.Usage, D3D11_USAGE_DYNAMIC);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            backend
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .unwrap();
+            let staging = staging.unwrap();
+            ctx.CopyResource(&staging, &image.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            assert!(mapped.RowPitch as usize >= pitch);
+            for (row, expected) in data.chunks_exact(pitch).enumerate() {
+                let ptr = mapped
+                    .pData
+                    .cast::<u8>()
+                    .add(row * mapped.RowPitch as usize);
+                assert_eq!(std::slice::from_raw_parts(ptr, pitch), expected);
+            }
+            ctx.Unmap(&staging, 0);
+        }
+        drop(state);
+        atlas.remove(&key);
+        assert_eq!(atlas.texture_bytes(tile.texture_id), 0);
     }
 
     #[test]

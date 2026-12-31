@@ -63,7 +63,9 @@ def main():
     output = Path(tempfile.mkdtemp(prefix="swf-test-", dir=APP / "target"))
     print(output, flush=True)
     subprocess.run(
-        ["cargo", "test", "--locked", "-p", "trovepal-swf", "--", "--include-ignored"],
+        # AIR writeback fixtures share an application ID; avoid concurrent ADL instances.
+        ["cargo", "test", "--locked", "-p", "trovepal-swf", "--",
+         "--include-ignored", "--test-threads=1"],
         cwd=APP, env=dict(os.environ, SWF_OUT=str(output), SWF_FIXTURES=str(ui)), check=True,
     )
     for movie in MOVIES:

@@ -1,0 +1,41 @@
+[package]
+name = "iggy-preview"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "iggy-preview"
+path = "standalone.rs"
+
+[lib]
+path = "game.rs"
+
+[features]
+default = ["live"]
+embedded = ["live", "dep:sha2", "dep:flate2", "dep:regex","dep:png"]
+live = ["dep:windows-sys","dep:serde_json","dep:swfdec-abc","dep:swfdec-core"]
+
+[dependencies]
+png = {version="0.18.1", optional=true}
+windows-sys = { version = "0.61.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Media",
+] }
+serde_json = { version = "1", optional = true }
+swfdec-abc = { path = "../../third_party/trove-swfdec/crates/swfdec-abc", optional=true }
+swfdec-core = { path = "../../third_party/trove-swfdec/crates/swfdec-core", optional=true }
+sha2 = {version="0.10", optional=true}
+flate2 = {version="1", optional=true}
+regex = {version="1", optional=true}

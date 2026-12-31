@@ -30,6 +30,11 @@ strip = true
 [profile.dev]
 incremental = true
 
+# The embedded Iggy worker shares the desktop profile. Its per-pixel CPU
+# renderer must finish within the 33 ms frame budget even in a dev build.
+[profile.dev.package.iggy-preview]
+opt-level = 3
+
 # 迭代/测量用：保留 release 的优化与 GUI 子系统，但把 full LTO 换成 thin，
 # codegen-units 放开。memory 读数与正式 release 基本一致，构建从 30+ 分钟降到几分钟。
 [profile.fast]

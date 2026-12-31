@@ -70,6 +70,14 @@ impl Render for Fatal {
 }
 
 fn main() {
+    #[cfg(feature="swf")]
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--iggy-worker")){
+        if let Err(error)=iggy_preview::embedded::run(){
+            println!("@@{}",serde_json::json!({"event":"error","error":error.to_string()}));
+            std::process::exit(1);
+        }
+        return;
+    }
     // hosts 加速辅助进程：UAC 拉起后只写/删 hosts，不进入 GUI
     if let Some(action) = trovepal_core::hosts::parse_helper_args() {
         trovepal_core::hosts::run_helper(action);
@@ -120,8 +128,10 @@ fn main() {
         std::env::set_var("TROVEPAL_START", "feedback");
     }
     // 注册 trovepal:// 协议（失败不影响启动）
-    if let Err(e) = trovepal_core::nav::register_protocol() {
-        trovepal_core::diag::warn("nav", format!("register_protocol failed: {e}"));
+    if !cfg!(debug_assertions) || !argv.iter().any(|arg|arg=="--swf-file") {
+        if let Err(e) = trovepal_core::nav::register_protocol() {
+            trovepal_core::diag::warn("nav", format!("register_protocol failed: {e}"));
+        }
     }
 
     gpui_kit::application()

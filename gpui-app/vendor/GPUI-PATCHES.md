@@ -15,6 +15,7 @@
 | gpui/src/elements/animation.rs | 最终帧到达后撤销仍在等待的定时任务。保留原时长、缓动、限帧和减少动态效果设置。 |
 | gpui/src/scene.rs | 按绘制顺序和图元类型选出两个最小键，保留原有批次边界与相同深度时的顺序。 |
 | gpui/src/text_system/line_layout.rs | 复用范围内没有单行或换行布局时提前返回。 |
+| gpui_renderer_d3d11/src/directx_atlas.rs | 整张独占纹理的图像使用动态纹理和 WRITE_DISCARD，按 RowPitch 逐行复制。共享图集及字形仍走 UpdateSubresource。上传失败回收槽位，避免缓存未初始化图像。 |
 | gpui_renderer_d3d11/src/directx_renderer.rs | 每帧独立记录上次深度区间，每类精灵只复用最近一次纹理视图。帧间不持有额外引用，设备恢复和图集回收沿用原逻辑。 |
 
 ## 升级与验证

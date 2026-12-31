@@ -1,0 +1,789 @@
+{
+  "chat": {
+    "version": 1,
+    "name": "chat",
+    "functions": {
+      "addItemToContextMenu": {
+        "params": [
+          "String"
+        ],
+        "returns": "void",
+        "labels": [
+          "@text"
+        ]
+      },
+      "addMessage": {
+        "params": [
+          "uint",
+          "String",
+          "String",
+          "String",
+          "uint",
+          "uint",
+          "Boolean",
+          "Boolean",
+          "Boolean"
+        ],
+        "returns": "void",
+        "labels": [
+          "@tabId",
+          "@channel",
+          "@sender",
+          "@body",
+          "@textColor",
+          "@userColor",
+          "@sentByMe",
+          "@author",
+          "@broadcast"
+        ],
+        "title": "@message",
+        "help": [
+          "",
+          "",
+          "@hintSender",
+          "@hintMessage",
+          "@hintColor",
+          "@hintColor",
+          "",
+          "",
+          ""
+        ],
+        "example": [
+          0,
+          "Local",
+          "Preview",
+          "Hello Trove",
+          16777215,
+          16763955,
+          false,
+          true,
+          false
+        ]
+      },
+      "addSelectableChannel": {
+        "params": [
+          "String",
+          "uint"
+        ],
+        "returns": "void",
+        "labels": [
+          "@channel"
+        ]
+      },
+      "addTab": {
+        "params": [
+          "String"
+        ],
+        "returns": "int",
+        "labels": [
+          "@tabName"
+        ],
+        "title": "@addTab",
+        "example": [
+          "General"
+        ]
+      },
+      "getInput": {
+        "params": [],
+        "returns": "String",
+        "title": "@readInput"
+      },
+      "onAdjustScrollPos": {
+        "params": [
+          "Number"
+        ],
+        "returns": "void",
+        "labels": [
+          "@scroll"
+        ]
+      },
+      "onSetActive": {
+        "params": [
+          "Boolean"
+        ],
+        "returns": "void",
+        "labels": [
+          "@active"
+        ],
+        "title": "@openChat",
+        "example": [
+          true
+        ]
+      },
+      "removeTab": {
+        "params": [
+          "uint"
+        ],
+        "returns": "void",
+        "labels": [
+          "@tabId"
+        ]
+      },
+      "renameTab": {
+        "params": [
+          "uint",
+          "String"
+        ],
+        "returns": "void",
+        "labels": [
+          "@tabId",
+          "@newName"
+        ]
+      },
+      "setDefaultChannel": {
+        "params": [
+          "String",
+          "uint"
+        ],
+        "returns": "void",
+        "labels": [
+          "@channel"
+        ]
+      },
+      "setDisplayTimeStamp": {
+        "params": [
+          "Boolean"
+        ],
+        "returns": "void",
+        "labels": [
+          "@stamp"
+        ]
+      },
+      "setInput": {
+        "params": [
+          "String"
+        ],
+        "returns": "void",
+        "labels": [
+          "@text"
+        ],
+        "title": "@writeInput",
+        "help": [
+          "@hintInput"
+        ],
+        "example": [
+          "你好 Trove"
+        ]
+      },
+      "setSectorText": {
+        "params": [
+          "int",
+          "String"
+        ],
+        "returns": "void",
+        "labels": [
+          "@sector",
+          "@text"
+        ]
+      }
+    },
+    "groups": [
+      {
+        "fields": [
+          {
+            "id": "local",
+            "label": "@local",
+            "value": "",
+            "type": "String",
+            "placeholder": "@sendPh",
+            "maxBytes": 4096,
+            "originalUtf16": 256
+          }
+        ],
+        "actions": [
+          {
+            "label": "@sendText",
+            "steps": [
+              {
+                "invoke": "addTab",
+                "args": [
+                  "General"
+                ],
+                "when": "noTab",
+                "optional": true
+              },
+              {
+                "invoke": "onSetActive",
+                "args": [
+                  true
+                ],
+                "when": "inactive"
+              },
+              {
+                "invoke": "setInput",
+                "args": [
+                  {
+                    "field": "local"
+                  }
+                ]
+              },
+              {
+                "invoke": "getInput",
+                "args": [],
+                "expect": {
+                  "field": "local"
+                }
+              }
+            ],
+            "required": [
+              "local"
+            ],
+            "enterCallback": "OnExecute"
+          },
+          {
+            "label": "@writeInput",
+            "steps": [
+              {
+                "invoke": "addTab",
+                "args": [
+                  "General"
+                ],
+                "when": "noTab",
+                "optional": true
+              },
+              {
+                "invoke": "onSetActive",
+                "args": [
+                  true
+                ],
+                "when": "inactive"
+              },
+              {
+                "invoke": "setInput",
+                "args": [
+                  {
+                    "field": "local"
+                  }
+                ]
+              },
+              {
+                "invoke": "getInput",
+                "args": [],
+                "expect": {
+                  "field": "local"
+                }
+              }
+            ]
+          },
+          {
+            "label": "@readInput",
+            "steps": [
+              {
+                "invoke": "getInput",
+                "args": [],
+                "fill": "local"
+              }
+            ]
+          }
+        ],
+        "hint": "@echoHint"
+      },
+      {
+        "fields": [
+          {
+            "id": "channel",
+            "label": "@channel",
+            "value": "Local",
+            "type": "String"
+          },
+          {
+            "id": "sender",
+            "label": "@sender",
+            "value": "Preview",
+            "type": "String"
+          }
+        ],
+        "actions": [
+          {
+            "label": "@insertMessage",
+            "steps": [
+              {
+                "invoke": "addTab",
+                "args": [
+                  "General"
+                ],
+                "when": "noTab",
+                "optional": true
+              },
+              {
+                "invoke": "addMessage",
+                "args": [
+                  0,
+                  {
+                    "field": "channel"
+                  },
+                  {
+                    "field": "sender"
+                  },
+                  {
+                    "field": "local"
+                  },
+                  16777215,
+                  16763955,
+                  false,
+                  true,
+                  false
+                ]
+              }
+            ],
+            "required": [
+              "local"
+            ]
+          }
+        ],
+        "hint": "@insertHint"
+      }
+    ]
+  },
+  "gems": {
+    "version": 1,
+    "name": "gems",
+    "functions": {
+      "addIngredient": {
+        "params": [
+          "String",
+          "String",
+          "String",
+          "Number",
+          "Number"
+        ],
+        "returns": "*",
+        "labels": [
+          "@texture",
+          "@item",
+          "@desc",
+          "@have",
+          "@need"
+        ]
+      },
+      "addStat": {
+        "params": [
+          "String",
+          "String",
+          "Boolean",
+          "Boolean"
+        ],
+        "returns": "void",
+        "labels": [
+          "@attribute",
+          "@display",
+          "@animate",
+          "@single"
+        ],
+        "title": "@stat",
+        "help": [
+          "@hintAttr",
+          "@hintDisplay",
+          "",
+          ""
+        ],
+        "example": [
+          "Critical Damage",
+          "32%",
+          false,
+          false
+        ]
+      },
+      "getCurrentSlotId": {
+        "params": [],
+        "returns": "int",
+        "title": "@slot"
+      },
+      "highlightSlot": {
+        "params": [
+          "Boolean"
+        ],
+        "returns": "void",
+        "labels": [
+          "@accent"
+        ]
+      },
+      "moveGemToSlot": {
+        "params": [
+          "String",
+          "int",
+          "int",
+          "int"
+        ],
+        "returns": "void",
+        "labels": [
+          "",
+          "",
+          "",
+          "@slotId"
+        ]
+      },
+      "moveSelection": {
+        "params": [
+          "int",
+          "int"
+        ],
+        "returns": "void",
+        "title": "@move",
+        "example": [
+          1,
+          0
+        ]
+      },
+      "selectInsurance": {
+        "params": [
+          "int"
+        ],
+        "returns": "void",
+        "labels": [
+          "@insurance"
+        ]
+      },
+      "setFuseState": {
+        "params": [
+          "Boolean",
+          "String",
+          "String",
+          "int",
+          "int",
+          "int",
+          "int",
+          "Boolean",
+          "String",
+          "int",
+          "Boolean",
+          "int"
+        ],
+        "returns": "void",
+        "labels": [
+          "@enabled",
+          "@buttonText",
+          "@chance",
+          "@level",
+          "@rank",
+          "@rarity",
+          "@quality",
+          "",
+          "@instructions",
+          "@resultId",
+          "@canUpgrade",
+          "@upgradeId"
+        ]
+      },
+      "setGemKarma": {
+        "params": [
+          "int",
+          "int"
+        ],
+        "returns": "void",
+        "labels": [
+          "@now",
+          "@maximum"
+        ],
+        "title": "@setGemKarma",
+        "help": [
+          "@hintCurrent",
+          "@hintTarget"
+        ],
+        "example": [
+          65
+        ]
+      },
+      "setInsuranceInfo": {
+        "params": [
+          "int",
+          "String",
+          "int",
+          "String",
+          "String",
+          "int"
+        ],
+        "returns": "*",
+        "labels": [
+          "@insurance",
+          "@texture",
+          "@count",
+          "@item",
+          "@desc",
+          "@upgradeId"
+        ]
+      }
+    },
+    "groups": [
+      {
+        "fields": [
+          {
+            "id": "now",
+            "label": "@now",
+            "value": "65",
+            "type": "int",
+            "min": 0,
+            "atMost": "maximum"
+          },
+          {
+            "id": "maximum",
+            "label": "@maximum",
+            "value": "100",
+            "type": "int",
+            "min": 1
+          }
+        ],
+        "actions": [
+          {
+            "label": "@setProgress",
+            "steps": [
+              {
+                "invoke": "setGemKarma",
+                "args": [
+                  {
+                    "field": "now"
+                  },
+                  {
+                    "field": "maximum"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "percent": true
+      },
+      {
+        "fields": [
+          {
+            "id": "attribute",
+            "label": "@attribute",
+            "value": "Critical Damage",
+            "type": "String"
+          },
+          {
+            "id": "display",
+            "label": "@display",
+            "value": "32%",
+            "type": "String"
+          }
+        ],
+        "actions": [
+          {
+            "label": "@addStat",
+            "steps": [
+              {
+                "invoke": "addStat",
+                "args": [
+                  {
+                    "field": "attribute"
+                  },
+                  {
+                    "field": "display"
+                  },
+                  false,
+                  false
+                ]
+              }
+            ],
+            "required": [
+              "attribute",
+              "display"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "armorhud": {
+    "version": 1,
+    "name": "armorhud",
+    "functions": {
+      "onUpdateUI": {
+        "params": [
+          "Boolean"
+        ],
+        "returns": "void",
+        "example": [
+          true
+        ]
+      },
+      "setCurrentArmor": {
+        "params": [
+          "Number"
+        ],
+        "returns": "void",
+        "labels": [
+          "@armor"
+        ],
+        "title": "@armor",
+        "example": [
+          45
+        ]
+      },
+      "setMaxArmor": {
+        "params": [
+          "Number"
+        ],
+        "returns": "void",
+        "labels": [
+          "@maxArmor"
+        ],
+        "title": "@maxArmor",
+        "example": [
+          100
+        ]
+      },
+      "setMode": {
+        "params": [
+          "String"
+        ],
+        "returns": "void",
+        "labels": [
+          "@kindId"
+        ]
+      },
+      "setVisibility": {
+        "params": [
+          "Boolean"
+        ],
+        "returns": "void",
+        "labels": [
+          "@visible"
+        ]
+      }
+    },
+    "groups": [
+      {
+        "fields": [
+          {
+            "id": "armor",
+            "label": "@armor",
+            "value": "45",
+            "type": "int",
+            "min": 0,
+            "atMost": "maxArmor"
+          },
+          {
+            "id": "maxArmor",
+            "label": "@maxArmor",
+            "value": "100",
+            "type": "int",
+            "min": 1
+          }
+        ],
+        "actions": [
+          {
+            "label": "@armorApply",
+            "steps": [
+              {
+                "invoke": "setMaxArmor",
+                "args": [
+                  {
+                    "field": "maxArmor"
+                  }
+                ]
+              },
+              {
+                "invoke": "setCurrentArmor",
+                "args": [
+                  {
+                    "field": "armor"
+                  }
+                ]
+              },
+              {
+                "invoke": "onUpdateUI",
+                "args": [
+                  true
+                ]
+              }
+            ]
+          }
+        ],
+        "percent": true
+      }
+    ]
+  },
+  "playerhud": {
+    "version": 1,
+    "name": "playerhud",
+    "functions": {
+      "setPowerRank": {
+        "params": [
+          "int"
+        ],
+        "returns": "void",
+        "labels": [
+          "@rank"
+        ],
+        "title": "@rank",
+        "example": [
+          12345
+        ]
+      }
+    },
+    "groups": [
+      {
+        "fields": [
+          {
+            "id": "rank",
+            "label": "@rank",
+            "value": "12345",
+            "type": "int"
+          }
+        ],
+        "actions": [
+          {
+            "label": "@rankApply",
+            "steps": [
+              {
+                "invoke": "setPowerRank",
+                "args": [
+                  {
+                    "field": "rank"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "compass": {
+    "version": 1,
+    "name": "compass",
+    "functions": {
+      "setHeading": {
+        "params": [
+          "Number",
+          "Number"
+        ],
+        "returns": "void",
+        "title": "@heading",
+        "example": [
+          90,
+          0
+        ]
+      }
+    },
+    "groups": []
+  },
+  "shortcuttray": {
+    "version": 1,
+    "name": "shortcuttray",
+    "functions": {
+      "UIComponent.setPlatform": {
+        "params": [
+          "String"
+        ],
+        "returns": "void",
+        "labels": [
+          "@platform"
+        ],
+        "title": "@platform",
+        "example": [
+          "windows"
+        ]
+      }
+    },
+    "groups": []
+  },
+  "custom": {
+    "version": 1,
+    "name": "custom",
+    "functions": {},
+    "groups": []
+  }
+}

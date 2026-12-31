@@ -3595,6 +3595,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "iggy-preview"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "png",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "swfdec-abc",
+ "swfdec-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ignore"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7364,8 +7378,10 @@ dependencies = [
 name = "trovepal-app"
 version = "1.2.1"
 dependencies = [
+ "async-channel",
  "gpui-kit",
  "gpui_platform_windows",
+ "iggy-preview",
  "image",
  "rand 0.8.8",
  "regex",

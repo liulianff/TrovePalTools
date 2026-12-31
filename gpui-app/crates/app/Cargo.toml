@@ -18,9 +18,15 @@ winresource = "0.1"
 
 [features]
 default = ["swf"]
-swf = ["dep:trovepal-swf"]
+swf = ["dep:trovepal-swf","dep:iggy-preview","dep:async-channel"]
+
+[dependencies.iggy-preview]
+path = "../../../tools/iggy-probe"
+optional = true
+features = ["embedded"]
 
 [dependencies]
+async-channel = { version = "2", optional = true }
 regex = "1"
 # 与 GPUI Kit 默认后端共用本地补丁，控制文件拖入并测试 DragOver 节流。
 gpui_platform_windows = "=0.3.0"

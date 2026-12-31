@@ -1,4 +1,6 @@
 //! SWF tools. The document stays alive when navigating between pages.
+mod inspector;
+use inspector::{Inspector, Movie};
 use crate::ini_highlighter::{IniColors, IniHighlighter};
 use gpui_kit::base::input::EditorState;
 use gpui_kit::base::{VirtualListScrollHandle, h_flex, v_flex, v_virtual_list};
@@ -41,7 +43,7 @@ impl Folder {
 }
 type Archive = (PathBuf, tmod::FileInfo);
 enum Opened {
-    Movie(Box<Document>, Option<Archive>),
+    Movie(Box<Document>, Option<Archive>, Option<Movie>),
     Binary(String, String),
     Choose(PathBuf, Vec<tmod::FileInfo>),
 }
@@ -94,7 +96,8 @@ fn load(path: PathBuf, entry: Option<tmod::FileInfo>, engine: Engine) -> Result<
     if let Some(text) = trovepal_swf::binary_preview(&bytes) {
         return Ok(Opened::Binary(format!("{name} · {} B", bytes.len()), text));
     }
-    Document::open(name, bytes, engine).map(|doc| Opened::Movie(Box::new(doc), archive))
+    let movie = Movie::from_bytes(&name,&bytes);
+    Document::open(name, bytes, engine).map(|doc| Opened::Movie(Box::new(doc), archive, movie))
 }
 
 fn asset_key(a: &AssetInfo) -> String {
@@ -258,6 +261,9 @@ fn category_from_id(id: &str) -> Option<(AssetKind, &'static str)> {
 }
 
 pub struct Workspace {
+    game_dir: Option<PathBuf>,
+    movie: Option<Movie>,
+    inspector: Option<Entity<Inspector>>,
     doc: Option<Arc<Document>>,
     binary: Option<String>,
     file_index: HashMap<String, Source>,
@@ -297,6 +303,16 @@ impl Workspace {
         });
     }
 
+    pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
+        self.inspector.take();
+        cx.notify();
+    }
+    pub(crate) fn game_dir(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.game_dir != dir {
+            self.leave(cx);
+            self.game_dir = dir;
+        }
+    }
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("swf.search")));
         let tree = cx.new(|cx| TreeState::new(cx));
@@ -352,6 +368,9 @@ impl Workspace {
             }),
         ];
         Self {
+            game_dir: None,
+            movie: None,
+            inspector: None,
             doc: None,
             binary: None,
             file_index: HashMap::new(),
@@ -592,6 +611,8 @@ impl Workspace {
     }
 
     fn reset(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.inspector.take();
+        self.movie = None;
         self.revision += 1;
         self.search_rev = self.search_rev.wrapping_add(1);
         self.loading = false;
@@ -668,7 +689,8 @@ impl Workspace {
                         this.status = t("swf.binaryPreview");
                         this.set_text(&text, w, cx);
                     }
-                    Ok(Opened::Movie(doc, archive)) => {
+                    Ok(Opened::Movie(doc, archive, movie)) => {
+                        this.movie = movie;
                         this.archive = archive;
                         this.diagnostics = doc.warnings.join("\n");
                         this.rebuild_indexes(&doc);
@@ -1143,6 +1165,23 @@ impl Render for Workspace {
                         .text_color(p.ink)
                         .truncate()
                         .child(d.name.clone()),
+                )
+                .child(
+                    crate::widgets::button("live-preview")
+                        .small()
+                        .label(t(if self.inspector.is_some() { "swf.live.stop" } else { "swf.live.start" }))
+                        .disabled(self.movie.is_none())
+                        .tip(t(if self.movie.is_none() { "swf.live.blocked" } else { "swf.live.start" }))
+                        .render(&p)
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            if this.inspector.take().is_none() {
+                                if let Some(movie) = this.movie.clone() {
+                                    let dir = this.game_dir.clone();
+                                    this.inspector = Some(cx.new(|cx| Inspector::new(movie, dir, w, cx)));
+                                }
+                            }
+                            cx.notify();
+                        })),
                 )
                 .child(
                     crate::widgets::button("close-swf")
@@ -1689,6 +1728,8 @@ impl Render for Workspace {
                     .truncate()
                     .child(if self.exporting {
                         t("swf.exporting")
+                    } else if self.doc.is_some() && self.movie.is_none() && self.status.is_empty() {
+                        t("swf.live.blocked")
                     } else {
                         self.status.clone()
                     }),
@@ -1717,7 +1758,10 @@ impl Render for Workspace {
             .bg(p.bg)
             .text_color(p.ink)
             .child(toolbar)
-            .child(body)
+            .map(|el| match &self.inspector {
+                Some(panel) => el.child(panel.clone()),
+                None => el.child(body),
+            })
             .when(!self.diagnostics.is_empty(), |el| {
                 el.child(crate::widgets::with_tip(
                     div()
@@ -1742,6 +1786,41 @@ mod tests {
     use super::{load, matches_query, tmod, Engine, Opened};
 
     #[test]
+    #[ignore = "set SWF_MOD_COPIES to a directory of modified TMOD copies and SWF_FIXTURES to original movies"]
+    fn preview_checks_archive_content() {
+        use std::{env, fs, path::PathBuf};
+        let dir = PathBuf::from(env::var_os("SWF_MOD_COPIES").unwrap());
+        let mut checked = 0;
+        for item in fs::read_dir(dir).unwrap() {
+            let path = item.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "tmod") {
+                continue;
+            }
+            for entry in tmod::read_header(&path).unwrap().files {
+                if !entry.path.ends_with(".swf") { continue; }
+                let bytes = tmod::swf_bytes(&path, &entry).unwrap();
+                assert!(iggy_preview::embedded::identify(&bytes).is_none());
+                if let Some(dir)=env::var_os("SWF_MOD_OUTPUT"){
+                    let file=PathBuf::from(dir).join(format!("sample-{checked}.swf"));
+                    fs::File::create_new(file).and_then(|mut f|std::io::Write::write_all(&mut f,&bytes)).unwrap();
+                }
+                assert!(matches!(load(path.clone(), Some(entry.clone()), Engine::Fd),
+                    Ok(Opened::Movie(_, Some(_), Some(_)))), "{}", entry.path);
+                println!("sandbox sample {checked} {} ({} bytes)", entry.path, bytes.len());
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+        let root = PathBuf::from(env::var_os("SWF_FIXTURES").unwrap());
+        for name in ["chat", "gems", "armorhud", "compass", "playerhud", "shortcuttray"] {
+            let mut bytes = fs::read(root.join(format!("{name}.swf"))).unwrap();
+            assert!(iggy_preview::embedded::identify(&bytes).is_some());
+            bytes[8] ^= 1;
+            assert!(iggy_preview::embedded::identify(&bytes).is_none());
+        }
+    }
+
+    #[test]
     #[ignore = "set SWF_LOADER_FIXTURES to FFDec testdata/as3_loader/bin"]
     fn distinguish_binary_resource_from_loader_movies() {
         let dir = std::path::PathBuf::from(std::env::var_os("SWF_LOADER_FIXTURES").unwrap());
@@ -1753,7 +1832,7 @@ mod tests {
         assert!(text.starts_with("00000000  02 16 12"));
         assert!(text.contains("00000ff0  "));
         for file in ["inside.swf", "as3_loader.swf"] {
-            assert!(matches!(open(file), Opened::Movie(_, _)));
+            assert!(matches!(open(file), Opened::Movie(_, _, _)));
         }
     }
 
@@ -1771,7 +1850,7 @@ mod tests {
         let path = PathBuf::from(env::var_os("SWF_TMOD").unwrap());
         let output = PathBuf::from(env::var_os("SWF_OUT").unwrap()).join("roundtrip.tmod");
         let replacement = fs::read(env::var_os("SWF_REPLACEMENT").unwrap()).unwrap();
-        let Opened::Movie(_, Some((source, entry))) = load(path, None, Engine::Fd).unwrap() else {
+        let Opened::Movie(_, Some((source, entry)), _) = load(path, None, Engine::Fd).unwrap() else {
             panic!("expected an archive containing one SWF");
         };
         let original = tmod::swf_bytes(&source, &entry).unwrap();
@@ -1779,7 +1858,7 @@ mod tests {
         let bytes = tmod::replace_swf(&source, &entry, &original, &replacement).unwrap();
         fs::OpenOptions::new().create_new(true).write(true).open(&output)
             .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes)).unwrap();
-        let Opened::Movie(_, Some((_, updated))) = load(output.clone(), None, Engine::Fd).unwrap() else {
+        let Opened::Movie(_, Some((_, updated)), _) = load(output.clone(), None, Engine::Fd).unwrap() else {
             panic!("cannot reopen archive");
         };
         assert_eq!(updated.path, entry.path);
@@ -1805,7 +1884,7 @@ mod tests {
             ..Default::default()
         }).unwrap();
         fs::write(&source, &blob).unwrap();
-        let Opened::Movie(doc, Some((path, entry))) = load(source.clone(), None, Engine::Fd).unwrap() else {
+        let Opened::Movie(doc, Some((path, entry)), _) = load(source.clone(), None, Engine::Fd).unwrap() else {
             panic!("missing archive source");
         };
         let root = doc.export(&work, super::Output::ByDoAbc, None).unwrap();
@@ -1816,7 +1895,7 @@ mod tests {
             tmod::replace_swf(&path, &entry, old, new)
         }).unwrap();
         assert_eq!(fs::read(source).unwrap(), blob);
-        let Opened::Movie(_, Some((_, updated))) = load(rebuilt.clone(), None, Engine::Fd).unwrap() else {
+        let Opened::Movie(_, Some((_, updated)), _) = load(rebuilt.clone(), None, Engine::Fd).unwrap() else {
             panic!("missing rebuilt archive");
         };
         let movie = tmod::swf_bytes(&rebuilt, &updated).unwrap();

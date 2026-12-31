@@ -1,0 +1,1851 @@
+//! One entity per selected document. Its private mailbox cannot deliver to another view.
+use super::*;
+use crate::{
+    theme::Palette,
+    widgets::{button, toggle},
+};
+use serde_json::{json, Value as J};
+use std::{cell::Cell, fs};
+#[path = "actions.rs"]
+mod actions;
+#[path = "compatibility.rs"]
+mod compatibility;
+#[path = "directory.rs"]
+mod directory;
+#[path = "host.rs"]
+mod host;
+#[path = "presets.rs"]
+mod presets;
+use directory::Support;
+#[path = "transport.rs"]
+mod transport;
+use actions::label;
+use iggy_preview::values::{same, undefined, valid as valid_value};
+use transport::Connection;
+
+#[derive(Clone)]
+pub(super) struct Movie {
+    scene: &'static str,
+    original: bool,
+    audit: Option<&'static J>,
+    size: (u32, u32),
+    bytes: Arc<[u8]>,
+}
+impl Movie {
+    pub(super) fn from_bytes(name: &str, b: &[u8]) -> Option<Self> {
+        use iggy_preview::embedded::{eligible, identify};
+        if !eligible(b) {
+            return None;
+        }
+        // A filename only selects a preset. All movies use the same sandbox.
+        let pinned = identify(b);
+        let scene = pinned.unwrap_or_else(|| match name.to_ascii_lowercase().as_str() {
+            "chat.swf" => "chat",
+            "gems.swf" => "gems",
+            "compass.swf" => "compass",
+            "armorhud.swf" => "armorhud",
+            "playerhud.swf" => "playerhud",
+            "shortcuttray.swf" => "shortcuttray",
+            _ => "custom",
+        });
+        let audit = compatibility::lookup(b);
+        Some(Self {
+            audit,
+            scene,
+            original: pinned.is_some() || audit.is_some(),
+            size: iggy_preview::embedded::movie_size(scene, b),
+            bytes: b.into(),
+        })
+    }
+}
+struct Field {
+    label: String,
+    ty: String,
+    value: Entity<InputState>,
+    boolean: bool,
+    enabled: bool,
+    default: Option<J>,
+}
+struct Replay {
+    baseline: Vec<J>,
+    diagnostics: usize,
+    steps: VecDeque<J>,
+    index: usize,
+    expected: Option<J>,
+    wait: usize,
+}
+impl Replay {
+    fn accept_diagnostic(&mut self, v: &J) -> bool {
+        if !(v["dir"] == "Iggy" && v["name"] == "warning"
+            || v["dir"] == "SWF → Rust" && v["source"] == "缺失")
+        {
+            return false;
+        }
+        let signature = json!([v["dir"], v["name"], v["error"]]);
+        let Some(index) = self.baseline.iter().position(|d| *d == signature) else {
+            return false;
+        };
+        self.baseline.swap_remove(index);
+        self.diagnostics += 1;
+        true
+    }
+}
+pub(super) struct Inspector {
+    movie: Movie,
+    dir: Option<PathBuf>,
+    console: bool,
+    chinese: bool,
+    textures: bool,
+    wake: async_channel::Sender<()>,
+    link: Option<Connection>,
+    ready: bool,
+    full: bool,
+    adapter_error: Option<String>,
+    paused: bool,
+    hidden: bool,
+    session: u64,
+    number: u64,
+    frame: Option<Arc<RenderImage>>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    focus: FocusHandle,
+    active: bool,
+    native_size: bool,
+    tab: usize,
+    quick: HashMap<String, Entity<InputState>>,
+    pack: presets::Pack,
+    pack_path: Entity<InputState>,
+    imported: bool,
+    enabled_pack: bool,
+    browsing: bool,
+    directory: directory::Directory,
+    flow: Option<presets::Flow>,
+    awaiting_execute: Option<(String, String, Instant)>,
+    all_events: bool,
+    invalid_field: Option<usize>,
+    catalog: Vec<J>,
+    chat_has_tab: bool,
+    chat_active: bool,
+    name: Entity<InputState>,
+    selected: String,
+    fields: Vec<Field>,
+    projection: Entity<InputState>,
+    host: host::Host,
+    plan: Entity<EditorState>,
+    records: VecDeque<J>,
+    lost: u64,
+    status: String,
+    error: bool,
+    request: u64,
+    pending: Option<u64>,
+    replay: Option<Replay>,
+    started: Instant,
+}
+fn preset(scene: &str) -> J {
+    serde_json::from_str::<J>(include_str!("replays.json")).unwrap()[scene].take()
+}
+fn complex(ty: &str) -> bool {
+    matches!(ty, "Object" | "Array" | "*")
+}
+fn parse_complex(ty: &str, text: &str) -> Option<J> {
+    let v = if text.trim() == "undefined" {
+        json!({"$iggy":"undefined"})
+    } else {
+        serde_json::from_str(text).ok()?
+    };
+    (valid_value(&v) && (ty != "Array" || v.is_array() || v.is_null() || undefined(&v)))
+        .then_some(v)
+}
+fn projection(s: &str) -> Option<J> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Some(J::Null);
+    }
+    if s.starts_with(['{', '[']) {
+        return parse_complex("*", s);
+    }
+    if s.len() > 24576 {
+        return None;
+    }
+    let mut fields = json!({});
+    for (i, path) in s.split(',').enumerate() {
+        if i >= 256 || path.split('.').count() > 8 {
+            return None;
+        }
+        let mut obj = &mut fields;
+        for k in path.split('.').map(str::trim) {
+            if k.is_empty() {
+                return None;
+            }
+            if obj.is_null() {
+                *obj = json!({});
+            }
+            obj = &mut obj[k];
+        }
+    }
+    valid_value(&fields).then_some(fields)
+}
+fn json_text(v: &J) -> String {
+    if undefined(v) {
+        "undefined".to_string()
+    } else {
+        v.to_string()
+    }
+}
+fn show(v: &J) -> String {
+    if let Some(error) = v["error"].as_str() {
+        if let Some(code) = v["status"].as_i64() {
+            format!("{code} {error}")
+        } else {
+            format!("{} · {error}", json_text(&v["result"]))
+        }
+    } else if v["result"]["$iggy"] == "Object" {
+        label("needsKeys")
+    } else if v["tag"] == 1 && v["result"]["type"] == "void" {
+        "void".into()
+    } else {
+        json_text(&v["result"])
+    }
+}
+// GPUI supplies logical key names and committed text separately. Never treat
+// a punctuation character's ASCII value as a Windows virtual-key code.
+fn stage_key_code(key: &str) -> Option<i32> {
+    Some(match key {
+        "enter" => 13,
+        "backspace" => 8,
+        "tab" => 9,
+        "space" => 32,
+        "escape" => 27,
+        "pageup" => 33,
+        "pagedown" => 34,
+        "end" => 35,
+        "home" => 36,
+        "left" => 37,
+        "up" => 38,
+        "right" => 39,
+        "down" => 40,
+        "insert" => 45,
+        "delete" => 46,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+            i32::from(k.as_bytes()[0].to_ascii_uppercase())
+        }
+        k if k.starts_with('f') && k[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) => {
+            111 + k[1..].parse::<i32>().ok()?
+        }
+        #[cfg(windows)]
+        k if k.len() == 1 && k.is_ascii() => {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn VkKeyScanW(ch: u16) -> i16;
+            }
+            // The low byte is the VK in the current keyboard layout.
+            let mapped = unsafe { VkKeyScanW(u16::from(k.as_bytes()[0])) };
+            if mapped == -1 {
+                return None;
+            }
+            i32::from(mapped & 0xff)
+        }
+        _ => return None,
+    })
+}
+impl Inspector {
+    pub(super) fn new(
+        movie: Movie,
+        dir: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        cx.on_blur(&focus, w, |this, _, _| {
+            this.send(json!({"op":"input","kind":"blur"}))
+        })
+        .detach();
+        cx.on_release_in(w, |this, w, _| {
+            this.link.take();
+            if this.frame.is_some() {
+                this.release(w);
+                // Let the swap chain retire the last preview texture even if
+                // the user leaves the static document untouched after stop.
+                w.on_next_frame(|w, _| {
+                    w.refresh();
+                    w.on_next_frame(|w, _| w.refresh());
+                });
+            }
+        })
+        .detach();
+        let pack = movie.initial_pack();
+        let quick = Self::quick_inputs(&pack, w, cx);
+        let pack_path = cx.new(|cx| InputState::new(w, cx).placeholder(label("pathPack")));
+        let name = cx.new(|cx| InputState::new(w, cx).placeholder(label("choose")));
+        cx.subscribe_in(&name, w, |v, _, event, w, cx| {
+            if let InputEvent::PressEnter {
+                secondary: false, ..
+            } = event
+            {
+                let typed = v.name.read(cx).value().trim().to_owned();
+                let name = v.directory.first().map(str::to_owned).unwrap_or(typed);
+                if !name.is_empty() {
+                    v.select(name, w, cx)
+                }
+            }
+        })
+        .detach();
+        cx.subscribe(&name, |v, input, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                v.directory.filter(&input.read(cx).value());
+                cx.notify()
+            }
+        })
+        .detach();
+
+        let plan = cx.new(|cx| {
+            EditorState::new(w, cx).default_value(
+                serde_json::to_string_pretty(
+                    &movie
+                        .audit
+                        .and_then(|a| a.get("replay"))
+                        .cloned()
+                        .unwrap_or_else(|| preset(movie.scene)),
+                )
+                .unwrap(),
+            )
+        });
+        // A full channel already represents a pending redraw. The mailbox holds
+        // only the newest complete frame, even while the window is busy.
+        let (wake, updates) = async_channel::bounded(1);
+        let mut view = Self {
+            wake,
+            movie,
+            dir,
+            console: false,
+            chinese: trovepal_core::i18n::current().starts_with("zh"),
+            textures: false,
+            link: None,
+            ready: false,
+            full: false,
+            adapter_error: None,
+            paused: false,
+            hidden: false,
+            session: 0,
+            number: 0,
+            frame: None,
+            bounds: Default::default(),
+            focus,
+            active: true,
+            native_size: false,
+            tab: 0,
+            quick,
+            pack,
+            pack_path,
+            enabled_pack: true,
+            imported: false,
+            browsing: true,
+            directory: Default::default(),
+            flow: None,
+            awaiting_execute: None,
+            all_events: false,
+            invalid_field: None,
+            catalog: vec![],
+            chat_has_tab: false,
+            chat_active: false,
+            name,
+            selected: String::new(),
+            fields: vec![],
+            projection: cx.new(|cx| InputState::new(w, cx).placeholder(label("keyHint"))),
+            host: Default::default(),
+            plan,
+            records: VecDeque::new(),
+            lost: 0,
+            status: String::new(),
+            error: false,
+            request: 0,
+            pending: None,
+            replay: None,
+            started: Instant::now(),
+        };
+        view.start(w);
+        cx.spawn_in(w, async move |weak, cx| {
+            while updates.recv().await.is_ok() {
+                if weak.update_in(cx, |v, w, cx| v.poll(w, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Check focus, visibility and timeouts even when playback is paused.
+        cx.spawn_in(w, async move |weak, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            if weak.update_in(cx, |v, w, cx| v.poll(w, cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+        view
+    }
+    fn release(&mut self, w: &mut Window) {
+        if let Some(old) = self.frame.take() {
+            let _ = w.drop_image(old);
+        }
+    }
+    fn start(&mut self, w: &mut Window) {
+        self.link.take();
+        self.flow = None;
+        self.awaiting_execute = None;
+        self.full = false;
+        self.adapter_error = None;
+        self.release(w);
+        self.session = 0;
+        self.number = 0;
+        self.hidden = false;
+        self.paused = false;
+        self.ready = false;
+        self.error = false;
+        self.pending = None;
+        self.replay = None;
+        self.records.clear();
+        self.lost = 0;
+        self.status = t("common.loading");
+        self.started = Instant::now();
+        self.link = Some(Connection::start(
+            self.movie.clone(),
+            self.dir.clone(),
+            self.console,
+            self.chinese,
+            self.textures,
+            self.wake.clone(),
+        ));
+    }
+    fn send(&self, mut v: J) {
+        if v["op"] == "input" && (!self.ready || self.replay.is_some()) {
+            return;
+        }
+        v["session"] = json!(self.session);
+        if let Some(link) = &self.link {
+            let _ = link.commands.try_send(v);
+        }
+    }
+    fn fail(&mut self, msg: String) {
+        self.flow = None;
+        self.awaiting_execute = None;
+        self.error = true;
+        self.pending = None;
+        self.status = if let Some(replay) = self.replay.take() {
+            self.send(json!({"op":"capture"}));
+            format!("#{} · {}", replay.index, msg)
+        } else {
+            msg
+        };
+    }
+    fn preset_example(&self, name: &str) -> Option<J> {
+        let args = self.definition(name)?.example.as_ref()?;
+        let params = self.catalog.iter().find(|v| v["name"] == name)?["params"].as_array()?;
+        presets::accepts(params, args.len()).then(|| J::Array(args.clone()))
+    }
+    fn select(&mut self, name: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.selected = name.clone();
+        self.projection.update(cx, |s, cx| s.set_value("", w, cx));
+        self.invalid_field = None;
+        self.browsing = false;
+        let sample = self.preset_example(&name);
+        let fallback = vec![json!({"name":"args","type":"JSON"})];
+        let params = self
+            .catalog
+            .iter()
+            .find(|v| v["name"] == name)
+            .and_then(|f| f["params"].as_array())
+            .unwrap_or(&fallback);
+        self.fields = params
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let ty = f["type"].as_str().unwrap_or_default().to_string();
+                let default = f.get("default").cloned();
+                let initial = if ty == "JSON" {
+                    "[]".into()
+                } else if complex(&ty) {
+                    default.as_ref().map(json_text).unwrap_or_default()
+                } else {
+                    default
+                        .as_ref()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                        .unwrap_or_default()
+                };
+                let hint = sample
+                    .as_ref()
+                    .and_then(|s| s.get(i))
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string())
+                    })
+                    .unwrap_or_else(|| actions::kind(&ty));
+                let value = cx.new(|cx| {
+                    InputState::new(w, cx)
+                        .default_value(initial)
+                        .placeholder(hint)
+                });
+                cx.subscribe(&value, move |v, _, event, cx| match event {
+                    InputEvent::PressEnter {
+                        secondary: false, ..
+                    } => v.submit(cx),
+                    InputEvent::Change if v.invalid_field == Some(i) => {
+                        v.invalid_field = None;
+                        cx.notify()
+                    }
+                    _ => {}
+                })
+                .detach();
+                Field {
+                    label: f["name"].as_str().unwrap_or_default().into(),
+                    ty,
+                    boolean: f["default"] == true,
+                    value,
+                    enabled: default.is_none(),
+                    default,
+                }
+            })
+            .collect();
+        cx.notify();
+    }
+    fn arguments(&self, cx: &App) -> Result<Vec<J>, usize> {
+        let mut args = vec![];
+        for (i, f) in self.fields.iter().enumerate() {
+            if !f.enabled {
+                continue;
+            }
+            if i != args.len() {
+                return Err(i);
+            }
+            let value = f.value.read(cx).value();
+            let v = match f.ty.as_str() {
+                "String" => json!(value.to_string()),
+                "Boolean" => json!(f.boolean),
+                "uint" => json!(value.parse::<u32>().map_err(|_| i)?),
+                "int" => json!(value.parse::<i32>().map_err(|_| i)?),
+                "Number" => {
+                    let n = value.parse::<f64>().map_err(|_| i)?;
+                    if !n.is_finite() || value.parse::<i128>().is_ok_and(|v| v != n as i128) {
+                        return Err(i);
+                    }
+                    json!(n)
+                }
+                ty if complex(ty) => parse_complex(ty, &value).ok_or(i)?,
+                "JSON" => {
+                    let list: Vec<J> = serde_json::from_str(&value).map_err(|_| i)?;
+                    return (list.len() <= 32 && list.iter().all(valid_value))
+                        .then_some(list)
+                        .ok_or(i);
+                }
+                _ => return Err(i),
+            };
+            args.push(v)
+        }
+        Ok(args)
+    }
+
+    fn call_with_fields(&mut self, name: &str, args: J, fields: J) {
+        self.error = false;
+        self.status = label("running");
+        self.request += 1;
+        self.pending = Some(self.request);
+        self.started = Instant::now();
+        self.send(
+            json!({"op":"invoke","name":name,"args":args,"fields":fields,"request":self.request}),
+        );
+    }
+    fn reload(&mut self, replay: bool, w: &mut Window, cx: &App) {
+        if replay {
+            let Ok(steps) = serde_json::from_str::<VecDeque<J>>(&self.plan.read(cx).value()) else {
+                return self.fail(t("swf.live.invalid"));
+            };
+            if steps.is_empty() || steps.len() > 256 || !steps.iter().all(valid_step) {
+                return self.fail(t("swf.live.invalid"));
+            }
+            // Only the unedited, hash-matched example may repeat recorded warnings.
+            let baseline = self
+                .movie
+                .audit
+                .filter(|a| !self.full && a["replay"] == json!(&steps))
+                .and_then(|a| a["diagnostics"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            self.replay = Some(Replay {
+                baseline,
+                diagnostics: 0,
+                steps,
+                index: 0,
+                expected: None,
+                wait: 0,
+            });
+        }
+        self.ready = false;
+        self.started = Instant::now();
+        self.pending = None;
+        self.release(w);
+        self.send(json!({"op":"reload","rules":self.host.applied,"full":self.full,"simulate":replay && self.simulated_scene()}));
+    }
+    fn next(&mut self) {
+        let Some(replay) = &mut self.replay else {
+            return;
+        };
+        let Some(step) = replay.steps.pop_front() else {
+            let diagnostics = replay.diagnostics;
+            self.replay = None;
+            self.send(json!({"op":"resume"}));
+            self.status = if diagnostics == 0 {
+                t("swf.live.passed")
+            } else {
+                format!("{} · {diagnostics}", label("auditReplayWarnings"))
+            };
+            return;
+        };
+        replay.index += 1;
+        self.started = Instant::now();
+        if let Some(name) = step["invoke"].as_str() {
+            replay.expected = step.get("expect").cloned();
+            let fields = step
+                .get("fields")
+                .or_else(|| if self.full { None } else { step.get("expect") })
+                .cloned()
+                .unwrap_or_default();
+            self.call_with_fields(name, step.get("args").cloned().unwrap_or(json!([])), fields);
+        } else if let Some(n) = step["advanceFrames"].as_u64() {
+            replay.wait = n as usize;
+            self.send(json!({"op":"step"}))
+        } else {
+            self.send(json!({"op":"capture"}))
+        }
+    }
+    fn event(&mut self, v: J, w: &mut Window, cx: &mut Context<Self>) {
+        match v["event"].as_str().unwrap_or("") {
+            "catalog" => {
+                self.catalog = v["functions"].as_array().cloned().unwrap_or_default();
+                self.refresh_directory(cx);
+                self.selected.clear();
+                self.fields.clear();
+                self.browsing = true;
+                self.send(json!({"op":"configure","rules":self.host.applied,
+                    "localChat":self.movie.scene=="chat"}));
+            }
+            "start" => {
+                self.host.state = iggy_preview::host_rules::INITIAL.into();
+                self.full = v["full"] == true;
+                self.adapter_error = v["adapterError"].as_str().map(str::to_owned);
+                if self.catalog.iter().any(|f| f["observed"] == true) {
+                    self.catalog.retain(|f| f["observed"] != true);
+                    self.refresh_directory(cx);
+                }
+                self.session = v["session"].as_u64().unwrap_or_default();
+                self.number = 0;
+                self.flow = None;
+                self.awaiting_execute = None;
+                self.chat_has_tab = false;
+                self.chat_active = false;
+                self.release(w);
+            }
+            "ready" => {
+                self.ready = true;
+                self.error = false;
+                self.status = t("swf.live.ready");
+                if let Some(e) = self.adapter_error.take() {
+                    self.fail(format!("{} · {e}", label("adapterFallback")));
+                    return;
+                }
+                if self.replay.is_some() {
+                    self.send(json!({"op":"pause"}));
+                }
+            }
+            "trace" => {
+                if v["session"] == self.session && v["dir"] == "SWF → Rust" {
+                    if let Some(after) = v["after"].as_str() {
+                        self.host.state = after.into()
+                    }
+                }
+                if directory::remember(&mut self.catalog, &v, self.session) {
+                    self.refresh_directory(cx);
+                }
+                if v["session"] == self.session && v["dir"] == "Rust → SWF" && v["error"].is_null()
+                {
+                    match v["name"].as_str() {
+                        Some("addTab") => self.chat_has_tab = true,
+                        Some("onSetActive") => self.chat_active = v["args"][0] == true,
+                        _ => {}
+                    }
+                }
+                if self.records.len() == 1000 {
+                    self.records.pop_front();
+                    self.lost += 1;
+                }
+                if v["error"].is_string() && self.replay.is_some() {
+                    let known = self
+                        .replay
+                        .as_mut()
+                        .is_some_and(|r| r.accept_diagnostic(&v));
+                    if !known {
+                        self.fail(show(&v));
+                    }
+                }
+                if v["dir"] == "SWF → Rust"
+                    && self.awaiting_execute.as_ref().map_or_else(
+                        || self.movie.scene == "chat" && v["name"] == "OnExecute",
+                        |(cb, text, _)| v["name"] == *cb && v["args"][0] == *text,
+                    )
+                    && v["session"] == self.session
+                    && self.replay.is_none()
+                {
+                    self.awaiting_execute = None;
+                    self.error = v["error"].is_string();
+                    self.status = if v["name"] != "OnExecute" {
+                        format!("{} · {}", v["name"], show(&v))
+                    } else if v["source"] == "自定义" {
+                        label("customResponse")
+                    } else if !self.error && v["result"] == true {
+                        format!(
+                            "{} · {}",
+                            label("sent"),
+                            v["args"][0].as_str().unwrap_or_default()
+                        )
+                    } else {
+                        label("notSent")
+                    };
+                }
+                self.records.push_back(v);
+            }
+            "reply" if self.pending.is_some() && self.pending == v["request"].as_u64() => {
+                self.pending = None;
+                let result = format!(
+                    "{} → {}  ·  {} μs",
+                    v["name"].as_str().unwrap_or(""),
+                    show(&v),
+                    v["us"]
+                );
+                if v["error"].is_string()
+                    || self
+                        .replay
+                        .as_ref()
+                        .and_then(|r| r.expected.as_ref())
+                        .is_some_and(|e| !same(e, &v["result"]))
+                {
+                    self.fail(result)
+                } else {
+                    if let Some(flow) = self.flow.take() {
+                        self.advance_flow(flow, &v, w, cx);
+                        return;
+                    }
+                    self.error = false;
+                    self.status = result;
+                    self.next();
+                }
+            }
+            "control" => {
+                let action = v["action"].as_u64().unwrap_or_default();
+                if matches!(action, 2 | 6 | 7) {
+                    self.paused = action != 7;
+                }
+                if self.replay.is_some() {
+                    if action == 2 {
+                        if let Some(r) = &mut self.replay {
+                            r.wait = r.wait.saturating_sub(1);
+                            if r.wait > 0 {
+                                self.send(json!({"op":"step"}));
+                                return;
+                            }
+                        }
+                    }
+                    if matches!(action, 2 | 4 | 6) {
+                        self.next();
+                    }
+                } else if action == 4 && !self.error {
+                    self.status = transport::output()
+                        .join(v["detail"].as_str().unwrap_or(""))
+                        .display()
+                        .to_string();
+                }
+            }
+            "error" | "exit" => {
+                self.link.take();
+                self.ready = false;
+                self.fail(format!("{} · {}", t("swf.live.exited"), v["error"]));
+            }
+            _ => {}
+        }
+    }
+    fn poll(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.link.is_none() {
+            return;
+        }
+        let mut changed = false;
+        for _ in 0..512 {
+            let Some(event) = self.link.as_ref().and_then(|l| l.messages.try_recv().ok()) else {
+                break;
+            };
+            self.event(event, w, cx);
+            changed = true;
+        }
+        if let Some(link) = &self.link {
+            let frame = link.frame.lock().unwrap().take();
+            if let Some(f) = frame.filter(|f| self.ready && f.session == self.session) {
+                self.release(w);
+                self.frame = Some(Arc::new(RenderImage::new(vec![image::Frame::new(f.data)])));
+                self.number = f.number;
+                changed = true;
+            }
+            if self.active != w.is_window_active() {
+                self.active = !self.active;
+                if !self.active {
+                    self.send(json!({"op":"input","kind":"blur"}));
+                }
+            }
+            if self.ready && self.hidden == w.is_visible() {
+                self.hidden = !self.hidden;
+                self.send(json!({"op":if self.hidden{"hide"}else{"show"}}));
+            }
+            if (!self.ready || self.pending.is_some() || self.replay.is_some())
+                && self.started.elapsed() > Duration::from_secs(15)
+            {
+                self.link.take();
+                self.ready = false;
+                self.fail(t("swf.live.exited"));
+                changed = true;
+            }
+        }
+        if self
+            .awaiting_execute
+            .as_ref()
+            .is_some_and(|(_, _, since)| since.elapsed() >= Duration::from_secs(5))
+        {
+            self.awaiting_execute = None;
+            self.error = true;
+            self.status = label("unconfirmed");
+            changed = true;
+        }
+        if changed {
+            cx.notify()
+        }
+    }
+}
+fn valid_step(step: &J) -> bool {
+    let Some(map) = step.as_object() else {
+        return false;
+    };
+    if map.contains_key("invoke") {
+        return step["invoke"].is_string()
+            && map
+                .keys()
+                .all(|k| matches!(k.as_str(), "invoke" | "args" | "expect" | "fields"))
+            && map.get("args").is_none_or(|a| {
+                a.as_array()
+                    .is_some_and(|args| args.iter().all(valid_value))
+            })
+            && map.get("expect").is_none_or(valid_value)
+            && map.get("fields").is_none_or(valid_value);
+    }
+    map.len() == 1
+        && (step["capture"].is_string() || matches!(step["advanceFrames"].as_u64(), Some(1..=300)))
+}
+
+impl Inspector {
+    fn pointer(&self, kind: &str, pos: Point<Pixels>, code: i32) {
+        let b = self.bounds.get();
+        if !self.ready || self.replay.is_some() {
+            return;
+        }
+        let (width, height) = self.movie.size;
+        let (x, y) = if b.contains(&pos) && b.size.width > px(0.) && b.size.height > px(0.) {
+            (
+                ((pos.x - b.origin.x) / b.size.width * width as f32) as i32,
+                ((pos.y - b.origin.y) / b.size.height * height as f32) as i32,
+            )
+        } else {
+            (-1, -1)
+        };
+        if x < 0 && matches!(kind, "down" | "wheel") {
+            return;
+        }
+        self.send(json!({"op":"input","kind":kind,"code":code,"x":x,"y":y}));
+    }
+    fn keyboard(&self, key: &Keystroke, down: bool) {
+        if !self.ready || self.replay.is_some() {
+            return;
+        }
+        if let Some(code) = stage_key_code(&key.key) {
+            self.send(json!({"op":"input","kind":if down{"keyDown"}else{"keyUp"},"code":code}));
+        }
+        if down {
+            if let Some(c) = &key.key_char {
+                self.send(json!({"op":"input","kind":"text","text":c}));
+            }
+        }
+    }
+    fn stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds = self.bounds.clone();
+        let fit = if self.native_size {
+            ObjectFit::None
+        } else {
+            ObjectFit::Contain
+        };
+        let (width, height) = self.movie.size;
+        let mut stage = div()
+            .id("live-stage")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .bg(black())
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
+                v.keyboard(&e.keystroke, true);
+                cx.stop_propagation();
+            }))
+            .on_key_up(cx.listener(|v, e: &KeyUpEvent, _, cx| {
+                v.keyboard(&e.keystroke, false);
+                cx.stop_propagation();
+            }))
+            .on_mouse_move(
+                cx.listener(|v, e: &MouseMoveEvent, _, _| v.pointer("move", e.position, 0)),
+            )
+            .on_hover(cx.listener(|v, over: &bool, _, _| {
+                if !*over {
+                    v.send(json!({"op":"input","kind":"leave"}))
+                }
+            }))
+            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
+                let dy = e.delta.pixel_delta(px(16.)).y;
+                if dy != px(0.) {
+                    v.pointer("wheel", e.position, if dy > px(0.) { 1 } else { -1 });
+                    cx.stop_propagation();
+                }
+            }));
+        for (button, code) in [(MouseButton::Left, 1), (MouseButton::Right, 3)] {
+            stage = stage
+                .on_mouse_down(
+                    button,
+                    cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                        v.focus.focus(w, cx);
+                        if button == MouseButton::Left
+                            && v.ready
+                            && v.replay.is_none()
+                            && v.movie.scene == "chat"
+                        {
+                            v.activate_chat();
+                        }
+                        v.pointer("down", e.position, code);
+                    }),
+                )
+                .on_mouse_up(
+                    button,
+                    cx.listener(move |v, e: &MouseUpEvent, _, _| v.pointer("up", e.position, code)),
+                )
+                .on_mouse_up_out(
+                    button,
+                    cx.listener(move |v, e: &MouseUpEvent, _, _| v.pointer("up", e.position, code)),
+                );
+        }
+        let number = self.number;
+        let frame = self.frame.clone();
+        let input = (self.movie.scene == "chat").then(|| (self.focus.clone(), cx.entity()));
+        stage.child(
+            canvas(
+                move |b, _, _| {
+                    let image = fit.get_bounds(b, size(width.into(), height.into()));
+                    bounds.set(image);
+                    image
+                },
+                move |b, image, w, cx| {
+                    if let Some((focus, view)) = input {
+                        w.handle_input(&focus, ElementInputHandler::new(image, view), cx);
+                    }
+                    if let Some(data) = frame {
+                        if w.paint_image(b, image, Default::default(), data, 0, false)
+                            .is_ok()
+                        {
+                            transport::trace("paint", number);
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+    fn field_name(&self, i: usize) -> String {
+        let original = &self.fields[i].label;
+        if self.fields[i].ty == "JSON" {
+            return label("args");
+        }
+        if let Some(k) = self
+            .definition(&self.selected)
+            .and_then(|d| d.labels.get(i))
+            .filter(|k| !k.is_empty())
+        {
+            return presets::tr(k);
+        }
+        if original.is_empty()
+            || original
+                .strip_prefix("arg")
+                .is_some_and(|s| s.parse::<usize>().is_ok())
+        {
+            format!("{} {}", label("unknownArg"), i + 1)
+        } else {
+            original.clone()
+        }
+    }
+    fn fill(&mut self, args: &J, w: &mut Window, cx: &mut Context<Self>) {
+        for (i, f) in self.fields.iter_mut().enumerate() {
+            let v = if f.ty == "JSON" {
+                Some(args)
+            } else {
+                args.get(i)
+            };
+            f.enabled = v.is_some() || f.default.is_none();
+            if let Some(v) = v {
+                f.boolean = v == true;
+                let text = if complex(&f.ty) {
+                    json_text(v)
+                } else {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                };
+                f.value.update(cx, |s, cx| s.set_value(text, w, cx));
+            }
+        }
+        self.invalid_field = None;
+        cx.notify()
+    }
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let meta = self.catalog.iter().find(|f| f["name"] == self.selected);
+        if self.busy() || self.selected.is_empty() || directory::support(meta) == Support::Blocked {
+            return;
+        }
+        match self.arguments(cx) {
+            Ok(args) => {
+                self.invalid_field = None;
+                let Some(fields) = projection(&self.projection.read(cx).value()) else {
+                    return self.fail(label("keyHint"));
+                };
+                self.call_with_fields(&self.selected.clone(), json!(args), fields);
+            }
+            Err(i) => {
+                self.invalid_field = Some(i);
+                self.fail(format!(
+                    "{} · {} {}",
+                    self.field_name(i),
+                    label("formatError"),
+                    actions::kind(&self.fields[i].ty)
+                ));
+            }
+        }
+        cx.notify()
+    }
+    fn form(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if self.browsing {
+            return self.search_form(p, cx).into_any_element();
+        }
+        let meta = self.catalog.iter().find(|f| f["name"] == self.selected);
+        let support = directory::support(meta);
+        let detail = meta
+            .map(|f| {
+                if let Some(reason) = directory::manual_reason(f) {
+                    return label(reason);
+                }
+                format!(
+                    "{}.{} → {}   ·   ABC {} / {} +{}",
+                    f["class"].as_str().unwrap_or_default(),
+                    f["method"].as_str().unwrap_or_default(),
+                    f["returns"].as_str().unwrap_or_default(),
+                    f["tag"],
+                    f["body"],
+                    f["offset"]
+                )
+            })
+            .unwrap_or_else(|| label("customHelp"));
+        let def = self.definition(&self.selected);
+        let title = def.map(|d| presets::tr(&d.title)).unwrap_or_default();
+        let heading = if self.selected.is_empty() {
+            label("chooseFunction")
+        } else if title.is_empty() {
+            self.selected.clone()
+        } else {
+            format!("{title}  ·  {}", self.selected)
+        };
+        let mut fields = v_flex()
+            .id(SharedString::from(format!("params-{}", self.selected)))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_2()
+            .px_1();
+        if self.imported && def.is_some() {
+            fields = fields.child(div().text_color(p.warn).child(label("userPack")))
+        }
+        if let Some(d) = def.filter(|d| !d.description.is_empty()) {
+            fields = fields.child(div().text_color(p.ink2).child(presets::tr(&d.description)))
+        }
+        if self.fields.is_empty() && !self.selected.is_empty() {
+            fields = fields.child(div().text_color(p.ink2).child(label("zeroArgs")));
+        }
+        if support == Support::Manual && !self.selected.is_empty() {
+            if let Some(reason) = meta.and_then(directory::manual_reason) {
+                fields = fields.child(div().text_color(p.warn).child(label(reason)));
+            }
+            fields = fields.child(div().text_color(p.ink2).child(label("customHelp")));
+        }
+        if matches!(support, Support::Limited | Support::Blocked) {
+            fields = fields.child(div().text_color(p.warn).child(label(
+                if support == Support::Blocked {
+                    "blockedArgs"
+                } else {
+                    "limitedArgs"
+                },
+            )));
+        }
+        if self.fields.iter().any(|f| complex(&f.ty)) {
+            fields = fields.child(div().text_color(p.ink2).child(label("valueHint")));
+        }
+        let mut can_supply = true;
+        for (i, f) in self.fields.iter().enumerate() {
+            can_supply &= support == Support::Manual || (i < 32 && directory::supported(&f.ty));
+            let name = self.field_name(i);
+            let raw = if f.label == name || f.label.is_empty() {
+                String::new()
+            } else {
+                format!("{} · ", f.label)
+            };
+            let bad = self.invalid_field == Some(i);
+            let ty = actions::kind(&f.ty);
+            let mut head = h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(if bad { p.bad } else { p.ink })
+                        .child(name),
+                )
+                .child(div().text_color(p.ink3).child(format!(
+                    "{}{} · {}",
+                    raw,
+                    ty,
+                    label(if f.default.is_some() {
+                        "optional"
+                    } else {
+                        "required"
+                    })
+                )));
+            if !can_supply {
+                fields = fields.child(
+                    head.flex_wrap()
+                        .flex_none()
+                        .child(div().text_color(p.warn).child(label("viewOnly"))),
+                );
+                continue;
+            }
+            if let Some(d) = &f.default {
+                head = head
+                    .child(toggle(
+                        p,
+                        ("optional", i),
+                        f.enabled,
+                        false,
+                        false,
+                        move |v: &mut Self, on, cx| {
+                            // Positional arguments cannot skip an earlier optional field.
+                            for (j, field) in v.fields.iter_mut().enumerate() {
+                                if field.default.is_some() && ((on && j <= i) || (!on && j >= i)) {
+                                    field.enabled = on;
+                                }
+                            }
+                            v.invalid_field = None;
+                            cx.notify()
+                        },
+                        cx,
+                    ))
+                    .child(if f.enabled {
+                        label("edit")
+                    } else {
+                        format!("{} {}", label("default"), json_text(d))
+                    });
+            }
+            if f.enabled && f.ty == "Boolean" {
+                head = head
+                    .child(toggle(
+                        p,
+                        ("bool", i),
+                        f.boolean,
+                        false,
+                        false,
+                        move |v: &mut Self, on, cx| {
+                            v.fields[i].boolean = on;
+                            cx.notify()
+                        },
+                        cx,
+                    ))
+                    .child(label(if f.boolean { "on" } else { "off" }));
+            }
+            if f.enabled && complex(&f.ty) {
+                for literal in ["{}", "[]", "null", "undefined"] {
+                    if f.ty == "Array" && literal == "{}" {
+                        continue;
+                    }
+                    head = head.child(
+                        button((literal, i))
+                            .small()
+                            .label(literal)
+                            .render(p)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.fields[i].value.update(cx, |s, cx| {
+                                    s.set_value(literal, w, cx);
+                                    s.focus(w, cx);
+                                });
+                                v.invalid_field = None;
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            let mut row = v_flex().flex_none().gap_1().child(head.flex_wrap());
+            if let Some(help) = def.and_then(|d| d.help.get(i)).filter(|s| !s.is_empty()) {
+                row = row.child(div().text_color(p.ink2).child(presets::tr(help)))
+            }
+            if f.enabled && f.ty != "Boolean" {
+                if let Some(hint) = directory::hint(&f.ty) {
+                    row = row.child(div().text_color(p.ink3).child(hint));
+                }
+                row = row.child(Input::new(&f.value).small());
+            }
+            if bad {
+                row = row.child(
+                    div()
+                        .text_color(p.bad)
+                        .child(format!("{} {ty}", label("formatError"))),
+                );
+            }
+            fields = fields.child(row)
+        }
+        if matches!(
+            meta.and_then(|f| f["returns"].as_str()),
+            None | Some("Object" | "Array" | "*" | "?")
+        ) {
+            fields = fields.child(
+                v_flex()
+                    .gap_1()
+                    .flex_none()
+                    .child(div().text_color(p.ink2).child(label(if self.full {
+                        "autoKeys"
+                    } else {
+                        "returnKeys"
+                    })))
+                    .child(Input::new(&self.projection).small()),
+            );
+        }
+        let sample = self.preset_example(&self.selected);
+        let mut footer = h_flex().flex_none().gap_2();
+        if let Some(ex) = sample {
+            footer = footer.child(
+                button("example")
+                    .small()
+                    .label(label("example"))
+                    .tip(ex.to_string())
+                    .render(p)
+                    .on_click(cx.listener(move |v, _, w, cx| v.fill(&ex, w, cx))),
+            );
+        }
+        footer = footer
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.ink3)
+                    .child(
+                        meta.and_then(|f| f["returns"].as_str())
+                            .map(|r| format!("{}  {r}", label("reply")))
+                            .unwrap_or_default(),
+                    ),
+            )
+            .child(
+                button("live-call")
+                    .primary()
+                    .small()
+                    .label(label("submit"))
+                    .disabled(
+                        self.busy() || self.selected.is_empty() || support == Support::Blocked,
+                    )
+                    .render(p)
+                    .on_click(cx.listener(|v, _, _, cx| v.submit(cx))),
+            );
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_none()
+                    .child(crate::widgets::with_tip(
+                        div()
+                            .id("current-function")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.accent_text)
+                            .child(heading),
+                        detail,
+                    ))
+                    .child(
+                        button("choose-function")
+                            .small()
+                            .label(format!("{} · {}", label("advanced"), self.catalog.len()))
+                            .render(p)
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.browsing = true;
+                                v.name.update(cx, |s, cx| {
+                                    s.focus(w, cx);
+                                });
+                                cx.notify()
+                            })),
+                    ),
+            )
+            .child(fields)
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn log(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut rows = v_flex()
+            .id("live-log")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_1();
+        let mut shown = 0;
+        for v in self
+            .records
+            .iter()
+            .rev()
+            .filter(|v| {
+                if self.host.only {
+                    v["dir"] == "SWF → Rust"
+                } else {
+                    self.all_events || v["dir"] != "GDraw"
+                }
+            })
+            .take(60)
+        {
+            shown += 1;
+            let result = show(v);
+            let text = format!(
+                "{}{}#{}{}  {}  {} {} → {}   {} μs",
+                if v["session"] != self.session {
+                    format!("[{}] ", v["session"])
+                } else {
+                    String::new()
+                },
+                host::origin(v),
+                v["id"],
+                v["parent"]
+                    .as_u64()
+                    .map(|p| format!(" ↳{p}"))
+                    .unwrap_or_default(),
+                v["dir"].as_str().unwrap_or(""),
+                v["name"].as_str().unwrap_or(""),
+                v["args"],
+                result,
+                v["us"]
+            );
+            let name = v["name"].as_str().unwrap_or_default().to_string();
+            let reuse = v["dir"] == "Rust → SWF" && v["args"].is_array();
+            let args = v["args"].clone();
+            let keys = v["fields"].clone();
+            let seed = (v["dir"] == "SWF → Rust"
+                && v["args"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(valid_value))
+                && valid_value(&v["result"]))
+            .then(|| json!({"name":name,"args":args,"value":v["result"]}));
+            let detail = if seed.is_some() {
+                format!("{}\n{v}", label("hostReuse"))
+            } else if reuse {
+                format!("{}\n{v}", label("reuse"))
+            } else {
+                v.to_string()
+            };
+            rows = rows.child(crate::widgets::with_tip(
+                div()
+                    .id(("log", v["id"].as_u64().unwrap_or(0) as usize))
+                    .w_full()
+                    .flex_none()
+                    .truncate()
+                    .text_color(if v["error"].is_string() {
+                        p.bad
+                    } else if v["dir"] == "SWF → Rust" {
+                        p.accent_text
+                    } else {
+                        p.ink
+                    })
+                    .when_some(seed, |row, seed| {
+                        row.hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |view, _, w, cx| {
+                                if !view.busy() {
+                                    view.tab = 1;
+                                    view.host_edit("hostAdd", Some(seed.clone()), w, cx)
+                                }
+                            }))
+                    })
+                    .when(reuse, |row| {
+                        row.hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |view, _, w, cx| {
+                                if !view.busy() {
+                                    view.tab = 0;
+                                    view.select(name.clone(), w, cx);
+                                    view.fill(&args, w, cx);
+                                    if !keys.is_null() {
+                                        view.projection.update(cx, |s, cx| {
+                                            s.set_value(keys.to_string(), w, cx)
+                                        });
+                                    }
+                                    view.status = label("fromLog");
+                                    view.error = false;
+                                }
+                            }))
+                    })
+                    .child(text),
+                detail,
+            ));
+        }
+        if shown == 0 {
+            rows = rows.child(div().text_color(p.ink3).child(label("noCalls")))
+        }
+        v_flex()
+            .h(rems(10.))
+            .gap_1()
+            .flex_none()
+            .border_t_1()
+            .border_color(p.line)
+            .pt_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().child(format!(
+                        "{} · {}",
+                        label("log"),
+                        self.records.len()
+                    )))
+                    .child(
+                        button("host-only")
+                            .small()
+                            .quiet()
+                            .label(label(if self.host.only {
+                                "hostBoth"
+                            } else {
+                                "hostOnly"
+                            }))
+                            .render(p)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.host.only = !v.host.only;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        button("draw-log")
+                            .disabled(self.host.only)
+                            .quiet()
+                            .small()
+                            .label(label(if self.all_events {
+                                "hideDraw"
+                            } else {
+                                "showDraw"
+                            }))
+                            .render(p)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.all_events = !v.all_events;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        button("export-trace")
+                            .small()
+                            .label(t("swf.live.save"))
+                            .render(p)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let records = v.records.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let stamp = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap()
+                                                .as_millis();
+                                            let path = transport::output()
+                                                .join(format!("trace-{stamp}.jsonl"));
+                                            let data = records
+                                                .iter()
+                                                .map(|v| format!("{v}\n"))
+                                                .collect::<String>();
+                                            fs::write(&path, data)
+                                                .map(|_| path.display().to_string())
+                                        })
+                                        .await;
+                                    this.update(cx, |v, cx| {
+                                        v.status = result.unwrap_or_else(|e| e.to_string());
+                                        cx.notify()
+                                    })
+                                    .ok();
+                                })
+                                .detach()
+                            })),
+                    ),
+            )
+            .child(rows)
+    }
+}
+impl Render for Inspector {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::theme::palette(crate::theme::Skin::Refined, cx.theme().is_dark());
+        let busy = self.busy();
+        let mut controls = h_flex().w_full().gap_1().flex_wrap().items_center();
+        for (op, key) in [
+            (
+                if self.paused { "resume" } else { "pause" },
+                if self.paused {
+                    "swf.live.resume"
+                } else {
+                    "swf.live.pause"
+                },
+            ),
+            ("step", "swf.live.step"),
+            ("reload", "swf.live.reload"),
+            ("capture", "swf.live.shot"),
+            (
+                "size",
+                if self.native_size {
+                    "swf.live.fit"
+                } else {
+                    "swf.live.size"
+                },
+            ),
+        ] {
+            controls = controls.child(
+                button(op)
+                    .small()
+                    .label(t(key))
+                    .disabled(busy)
+                    .render(&p)
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        match op {
+                            "reload" => v.reload(false, w, cx),
+                            "size" => v.native_size = !v.native_size,
+                            _ => v.send(json!({"op":op})),
+                        }
+                        cx.notify()
+                    })),
+            );
+        }
+        if self.movie.scene == "gems" {
+            controls = controls.child(
+                button("console")
+                    .small()
+                    .disabled(busy)
+                    .label(if self.console { "Windows" } else { "PS4" })
+                    .render(&p)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.console = !v.console;
+                        v.plan = cx.new(|cx| {
+                            EditorState::new(w, cx).default_value(
+                                serde_json::to_string_pretty(&preset(if v.console {
+                                    "console"
+                                } else {
+                                    "gems"
+                                }))
+                                .unwrap(),
+                            )
+                        });
+                        v.start(w);
+                        cx.notify()
+                    })),
+            );
+        }
+        controls = controls
+            .child(
+                button("preview-language")
+                    .small()
+                    .disabled(busy)
+                    .label(if self.chinese { "EN" } else { "中文" })
+                    .render(&p)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.chinese = !v.chinese;
+                        v.start(w);
+                        cx.notify()
+                    })),
+            )
+            .child(crate::widgets::with_tip(
+                button("texture-override")
+                    .small()
+                    .disabled(busy)
+                    .label(t(if self.textures {
+                        "swf.live.original"
+                    } else {
+                        "swf.live.replace"
+                    }))
+                    .render(&p)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.textures = !v.textures;
+                        v.start(w);
+                        cx.notify()
+                    })),
+                format!(
+                    "{}  {}",
+                    t("swf.live.textureHint"),
+                    transport::output().join("textures").display()
+                ),
+            ));
+        if self.link.is_none() {
+            controls = controls.child(
+                button("retry")
+                    .small()
+                    .primary()
+                    .label(t("swf.live.retry"))
+                    .render(&p)
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.start(w);
+                        cx.notify()
+                    })),
+            );
+        }
+        let mut tabs = h_flex().w_full().gap_1().items_center();
+        for (i, key) in [
+            (0, "swf.live.functions"),
+            (3, "swf.live.quick"),
+            (1, "swf.live.host"),
+            (2, "swf.live.preset"),
+            (4, "swf.live.audit"),
+        ] {
+            let tab = button(("live-tab", i)).small().label(t(key));
+            tabs = tabs.child(
+                (if i == self.tab { tab.primary() } else { tab })
+                    .render(&p)
+                    .px_1()
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.tab = i;
+                        cx.notify()
+                    })),
+            );
+        }
+        let mode = button("full-values")
+            .small()
+            .disabled(busy)
+            .label(label(if self.full { "fullOn" } else { "fullOff" }))
+            .tip(label("fullHelp"));
+        tabs = tabs.flex_wrap().child(div().flex_1()).child(
+            (if self.full { mode.primary() } else { mode })
+                .render(&p)
+                .px_1()
+                .on_click(cx.listener(|v, _, w, cx| {
+                    if v.busy() {
+                        return;
+                    }
+                    v.full = !v.full;
+                    v.reload(false, w, cx);
+                    cx.notify();
+                })),
+        );
+        let right = if self.tab == 4 {
+            self.compatibility(&p)
+        } else if self.tab == 3 {
+            self.quick_form(&p, cx).into_any_element()
+        } else if self.tab == 0 {
+            self.form(&p, cx)
+        } else if self.tab == 1 {
+            self.host_form(&p, cx)
+        } else {
+            let running = self.replay.is_some();
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .gap_1()
+                .child(div().text_color(p.ink3).child(self.replay_help()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(Editor::new(&self.plan).h_full()),
+                )
+                .child(
+                    button("apply-live")
+                        .small()
+                        .primary()
+                        .disabled(busy && !running)
+                        .label(t(if running {
+                            "swf.live.abort"
+                        } else if self.simulated_scene() {
+                            "swf.live.simReplay"
+                        } else {
+                            "swf.live.replay"
+                        }))
+                        .render(&p)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if running {
+                                v.fail(t("swf.live.abort"));
+                            } else {
+                                v.reload(true, w, cx)
+                            }
+                            cx.notify()
+                        })),
+                )
+                .into_any_element()
+        };
+        h_flex()
+            .items_stretch()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .text_size(px(12.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .bg(p.panel)
+                    .rounded(p.radius())
+                    .p_2()
+                    .child(controls)
+                    .child(self.stage(cx))
+                    .child(div().text_color(p.ink3).child(format!(
+                        "{}   ·   {}   ·   #{}",
+                        self.movie.display_scene(),
+                        self.session,
+                        self.number
+                    ))),
+            )
+            .child(
+                v_flex()
+                    .w(relative(0.48))
+                    .min_w(px(350.))
+                    .gap_2()
+                    .bg(p.panel)
+                    .rounded(p.radius())
+                    .p_2()
+                    .child(tabs)
+                    .child(right)
+                    .child(crate::widgets::with_tip(
+                        div()
+                            .id("live-status")
+                            .w_full()
+                            .truncate()
+                            .py_1()
+                            .text_color(if self.error { p.bad } else { p.accent_text })
+                            .child(self.status.clone()),
+                        self.status.clone(),
+                    ))
+                    .child(self.log(&p, cx)),
+            )
+    }
+}
+
+// Iggy owns the actual input field and selection. Use GPUI only to deliver
+// committed native text (including IME results), never a composition preview.
+impl EntityInputHandler for Inspector {
+    fn text_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        _: &mut Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+    fn marked_text_range(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if self.ready && self.replay.is_none() && !text.is_empty() && text.len() <= 4096 {
+            self.send(json!({"op":"input","kind":"text","text":text}));
+        }
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<std::ops::Range<usize>>,
+        _: &str,
+        _: Option<std::ops::Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+    fn bounds_for_range(
+        &mut self,
+        _: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(
+            point(bounds.left(), bounds.bottom() - px(16.)),
+            size(px(1.), px(16.)),
+        ))
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::{parse_complex, projection, valid_step};
+    use serde_json::json;
+    #[test]
+    fn typed_json_and_selected_fields() {
+        assert_eq!(
+            parse_complex("*", "undefined"),
+            Some(json!({"$iggy":"undefined"}))
+        );
+        assert_eq!(
+            parse_complex("*", r#""undefined""#),
+            Some(json!("undefined"))
+        );
+        assert_eq!(parse_complex("Object", "null"), Some(json!(null)));
+        assert!(parse_complex("Array", "{}").is_none());
+        assert_eq!(
+            projection("id,items.name,items.cost"),
+            Some(json!({"id":null,"items":{"name":null,"cost":null}}))
+        );
+        assert!(projection("items..name").is_none());
+        assert!(projection("a.b.c.d.e.f.g.h.i").is_none());
+        assert!(valid_step(
+            &json!({"invoke":"echo","args":[{"a":[null,1]}],"fields":{"a":[]},"expect":{"a":[null,1]}})
+        ));
+    }
+}

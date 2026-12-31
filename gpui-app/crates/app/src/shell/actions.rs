@@ -333,6 +333,12 @@ impl AppShell {
         if self.page == page {
             return;
         }
+        #[cfg(feature = "swf")]
+        if self.page == Page::Swf {
+            if let Some(view) = &self.swf {
+                view.update(cx, |ws, cx| ws.leave(cx));
+            }
+        }
         if self.page == Page::Mods && page != Page::Mods {
             self.mods_leave();
         }

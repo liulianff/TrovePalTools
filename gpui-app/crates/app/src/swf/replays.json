@@ -1,0 +1,132 @@
+{
+  "chat": [
+    {
+      "invoke": "addTab",
+      "args": [
+        "General"
+      ],
+      "expect": 1
+    },
+    {
+      "invoke": "onSetActive",
+      "args": [
+        true
+      ]
+    },
+    {
+      "invoke": "setInput",
+      "args": [
+        "你好 Trove"
+      ]
+    },
+    {
+      "invoke": "getInput",
+      "expect": "你好 Trove"
+    },
+    {
+      "advanceFrames": 4
+    }
+  ],
+  "gems": [
+    {
+      "invoke": "setGemKarma",
+      "args": [
+        65
+      ]
+    },
+    {
+      "invoke": "addStat",
+      "args": [
+        "Critical Damage",
+        "32%",
+        false,
+        false
+      ]
+    },
+    {
+      "advanceFrames": 4
+    }
+  ],
+  "armorhud": [
+    {
+      "invoke": "setMaxArmor",
+      "args": [
+        100
+      ]
+    },
+    {
+      "invoke": "setCurrentArmor",
+      "args": [
+        45
+      ]
+    },
+    {
+      "invoke": "onUpdateUI",
+      "args": [
+        true
+      ]
+    },
+    {
+      "advanceFrames": 4
+    }
+  ],
+  "playerhud": [
+    {
+      "invoke": "setPowerRank",
+      "args": [
+        12345
+      ]
+    },
+    {
+      "advanceFrames": 4
+    }
+  ],
+  "compass": [
+    {
+      "invoke": "setHeading",
+      "args": [
+        90,
+        0
+      ]
+    },
+    {
+      "advanceFrames": 4
+    }
+  ],
+  "shortcuttray": [
+    {
+      "invoke": "UIComponent.setPlatform",
+      "args": [
+        "windows"
+      ]
+    },
+    {
+      "advanceFrames": 4
+    }
+  ],
+  "custom": [
+    {
+      "advanceFrames": 4
+    }
+  ],
+  "console": [
+    {
+      "invoke": "getCurrentSlotId",
+      "expect": 0
+    },
+    {
+      "invoke": "moveSelection",
+      "args": [
+        1,
+        0
+      ]
+    },
+    {
+      "invoke": "getCurrentSlotId",
+      "expect": 7
+    },
+    {
+      "advanceFrames": 4
+    }
+  ]
+}

@@ -543,10 +543,13 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<crate::swf::Workspace> {
+        let dir = self.configured_game_dir();
         if let Some(swf) = &self.swf {
+            swf.update(cx, |view, cx| view.game_dir(dir, cx));
             return swf.clone();
         }
         let swf = cx.new(|cx| crate::swf::Workspace::new(window, cx));
+        swf.update(cx, |view, cx| view.game_dir(dir, cx));
         self.swf = Some(swf.clone());
         swf
     }
@@ -875,7 +878,10 @@ impl AppShell {
             #[cfg(feature = "swf")]
             "swf" => {
                 this.page = Page::Swf;
-                let _ = this.ensure_swf(window, cx);
+                let workspace = this.ensure_swf(window, cx);
+                if let Some(path) = std::env::args_os().skip_while(|s| s != "--swf-file").nth(1) {
+                    workspace.update(cx, |view, cx| view.open(path.into(), window, cx));
+                }
             }
             "about" => this.page = Page::About,
             "feedback" => this.page = Page::Feedback,
