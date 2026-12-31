@@ -270,7 +270,7 @@ impl Inspector {
             Ok(()) => {
                 self.error = false;
                 if op == "hostApply" {
-                    self.reload(false, w, cx)
+                    self.reload_with(ReloadMode::Current, w, cx)
                 } else {
                     self.status = label(if op == "hostReset" {
                         "hostResetDone"

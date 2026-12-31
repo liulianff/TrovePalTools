@@ -71,13 +71,50 @@ struct Field {
     enabled: bool,
     default: Option<J>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayOrigin {
+    Auto,
+    Manual,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadMode {
+    Current,
+    Native,
+    ManualReplay,
+}
 struct Replay {
+    origin: ReplayOrigin,
     baseline: Vec<J>,
     diagnostics: usize,
     steps: VecDeque<J>,
     index: usize,
+    total: usize,
     expected: Option<J>,
     wait: usize,
+}
+fn build_replay(steps: VecDeque<J>, baseline: Vec<J>, origin: ReplayOrigin) -> Result<Replay, String> {
+    if steps.is_empty() || steps.len() > 256 || !steps.iter().all(valid_step) {
+        return Err(t("swf.live.invalid"));
+    }
+    let total = steps.len();
+    Ok(Replay {
+        origin,
+        baseline,
+        diagnostics: 0,
+        steps,
+        index: 0,
+        total,
+        expected: None,
+        wait: 0,
+    })
+}
+fn is_duplicate_ready(ready: bool, ready_session: u64, session: u64) -> bool {
+    ready && ready_session == session
+}
+fn record_perf_time(scene: &str, session: u64, kind: &str, ms: u64) {
+    if std::env::var_os("TROVEPAL_SWF_PERF").is_some() {
+        eprintln!("SWFTIME scene={scene} session={session} {kind}={ms}");
+    }
 }
 impl Replay {
     fn accept_diagnostic(&mut self, v: &J) -> bool {
@@ -103,6 +140,14 @@ pub(super) struct Inspector {
     console: bool,
     chinese: bool,
     textures: bool,
+    simulate_enabled: bool,
+    auto_attempted: bool,
+    auto_failed: bool,
+    ready_session: u64,
+    debug_open: bool,
+    open_started: Instant,
+    first_frame_ms: Option<u64>,
+    init_done_ms: Option<u64>,
     wake: async_channel::Sender<()>,
     link: Option<Connection>,
     ready: bool,
@@ -333,6 +378,14 @@ impl Inspector {
             console: false,
             chinese: trovepal_core::i18n::current().starts_with("zh"),
             textures: false,
+            simulate_enabled: true,
+            auto_attempted: false,
+            auto_failed: false,
+            ready_session: 0,
+            debug_open: false,
+            open_started: Instant::now(),
+            first_frame_ms: None,
+            init_done_ms: None,
             link: None,
             ready: false,
             full: false,
@@ -489,7 +542,7 @@ impl Inspector {
             Ok(()) => {
                 self.world_inputs = None;
                 self.error = false;
-                self.reload(self.simulated_scene(), w, cx);
+                self.reload_with(ReloadMode::Current, w, cx);
             }
             Err(key) => self.fail(t(key)),
         }
@@ -550,7 +603,7 @@ impl Inspector {
                         *v.shared_events.lock().unwrap() = events;
                         v.world_inputs = None;
                         v.rules_editor = None;
-                        v.reload(v.simulated_scene(), w, cx);
+                        v.reload_with(ReloadMode::Current, w, cx);
                     }
                     Err(e) => v.fail(e),
                 }
@@ -565,12 +618,29 @@ impl Inspector {
             let _ = w.drop_image(old);
         }
     }
+    fn auto_init_plan(&self) -> compatibility::AutoInitPlan {
+        compatibility::resolve_auto_init(
+            self.movie.audit,
+            self.simulate_enabled,
+            compatibility::auto_init_table(),
+        )
+    }
+    fn ready_status(&self) -> String {
+        let mode = label(self.auto_init_plan().mode_label_key());
+        format!("{} · {mode}", t("swf.live.ready"))
+    }
     fn start(&mut self, w: &mut Window) {
         self.link.take();
         self.flow = None;
         self.awaiting_execute = None;
         self.full = false;
         self.adapter_error = None;
+        self.auto_attempted = false;
+        self.auto_failed = false;
+        self.ready_session = 0;
+        self.open_started = Instant::now();
+        self.first_frame_ms = None;
+        self.init_done_ms = None;
         self.release(w);
         self.session = 0;
         self.number = 0;
@@ -582,7 +652,7 @@ impl Inspector {
         self.replay = None;
         self.records.clear();
         self.lost = 0;
-        self.status = t("common.loading");
+        self.status = t("swf.live.loadingResources");
         self.started = Instant::now();
         self.link = Some(Connection::start(
             self.movie.clone(),
@@ -608,8 +678,14 @@ impl Inspector {
         self.error = true;
         self.pending = None;
         self.status = if let Some(replay) = self.replay.take() {
-            self.send(json!({"op":"capture"}));
-            format!("#{} · {}", replay.index, msg)
+            if replay.origin == ReplayOrigin::Auto {
+                self.auto_failed = true;
+                self.send(json!({"op":"resume"}));
+                format!("{} · {msg}", t("swf.live.autoInitFailed"))
+            } else {
+                self.send(json!({"op":"capture"}));
+                format!("#{} · {}", replay.index, msg)
+            }
         } else {
             msg
         };
@@ -736,34 +812,62 @@ impl Inspector {
             json!({"op":"invoke","name":name,"args":args,"fields":fields,"request":self.request}),
         );
     }
-    fn reload(&mut self, replay: bool, w: &mut Window, cx: &App) {
-        if replay {
-            let Ok(steps) = serde_json::from_str::<VecDeque<J>>(&self.plan.read(cx).value()) else {
-                return self.fail(t("swf.live.invalid"));
-            };
-            if steps.is_empty() || steps.len() > 256 || !steps.iter().all(valid_step) {
-                return self.fail(t("swf.live.invalid"));
+    fn reload_with(&mut self, mode: ReloadMode, w: &mut Window, cx: &App) {
+        self.auto_failed = false;
+        let simulate = match mode {
+            ReloadMode::Current => {
+                let plan = self.auto_init_plan();
+                let steps: VecDeque<J> = plan.steps().iter().cloned().collect();
+                if steps.is_empty() {
+                    self.replay = None;
+                } else {
+                    match build_replay(steps, Vec::new(), ReplayOrigin::Auto) {
+                        Ok(replay) => self.replay = Some(replay),
+                        Err(e) => {
+                            self.auto_failed = true;
+                            self.replay = None;
+                            return self.fail(e);
+                        }
+                    }
+                }
+                plan.uses_simulation()
             }
-            // Only the unedited, hash-matched example may repeat recorded warnings.
-            let baseline = self
-                .movie
-                .audit
-                .filter(|a| !self.full && a["replay"] == json!(&steps))
-                .and_then(|a| a["diagnostics"].as_array())
-                .cloned()
-                .unwrap_or_default();
-            self.replay = Some(Replay {
-                baseline,
-                diagnostics: 0,
-                steps,
-                index: 0,
-                expected: None,
-                wait: 0,
-            });
-        }
+            ReloadMode::Native => {
+                self.replay = None;
+                false
+            }
+            ReloadMode::ManualReplay => {
+                let Ok(steps) = serde_json::from_str::<VecDeque<J>>(&self.plan.read(cx).value())
+                else {
+                    return self.fail(t("swf.live.invalid"));
+                };
+                // Only the unedited, hash-matched example may repeat recorded warnings.
+                let baseline = self
+                    .movie
+                    .audit
+                    .filter(|a| !self.full && a["replay"] == json!(&steps))
+                    .and_then(|a| a["diagnostics"].as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                match build_replay(steps, baseline, ReplayOrigin::Manual) {
+                    Ok(replay) => self.replay = Some(replay),
+                    Err(e) => return self.fail(e),
+                }
+                self.simulated_scene()
+            }
+        };
         self.ready = false;
+        self.ready_session = 0;
+        self.first_frame_ms = None;
+        self.init_done_ms = None;
+        self.open_started = Instant::now();
         self.started = Instant::now();
         self.pending = None;
+        self.status = if self.replay.is_some() {
+            t("swf.live.initializing")
+        } else {
+            t("swf.live.loadingResources")
+        };
         self.release(w);
         let world = self.shared_world.lock().unwrap().clone();
         let events = self.shared_events.lock().unwrap().clone();
@@ -771,28 +875,51 @@ impl Inspector {
             "op":"reload",
             "rules":self.host.applied,
             "full":self.full,
-            "simulate":replay && self.simulated_scene(),
+            "simulate":simulate,
             "scene":self.movie.rule_scene,
             "sceneEvents":events,
             "world":world
         }));
     }
-    fn next(&mut self) {
+    fn next(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(replay) = &mut self.replay else {
             return;
         };
         let Some(step) = replay.steps.pop_front() else {
             let diagnostics = replay.diagnostics;
+            let origin = replay.origin;
             self.replay = None;
             self.send(json!({"op":"resume"}));
-            self.status = if diagnostics == 0 {
-                t("swf.live.passed")
+            if origin == ReplayOrigin::Auto {
+                if self.init_done_ms.is_none() {
+                    let ms = self.open_started.elapsed().as_millis() as u64;
+                    self.init_done_ms = Some(ms);
+                    record_perf_time(self.movie.display_scene(), self.session, "init_done_ms", ms);
+                }
+                self.status = if diagnostics == 0 {
+                    self.ready_status()
+                } else {
+                    format!("{} · {diagnostics}", label("auditReplayWarnings"))
+                };
+                if !self.debug_open && w.is_window_active() {
+                    self.focus.focus(w, cx);
+                }
             } else {
-                format!("{} · {diagnostics}", label("auditReplayWarnings"))
-            };
+                self.status = if diagnostics == 0 {
+                    t("swf.live.passed")
+                } else {
+                    format!("{} · {diagnostics}", label("auditReplayWarnings"))
+                };
+            }
             return;
         };
         replay.index += 1;
+        if replay.origin == ReplayOrigin::Auto {
+            self.status = tf(
+                "swf.live.initializingStep",
+                &[replay.index.to_string(), replay.total.to_string()],
+            );
+        }
         self.started = Instant::now();
         if let Some(name) = step["invoke"].as_str() {
             replay.expected = step.get("expect").cloned();
@@ -817,11 +944,33 @@ impl Inspector {
                 self.selected.clear();
                 self.fields.clear();
                 self.browsing = true;
+                let mut want_sim = false;
+                if !self.auto_attempted {
+                    self.auto_attempted = true;
+                    let plan = self.auto_init_plan();
+                    want_sim = plan.uses_simulation();
+                    let steps: VecDeque<J> = plan.steps().iter().cloned().collect();
+                    if !steps.is_empty() {
+                        match build_replay(steps, Vec::new(), ReplayOrigin::Auto) {
+                            Ok(replay) => {
+                                self.replay = Some(replay);
+                                self.status = t("swf.live.initializing");
+                            }
+                            Err(_) => {
+                                want_sim = false;
+                                self.auto_failed = true;
+                                self.replay = None;
+                            }
+                        }
+                    }
+                }
                 let world = self.shared_world.lock().unwrap().clone();
                 let events = self.shared_events.lock().unwrap().clone();
                 self.send(json!({
                     "op":"configure",
                     "rules":self.host.applied,
+                    "full":self.full,
+                    "simulate":want_sim,
                     "localChat":self.movie.scene=="chat",
                     "scene":self.movie.rule_scene,
                     "sceneEvents":events,
@@ -850,15 +999,34 @@ impl Inspector {
                 self.release(w);
             }
             "ready" => {
+                if is_duplicate_ready(self.ready, self.ready_session, self.session) {
+                    return;
+                }
                 self.ready = true;
+                self.ready_session = self.session;
                 self.error = false;
-                self.status = t("swf.live.ready");
                 if let Some(e) = self.adapter_error.take() {
                     self.fail(format!("{} · {e}", label("adapterFallback")));
                     return;
                 }
                 if self.replay.is_some() {
+                    self.status = t("swf.live.initializing");
                     self.send(json!({"op":"pause"}));
+                } else {
+                    if self.init_done_ms.is_none() {
+                        let ms = self.open_started.elapsed().as_millis() as u64;
+                        self.init_done_ms = Some(ms);
+                        record_perf_time(
+                            self.movie.display_scene(),
+                            self.session,
+                            "init_done_ms",
+                            ms,
+                        );
+                    }
+                    self.status = self.ready_status();
+                    if !self.debug_open && w.is_window_active() {
+                        self.focus.focus(w, cx);
+                    }
                 }
             }
             "trace" => {
@@ -940,7 +1108,7 @@ impl Inspector {
                     }
                     self.error = false;
                     self.status = result;
-                    self.next();
+                    self.next(w, cx);
                 }
             }
             "control" => {
@@ -959,7 +1127,7 @@ impl Inspector {
                         }
                     }
                     if matches!(action, 2 | 4 | 6) {
-                        self.next();
+                        self.next(w, cx);
                     }
                 } else if action == 4 && !self.error {
                     self.status = transport::output()
@@ -991,6 +1159,11 @@ impl Inspector {
         if let Some(link) = &self.link {
             let frame = link.frame.lock().unwrap().take();
             if let Some(f) = frame.filter(|f| self.ready && f.session == self.session) {
+                if self.first_frame_ms.is_none() {
+                    let ms = self.open_started.elapsed().as_millis() as u64;
+                    self.first_frame_ms = Some(ms);
+                    record_perf_time(self.movie.display_scene(), self.session, "first_frame_ms", ms);
+                }
                 self.release(w);
                 self.frame = Some(Arc::new(RenderImage::new(vec![image::Frame::new(f.data)])));
                 self.number = f.number;
@@ -1710,6 +1883,14 @@ impl Render for Inspector {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette(crate::theme::Skin::Refined, cx.theme().is_dark());
         let busy = self.busy();
+        let has_preset = self.auto_init_plan().has_preset()
+            || compatibility::resolve_auto_init(
+                self.movie.audit,
+                true,
+                compatibility::auto_init_table(),
+            )
+            .has_preset();
+        let sim_on = self.simulate_enabled && has_preset;
         let mut controls = h_flex().w_full().gap_1().flex_wrap().items_center();
         for (op, key) in [
             (
@@ -1722,7 +1903,6 @@ impl Render for Inspector {
             ),
             ("step", "swf.live.step"),
             ("reload", "swf.live.reload"),
-            ("capture", "swf.live.shot"),
             (
                 "size",
                 if self.native_size {
@@ -1740,7 +1920,7 @@ impl Render for Inspector {
                     .render(&p)
                     .on_click(cx.listener(move |v, _, w, cx| {
                         match op {
-                            "reload" => v.reload(false, w, cx),
+                            "reload" => v.reload_with(ReloadMode::Current, w, cx),
                             "size" => v.native_size = !v.native_size,
                             _ => v.send(json!({"op":op})),
                         }
@@ -1748,64 +1928,65 @@ impl Render for Inspector {
                     })),
             );
         }
-        if self.movie.scene == "gems" {
-            controls = controls.child(
-                button("console")
-                    .small()
-                    .disabled(busy)
-                    .label(if self.console { "Windows" } else { "PS4" })
-                    .render(&p)
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.console = !v.console;
-                        v.plan = cx.new(|cx| {
-                            EditorState::new(w, cx).default_value(
-                                serde_json::to_string_pretty(&preset(if v.console {
-                                    "console"
-                                } else {
-                                    "gems"
-                                }))
-                                .unwrap(),
+        controls = controls.child(crate::widgets::with_tip(
+            h_flex()
+                .id("toggle-simulate")
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(p.radius_sm())
+                .cursor_pointer()
+                .when(!has_preset || busy, |el| el.opacity(0.45).cursor_default())
+                .when(has_preset && !busy, |el| {
+                    el.hover(move |s| s.bg(p.hover)).on_click(cx.listener(
+                        |v, _, w, cx| {
+                            if v.busy() {
+                                return;
+                            }
+                            v.simulate_enabled = !v.simulate_enabled;
+                            let mode = if v.simulate_enabled {
+                                ReloadMode::Current
+                            } else {
+                                ReloadMode::Native
+                            };
+                            v.reload_with(mode, w, cx);
+                            cx.notify();
+                        },
+                    ))
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(14.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if sim_on { p.accent } else { p.line2 })
+                        .bg(if sim_on { p.accent } else { p.input })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(sim_on, |el| {
+                            el.child(
+                                crate::widgets::icon("check", true, 10.)
+                                    .text_color(p.accent_ink),
                             )
-                        });
-                        v.start(w);
-                        cx.notify()
-                    })),
-            );
-        }
-        controls = controls
-            .child(
-                button("preview-language")
-                    .small()
-                    .disabled(busy)
-                    .label(if self.chinese { "EN" } else { "中文" })
-                    .render(&p)
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.chinese = !v.chinese;
-                        v.start(w);
-                        cx.notify()
-                    })),
-            )
-            .child(crate::widgets::with_tip(
-                button("texture-override")
-                    .small()
-                    .disabled(busy)
-                    .label(t(if self.textures {
-                        "swf.live.original"
-                    } else {
-                        "swf.live.replace"
-                    }))
-                    .render(&p)
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.textures = !v.textures;
-                        v.start(w);
-                        cx.notify()
-                    })),
-                format!(
-                    "{}  {}",
-                    t("swf.live.textureHint"),
-                    transport::output().join("textures").display()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.ink2)
+                        .whitespace_nowrap()
+                        .child(label("simData")),
                 ),
-            ));
+            label(if has_preset {
+                "simDataTip"
+            } else {
+                "noAutoPreset"
+            }),
+        ));
         if self.link.is_none() {
             controls = controls.child(
                 button("retry")
@@ -1818,327 +1999,471 @@ impl Render for Inspector {
                         cx.notify()
                     })),
             );
-        }
-        let mut tabs = h_flex().w_full().gap_1().items_center();
-        for (i, key) in [
-            (0, "swf.live.functions"),
-            (3, "swf.live.quick"),
-            (1, "swf.live.host"),
-            (2, "swf.live.preset"),
-            (4, "swf.live.audit"),
-        ] {
-            let tab = button(("live-tab", i)).small().label(t(key));
-            tabs = tabs.child(
-                (if i == self.tab { tab.primary() } else { tab })
+        } else if self.auto_failed {
+            controls = controls.child(
+                button("retry-native")
+                    .small()
+                    .primary()
+                    .label(label("retryNative"))
                     .render(&p)
-                    .px_1()
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.tab = i;
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.simulate_enabled = false;
+                        v.reload_with(ReloadMode::Native, w, cx);
                         cx.notify()
                     })),
             );
         }
-        let mode = button("full-values")
-            .small()
-            .disabled(busy)
-            .label(label(if self.full { "fullOn" } else { "fullOff" }))
-            .tip(label("fullHelp"));
-        tabs = tabs.flex_wrap().child(div().flex_1()).child(
-            (if self.full { mode.primary() } else { mode })
-                .render(&p)
-                .px_1()
-                .on_click(cx.listener(|v, _, w, cx| {
-                    if v.busy() {
-                        return;
-                    }
-                    v.full = !v.full;
-                    v.reload(false, w, cx);
-                    cx.notify();
-                })),
-        );
-        let right = if self.tab == 4 {
-            self.compatibility(&p)
-        } else if self.tab == 3 {
-            self.quick_form(&p, cx).into_any_element()
-        } else if self.tab == 0 {
-            self.form(&p, cx)
-        } else if self.tab == 1 {
-            self.host_form(&p, cx)
+        let debug_btn = button("toggle-debug").small().label(label(if self.debug_open {
+            "collapseDebug"
         } else {
-            let running = self.replay.is_some();
-            let has_rules = !self.shared_events.lock().unwrap().is_empty();
-            let show_world = self.simulated_scene() || has_rules || self.world_inputs.is_some()
-                || self.shared_world.lock().unwrap().is_object();
-            let editing_rules = self.rules_editor.clone();
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .gap_1()
-                .child(div().text_color(p.ink3).child(self.replay_help()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(Editor::new(&self.plan).h_full()),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .items_center()
-                        .child(
-                            button("apply-live")
-                                .small()
-                                .primary()
-                                .disabled(busy && !running)
-                                .label(t(if running {
-                                    "swf.live.abort"
-                                } else if self.simulated_scene() {
-                                    "swf.live.simReplay"
-                                } else {
-                                    "swf.live.replay"
-                                }))
-                                .render(&p)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    if running {
-                                        v.fail(t("swf.live.abort"));
-                                    } else {
-                                        v.reload(true, w, cx)
-                                    }
-                                    cx.notify()
-                                })),
-                        )
-                        .when(show_world, |el| {
-                            el.child(
-                                button("reset-world")
-                                    .small()
-                                    .disabled(busy)
-                                    .label(t("swf.live.worldReset"))
-                                    .render(&p)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.world_inputs = None;
-                                        *v.shared_world.lock().unwrap() = J::Null;
-                                        v.reload(v.simulated_scene(), w, cx);
-                                        cx.notify()
-                                    })),
-                            )
-                        })
-                        .child(
-                            button("export-world")
-                                .small()
-                                .label(t("swf.live.worldExport"))
-                                .render(&p)
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.export_world_dialog(cx);
-                                })),
-                        )
-                        .child(
-                            button("import-world")
-                                .small()
-                                .disabled(busy)
-                                .label(t("swf.live.worldImport"))
-                                .render(&p)
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.import_world_dialog(w, cx);
-                                })),
-                        )
-                        .child(
-                            button("edit-world-rules")
-                                .small()
-                                .disabled(self.world_inputs.is_some())
-                                .label(t(if editing_rules.is_some() {
-                                    "swf.live.worldRulesClose"
-                                } else {
-                                    "swf.live.worldRulesEdit"
-                                }))
-                                .render(&p)
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.rules_list = false;
-                                    if v.rules_editor.is_some() {
-                                        v.rules_editor = None;
-                                    } else {
-                                        let current = v.shared_events.lock().unwrap().clone();
-                                        let text = serde_json::to_string_pretty(&current)
-                                            .unwrap_or_else(|_| "[]".into());
-                                        v.rules_editor = Some(
-                                            cx.new(|cx| EditorState::new(w, cx).default_value(text)),
-                                        );
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .when(show_world, |el| {
-                            el.child(
-                                button("edit-world-state")
-                                    .small()
-                                    .disabled(busy || editing_rules.is_some())
-                                    .label(t(if self.world_inputs.is_some() {
-                                        "swf.live.worldCancel"
-                                    } else {
-                                        "swf.live.worldEdit"
-                                    }))
-                                    .render(&p)
-                                    .on_click(cx.listener(|v, _, w, cx| v.toggle_world_inputs(w, cx))),
-                            )
-                        }),
-                )
-                .when_some(self.world_inputs.as_ref(), |el, fields| {
-                    el.child(
-                        h_flex()
-                            .flex_none()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .child(t("swf.live.worldBalance"))
-                            .child(div().w(rems(7.)).child(Input::new(&fields[0]).small()))
-                            .child(t("swf.live.worldProgress"))
-                            .child(div().w(rems(4.)).child(Input::new(&fields[1]).small()))
-                            .child(
-                                button("apply-world-state")
-                                    .small()
-                                    .primary()
-                                    .disabled(busy)
-                                    .label(t("swf.live.worldApply"))
-                                    .render(&p)
-                                    .on_click(cx.listener(|v, _, w, cx| v.apply_world_inputs(w, cx))),
-                            ),
-                    )
-                })
-                .when_some(editing_rules, |el, editor| {
-                    let draft = editor.clone();
-                    let scene = &self.movie.rule_scene;
-                    let sample_label = if scene_templates().get(scene).is_some() {
-                        tf("swf.live.worldRulesSceneSample", std::slice::from_ref(scene))
+            "expandDebug"
+        }));
+        controls = controls.child(div().flex_1()).child(
+            (if self.debug_open {
+                debug_btn.primary()
+            } else {
+                debug_btn
+            })
+            .render(&p)
+            .on_click(cx.listener(|v, _, _, cx| {
+                v.debug_open = !v.debug_open;
+                cx.notify()
+            })),
+        );
+
+        let status_line = if self.debug_open {
+            format!(
+                "{}   ·   {}   ·   {}   ·   #{}",
+                self.status,
+                self.movie.display_scene(),
+                self.session,
+                self.number
+            )
+        } else {
+            self.status.clone()
+        };
+        let stage_footer = h_flex()
+            .flex_none()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .child(crate::widgets::with_tip(
+                div()
+                    .id("stage-status")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if self.error {
+                        p.bad
+                    } else if busy {
+                        p.accent_text
                     } else {
-                        t("swf.live.worldRulesSample")
-                    };
-                    el.child(
+                        p.ink2
+                    })
+                    .child(status_line),
+                self.status.clone(),
+            ))
+            .when(self.error && !self.debug_open, |el| {
+                el.child(
+                    button("view-diag")
+                        .small()
+                        .quiet()
+                        .label(label("viewDiag"))
+                        .render(&p)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.debug_open = true;
+                            cx.notify()
+                        })),
+                )
+            })
+            .child(
+                button("capture")
+                    .small()
+                    .label(t("swf.live.shot"))
+                    .disabled(busy)
+                    .render(&p)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.send(json!({"op":"capture"}));
+                        cx.notify()
+                    })),
+            );
+
+        let preview_card = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .bg(p.panel)
+            .rounded(p.radius())
+            .p_2()
+            .child(controls)
+            .child(self.stage(cx))
+            .child(stage_footer);
+
+        let mut root = h_flex()
+            .items_stretch()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .text_size(px(12.))
+            .child(preview_card);
+
+        if self.debug_open {
+            let mut runtime_bar = h_flex().w_full().gap_1().flex_wrap().items_center();
+            if self.movie.scene == "gems" {
+                runtime_bar = runtime_bar.child(
+                    button("console")
+                        .small()
+                        .disabled(busy)
+                        .label(if self.console { "Windows" } else { "PS4" })
+                        .render(&p)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.console = !v.console;
+                            v.plan = cx.new(|cx| {
+                                EditorState::new(w, cx).default_value(
+                                    serde_json::to_string_pretty(&preset(if v.console {
+                                        "console"
+                                    } else {
+                                        "gems"
+                                    }))
+                                    .unwrap(),
+                                )
+                            });
+                            v.start(w);
+                            cx.notify()
+                        })),
+                );
+            }
+            runtime_bar = runtime_bar
+                .child(
+                    button("preview-language")
+                        .small()
+                        .disabled(busy)
+                        .label(if self.chinese { "EN" } else { "中文" })
+                        .render(&p)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.chinese = !v.chinese;
+                            v.start(w);
+                            cx.notify()
+                        })),
+                )
+                .child(crate::widgets::with_tip(
+                    button("texture-override")
+                        .small()
+                        .disabled(busy)
+                        .label(t(if self.textures {
+                            "swf.live.original"
+                        } else {
+                            "swf.live.replace"
+                        }))
+                        .render(&p)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.textures = !v.textures;
+                            v.start(w);
+                            cx.notify()
+                        })),
+                    format!(
+                        "{}  {}",
+                        t("swf.live.textureHint"),
+                        transport::output().join("textures").display()
+                    ),
+                ));
+            let mode = button("full-values")
+                .small()
+                .disabled(busy)
+                .label(label(if self.full { "fullOn" } else { "fullOff" }))
+                .tip(label("fullHelp"));
+            runtime_bar = runtime_bar.child(div().flex_1()).child(
+                (if self.full { mode.primary() } else { mode })
+                    .render(&p)
+                    .px_1()
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        if v.busy() {
+                            return;
+                        }
+                        v.full = !v.full;
+                        v.reload_with(ReloadMode::Current, w, cx);
+                        cx.notify();
+                    })),
+            );
+            let mut tabs = h_flex().w_full().gap_1().items_center().flex_wrap();
+            for (i, key) in [
+                (0, "swf.live.functions"),
+                (3, "swf.live.quick"),
+                (1, "swf.live.host"),
+                (2, "swf.live.preset"),
+                (4, "swf.live.audit"),
+            ] {
+                let tab = button(("live-tab", i)).small().label(t(key));
+                tabs = tabs.child(
+                    (if i == self.tab { tab.primary() } else { tab })
+                        .render(&p)
+                        .px_1()
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.tab = i;
+                            cx.notify()
+                        })),
+                );
+            }
+            let right = if self.tab == 4 {
+                self.compatibility(&p)
+            } else if self.tab == 3 {
+                self.quick_form(&p, cx).into_any_element()
+            } else if self.tab == 0 {
+                self.form(&p, cx)
+            } else if self.tab == 1 {
+                self.host_form(&p, cx)
+            } else {
+                let running = self.replay.is_some();
+                let has_rules = !self.shared_events.lock().unwrap().is_empty();
+                let show_world = self.simulated_scene() || has_rules || self.world_inputs.is_some()
+                    || self.shared_world.lock().unwrap().is_object();
+                let editing_rules = self.rules_editor.clone();
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1()
+                    .child(div().text_color(p.ink3).child(self.replay_help()))
+                    .child(
                         div()
-                            .h(rems(9.))
-                            .flex_none()
-                            .child(if self.rules_list {
-                                self.rule_rows(&editor, &p, cx)
-                            } else {
-                                Editor::new(&editor).h_full().into_any_element()
-                            }),
+                            .flex_1()
+                            .min_h_0()
+                            .child(Editor::new(&self.plan).h_full()),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .flex_wrap()
                             .items_center()
-                            .flex_none()
                             .child(
-                                button("apply-world-rules")
+                                button("apply-live")
                                     .small()
                                     .primary()
-                                    .disabled(busy)
-                                    .label(t("swf.live.worldRulesApply"))
-                                    .render(&p)
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        let raw = editor.read(cx).value();
-                                        match parse_rules_json(&raw) {
-                                            Ok(rules) => {
-                                                let count = rules.len();
-                                                *v.shared_events.lock().unwrap() = rules;
-                                                v.rules_editor = None;
-                                                v.error = false;
-                                                v.status = tf(
-                                                    "swf.live.worldRulesApplied",
-                                                    &[count.to_string()],
-                                                );
-                                                v.reload(v.simulated_scene(), w, cx);
-                                            }
-                                            Err(e) => v.fail(e),
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                button("toggle-rule-list")
-                                    .small()
-                                    .label(t(if self.rules_list {
-                                        "swf.live.worldJSON"
+                                    .disabled(busy && !running)
+                                    .label(t(if running {
+                                        "swf.live.abort"
+                                    } else if self.simulated_scene() {
+                                        "swf.live.simReplay"
                                     } else {
-                                        "swf.live.worldList"
+                                        "swf.live.replay"
                                     }))
                                     .render(&p)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        if running {
+                                            v.fail(t("swf.live.abort"));
+                                        } else {
+                                            v.reload_with(ReloadMode::ManualReplay, w, cx)
+                                        }
+                                        cx.notify()
+                                    })),
+                            )
+                            .when(show_world, |el| {
+                                el.child(
+                                    button("reset-world")
+                                        .small()
+                                        .disabled(busy)
+                                        .label(t("swf.live.worldReset"))
+                                        .render(&p)
+                                        .on_click(cx.listener(|v, _, w, cx| {
+                                            v.world_inputs = None;
+                                            *v.shared_world.lock().unwrap() = J::Null;
+                                            v.reload_with(ReloadMode::Current, w, cx);
+                                            cx.notify()
+                                        })),
+                                )
+                            })
+                            .child(
+                                button("export-world")
+                                    .small()
+                                    .label(t("swf.live.worldExport"))
+                                    .render(&p)
                                     .on_click(cx.listener(|v, _, _, cx| {
-                                        v.rules_list = !v.rules_list;
-                                        cx.notify();
+                                        v.export_world_dialog(cx);
                                     })),
                             )
                             .child(
-                                button("sample-world-rules")
+                                button("import-world")
                                     .small()
                                     .disabled(busy)
-                                    .label(sample_label)
+                                    .label(t("swf.live.worldImport"))
                                     .render(&p)
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        let raw = draft.read(cx).value();
-                                        match insert_template(&raw, &v.movie.rule_scene) {
-                                            Ok(Some(text)) => {
-                                                v.rules_editor = Some(cx.new(|cx| {
-                                                    EditorState::new(w, cx).default_value(text)
-                                                }));
-                                                v.error = false;
-                                                v.status = t("swf.live.worldRulesDraft");
-                                            }
-                                            Ok(None) => {
-                                                v.error = false;
-                                                v.status = t("swf.live.worldRulesPresent");
-                                            }
-                                            Err(e) => v.fail(e),
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.import_world_dialog(w, cx);
+                                    })),
+                            )
+                            .child(
+                                button("edit-world-rules")
+                                    .small()
+                                    .disabled(self.world_inputs.is_some())
+                                    .label(t(if editing_rules.is_some() {
+                                        "swf.live.worldRulesClose"
+                                    } else {
+                                        "swf.live.worldRulesEdit"
+                                    }))
+                                    .render(&p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.rules_list = false;
+                                        if v.rules_editor.is_some() {
+                                            v.rules_editor = None;
+                                        } else {
+                                            let current = v.shared_events.lock().unwrap().clone();
+                                            let text = serde_json::to_string_pretty(&current)
+                                                .unwrap_or_else(|_| "[]".into());
+                                            v.rules_editor = Some(
+                                                cx.new(|cx| EditorState::new(w, cx).default_value(text)),
+                                            );
                                         }
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                button("clear-world-rules")
-                                    .small()
-                                    .disabled(busy)
-                                    .label(t("swf.live.worldRulesClear"))
-                                    .render(&p)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.shared_events.lock().unwrap().clear();
-                                        v.rules_editor = None;
-                                        v.error = false;
-                                        v.status = t("swf.live.worldRulesCleared");
-                                        v.reload(v.simulated_scene(), w, cx);
-                                        cx.notify();
-                                    })),
-                            ),
+                            .when(show_world, |el| {
+                                el.child(
+                                    button("edit-world-state")
+                                        .small()
+                                        .disabled(busy || editing_rules.is_some())
+                                        .label(t(if self.world_inputs.is_some() {
+                                            "swf.live.worldCancel"
+                                        } else {
+                                            "swf.live.worldEdit"
+                                        }))
+                                        .render(&p)
+                                        .on_click(cx.listener(|v, _, w, cx| v.toggle_world_inputs(w, cx))),
+                                )
+                            }),
                     )
-                })
-                .when(show_world, |el| {
-                    el.child(div().text_color(p.ink3).child(self.world_summary()))
-                })
-                .into_any_element()
-        };
-        h_flex()
-            .items_stretch()
-            .flex_1()
-            .min_h_0()
-            .gap_2()
-            .text_size(px(12.))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .bg(p.panel)
-                    .rounded(p.radius())
-                    .p_2()
-                    .child(controls)
-                    .child(self.stage(cx))
-                    .child(div().text_color(p.ink3).child(format!(
-                        "{}   ·   {}   ·   #{}",
-                        self.movie.display_scene(),
-                        self.session,
-                        self.number
-                    ))),
-            )
-            .child(
+                    .when_some(self.world_inputs.as_ref(), |el, fields| {
+                        el.child(
+                            h_flex()
+                                .flex_none()
+                                .flex_wrap()
+                                .gap_2()
+                                .items_center()
+                                .child(t("swf.live.worldBalance"))
+                                .child(div().w(rems(7.)).child(Input::new(&fields[0]).small()))
+                                .child(t("swf.live.worldProgress"))
+                                .child(div().w(rems(4.)).child(Input::new(&fields[1]).small()))
+                                .child(
+                                    button("apply-world-state")
+                                        .small()
+                                        .primary()
+                                        .disabled(busy)
+                                        .label(t("swf.live.worldApply"))
+                                        .render(&p)
+                                        .on_click(cx.listener(|v, _, w, cx| v.apply_world_inputs(w, cx))),
+                                ),
+                        )
+                    })
+                    .when_some(editing_rules, |el, editor| {
+                        let draft = editor.clone();
+                        let scene = &self.movie.rule_scene;
+                        let sample_label = if scene_templates().get(scene).is_some() {
+                            tf("swf.live.worldRulesSceneSample", std::slice::from_ref(scene))
+                        } else {
+                            t("swf.live.worldRulesSample")
+                        };
+                        el.child(
+                            div()
+                                .h(rems(9.))
+                                .flex_none()
+                                .child(if self.rules_list {
+                                    self.rule_rows(&editor, &p, cx)
+                                } else {
+                                    Editor::new(&editor).h_full().into_any_element()
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .items_center()
+                                .flex_none()
+                                .child(
+                                    button("apply-world-rules")
+                                        .small()
+                                        .primary()
+                                        .disabled(busy)
+                                        .label(t("swf.live.worldRulesApply"))
+                                        .render(&p)
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            let raw = editor.read(cx).value();
+                                            match parse_rules_json(&raw) {
+                                                Ok(rules) => {
+                                                    let count = rules.len();
+                                                    *v.shared_events.lock().unwrap() = rules;
+                                                    v.rules_editor = None;
+                                                    v.error = false;
+                                                    v.status = tf(
+                                                        "swf.live.worldRulesApplied",
+                                                        &[count.to_string()],
+                                                    );
+                                                    v.reload_with(ReloadMode::Current, w, cx);
+                                                }
+                                                Err(e) => v.fail(e),
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    button("toggle-rule-list")
+                                        .small()
+                                        .label(t(if self.rules_list {
+                                            "swf.live.worldJSON"
+                                        } else {
+                                            "swf.live.worldList"
+                                        }))
+                                        .render(&p)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.rules_list = !v.rules_list;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    button("sample-world-rules")
+                                        .small()
+                                        .disabled(busy)
+                                        .label(sample_label)
+                                        .render(&p)
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            let raw = draft.read(cx).value();
+                                            match insert_template(&raw, &v.movie.rule_scene) {
+                                                Ok(Some(text)) => {
+                                                    v.rules_editor = Some(cx.new(|cx| {
+                                                        EditorState::new(w, cx).default_value(text)
+                                                    }));
+                                                    v.error = false;
+                                                    v.status = t("swf.live.worldRulesDraft");
+                                                }
+                                                Ok(None) => {
+                                                    v.error = false;
+                                                    v.status = t("swf.live.worldRulesPresent");
+                                                }
+                                                Err(e) => v.fail(e),
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    button("clear-world-rules")
+                                        .small()
+                                        .disabled(busy)
+                                        .label(t("swf.live.worldRulesClear"))
+                                        .render(&p)
+                                        .on_click(cx.listener(|v, _, w, cx| {
+                                            v.shared_events.lock().unwrap().clear();
+                                            v.rules_editor = None;
+                                            v.error = false;
+                                            v.status = t("swf.live.worldRulesCleared");
+                                            v.reload_with(ReloadMode::Current, w, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(show_world, |el| {
+                        el.child(div().text_color(p.ink3).child(self.world_summary()))
+                    })
+                    .into_any_element()
+            };
+            root = root.child(
                 v_flex()
                     .w(relative(0.48))
                     .min_w(px(350.))
@@ -2146,6 +2471,7 @@ impl Render for Inspector {
                     .bg(p.panel)
                     .rounded(p.radius())
                     .p_2()
+                    .child(runtime_bar)
                     .child(tabs)
                     .child(right)
                     .child(crate::widgets::with_tip(
@@ -2159,7 +2485,9 @@ impl Render for Inspector {
                         self.status.clone(),
                     ))
                     .child(self.log(&p, cx)),
-            )
+            );
+        }
+        root
     }
 }
 
@@ -2440,6 +2768,26 @@ mod value_tests {
         assert_eq!(rules[0]["scene"], "chat");
         assert_eq!(rules[1]["calls"][1]["name"], "setDpsText");
         assert!(super::insert_template("[", "dpsui").is_err());
+    }
+
+    #[test]
+    fn build_replay_and_duplicate_ready_guards() {
+        use super::{build_replay, is_duplicate_ready, ReplayOrigin};
+        use std::collections::VecDeque;
+        assert!(build_replay(VecDeque::new(), vec![], ReplayOrigin::Auto).is_err());
+        assert!(build_replay(VecDeque::from(vec![json!({"bad":1})]), vec![], ReplayOrigin::Auto).is_err());
+        let ok = build_replay(
+            VecDeque::from(vec![json!({"advanceFrames":5}), json!({"invoke":"noop","args":[]})]),
+            vec![],
+            ReplayOrigin::Auto,
+        )
+        .unwrap();
+        assert_eq!(ok.origin, ReplayOrigin::Auto);
+        assert_eq!(ok.total, 2);
+        assert_eq!(ok.index, 0);
+        assert!(!is_duplicate_ready(false, 0, 1));
+        assert!(!is_duplicate_ready(true, 1, 2));
+        assert!(is_duplicate_ready(true, 2, 2));
     }
 
     #[test]

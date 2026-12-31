@@ -293,6 +293,7 @@ pub struct Workspace {
     loading: bool,
     exporting: bool,
     scripts: bool,
+    page_visible: bool,
     status: String,
     diagnostics: String,
     folder: Option<PathBuf>,
@@ -305,15 +306,41 @@ impl Workspace {
         });
     }
 
-    pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn enter(&mut self) {
+        self.page_visible = true;
+    }
+    pub(crate) fn stop_preview(&mut self, cx: &mut Context<Self>) {
         self.inspector.take();
         cx.notify();
     }
+    pub(crate) fn leave(&mut self, cx: &mut Context<Self>) {
+        self.page_visible = false;
+        self.stop_preview(cx);
+    }
     pub(crate) fn game_dir(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.game_dir != dir {
-            self.leave(cx);
+            self.stop_preview(cx);
             self.game_dir = dir;
         }
+    }
+    fn start_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !should_auto_start(
+            true,
+            self.page_visible,
+            self.doc.is_some(),
+            self.movie.is_some(),
+            self.inspector.is_some(),
+        ) {
+            return;
+        }
+        let Some(movie) = self.movie.clone() else {
+            return;
+        };
+        let dir = self.game_dir.clone();
+        let world = self.shared_world.clone();
+        let events = self.shared_events.clone();
+        self.inspector = Some(cx.new(|cx| Inspector::new(movie, dir, world, events, w, cx)));
+        cx.notify();
     }
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("swf.search")));
@@ -402,6 +429,7 @@ impl Workspace {
             loading: false,
             exporting: false,
             scripts: true,
+            page_visible: true,
             status: String::new(),
             diagnostics: String::new(),
             folder: None,
@@ -698,7 +726,8 @@ impl Workspace {
                         this.archive = archive;
                         this.diagnostics = doc.warnings.join("\n");
                         this.rebuild_indexes(&doc);
-                        this.doc = Some(Arc::from(doc))
+                        this.doc = Some(Arc::from(doc));
+                        this.start_preview(w, cx);
                     }
                     Err(e) => this.status = e,
                 }
@@ -1159,6 +1188,19 @@ impl Render for Workspace {
             );
         let mut actions_row: Option<gpui_kit::Div> = None;
         if let Some(d) = doc {
+            let previewing = self.inspector.is_some();
+            let preview_btn = crate::widgets::button("mode-preview")
+                .small()
+                .label(t("swf.live.modePreview"))
+                .disabled(self.movie.is_none())
+                .tip(t(if self.movie.is_none() {
+                    "swf.live.blocked"
+                } else {
+                    "swf.live.modePreview"
+                }));
+            let source_btn = crate::widgets::button("mode-source")
+                .small()
+                .label(t("swf.live.modeSource"));
             header_row = header_row
                 .child(
                     div()
@@ -1171,24 +1213,38 @@ impl Render for Workspace {
                         .child(d.name.clone()),
                 )
                 .child(
-                    crate::widgets::button("live-preview")
-                        .small()
-                        .label(t(if self.inspector.is_some() { "swf.live.stop" } else { "swf.live.start" }))
-                        .disabled(self.movie.is_none())
-                        .tip(t(if self.movie.is_none() { "swf.live.blocked" } else { "swf.live.start" }))
-                        .render(&p)
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            if this.inspector.take().is_none() {
-                                if let Some(movie) = this.movie.clone() {
-                                    let dir = this.game_dir.clone();
-                                    let world = this.shared_world.clone();
-                                    let events = this.shared_events.clone();
-                                    this.inspector = Some(cx.new(|cx| Inspector::new(movie, dir, world, events, w, cx)));
-                                }
-                            }
-                            cx.notify();
-                        })),
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            (if previewing {
+                                preview_btn.primary()
+                            } else {
+                                preview_btn
+                            })
+                            .render(&p)
+                            .on_click(cx.listener(|this, _, w, cx| this.start_preview(w, cx))),
+                        )
+                        .child(
+                            (if !previewing {
+                                source_btn.primary()
+                            } else {
+                                source_btn
+                            })
+                            .render(&p)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_preview(cx))),
+                        ),
                 )
+                .when(previewing, |el| {
+                    el.child(
+                        crate::widgets::button("live-preview")
+                            .small()
+                            .label(t("swf.live.stop"))
+                            .render(&p)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_preview(cx))),
+                    )
+                })
                 .child(
                     crate::widgets::button("close-swf")
                         .small()
@@ -1199,6 +1255,7 @@ impl Render for Workspace {
                         .on_click(cx.listener(|this, _, w, cx| this.reset(w, cx))),
                 );
 
+            if !previewing {
             actions_row = Some(
                 h_flex()
                     .flex_none()
@@ -1279,6 +1336,7 @@ impl Render for Workspace {
                     .child(export("fla", t("swf.fla"), Output::Fla(scripts), false))
                     .child(export("xfl", t("swf.xfl"), Output::Xfl(scripts), false)),
             );
+            }
         }
 
         let mut toolbar = v_flex()
@@ -1755,6 +1813,7 @@ impl Render for Workspace {
                 )
             });
 
+        let previewing = self.inspector.is_some();
         v_flex()
             .size_full()
             .px(px(22.))
@@ -1768,7 +1827,7 @@ impl Render for Workspace {
                 Some(panel) => el.child(panel.clone()),
                 None => el.child(body),
             })
-            .when(!self.diagnostics.is_empty(), |el| {
+            .when(!previewing && !self.diagnostics.is_empty(), |el| {
                 el.child(crate::widgets::with_tip(
                     div()
                         .text_size(px(11.5))
@@ -1783,8 +1842,18 @@ impl Render for Workspace {
                     self.diagnostics.clone(),
                 ))
             })
-            .child(footer)
+            .when(!previewing, |el| el.child(footer))
     }
+}
+
+fn should_auto_start(
+    ticket_matches: bool,
+    page_visible: bool,
+    has_doc: bool,
+    has_movie: bool,
+    has_inspector: bool,
+) -> bool {
+    ticket_matches && page_visible && has_doc && has_movie && !has_inspector
 }
 
 #[cfg(test)]
@@ -1840,6 +1909,17 @@ mod tests {
         for file in ["inside.swf", "as3_loader.swf"] {
             assert!(matches!(open(file), Opened::Movie(_, _, _)));
         }
+    }
+
+    #[test]
+    fn auto_start_guards_stale_hidden_and_ineligible_loads() {
+        use super::should_auto_start;
+        assert!(should_auto_start(true, true, true, true, false));
+        assert!(!should_auto_start(false, true, true, true, false));
+        assert!(!should_auto_start(true, false, true, true, false));
+        assert!(!should_auto_start(true, true, false, true, false));
+        assert!(!should_auto_start(true, true, true, false, false));
+        assert!(!should_auto_start(true, true, true, true, true));
     }
 
     #[test]

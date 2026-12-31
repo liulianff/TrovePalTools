@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "scenes": {
+    "inventory": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "_clear_focus", "args": [] },
+        { "invoke": "addCurrencyHeading", "args": ["Trove"] },
+        { "invoke": "clearSlots", "args": [] },
+        { "invoke": "setSlotCount", "args": [50, 50] },
+        { "invoke": "setSlotCount", "args": [150, 50] },
+        { "invoke": "initDisplay", "args": [null] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "charsheet": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "clearMastery", "args": [] },
+        { "invoke": "setName", "args": ["TrovePal"] },
+        { "invoke": "setTitle", "args": ["Explorer"] },
+        { "invoke": "setClassInfo", "args": ["Knight", 30, 5000, 80, false, 1, 0] },
+        { "invoke": "addStat", "args": [0, "Power Rank", "12500", "", false] },
+        { "invoke": "addStat", "args": [1, "Health", "42000", "", false] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "marketplace": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "addCurrency", "args": ["Flux", "", 0] },
+        { "invoke": "setSearchString", "args": [""] },
+        { "invoke": "setSellTab", "args": [] },
+        { "advanceFrames": 4 },
+        { "invoke": "getListingFee", "args": [100] },
+        { "invoke": "setBuyTab", "args": [] },
+        { "advanceFrames": 4 }
+      ]
+    },
+    "dpsui": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setDamageText", "args": ["Trove"] },
+        { "invoke": "setDpsText", "args": ["Trove"] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "tinyquestui": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "resetFocus", "args": [] },
+        { "invoke": "setSectionData", "args": [0, 1, "Daily quests", "Local", false] },
+        { "advanceFrames": 4 },
+        { "invoke": "setQuestName", "args": [0, 0, "Collect crystals"] },
+        { "invoke": "setQuestId", "args": [0, 0, 42] },
+        { "invoke": "setQuestDesc", "args": [0, 0, "Find 10 crystals"] },
+        { "invoke": "setProgress", "args": [0, 0, 6, 10] },
+        { "invoke": "setProgressText", "args": [0, 0, "6 / 10"] },
+        { "invoke": "clearRewards", "args": [] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "tooltip": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "CLEAR", "args": [] },
+        { "invoke": "NEW_ROW", "args": [] },
+        { "invoke": "ADD_STAT", "args": ["Power", "123", 16777215, 0] },
+        { "invoke": "REDRAW", "args": [] },
+        { "invoke": "getPrimaryPanelWidth", "args": [] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "worldtooltip": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "CLEAR", "args": [] },
+        { "invoke": "NEW_ROW", "args": [] },
+        { "invoke": "ADD_STAT", "args": ["Power", "123", 16777215, 0] },
+        { "invoke": "REDRAW", "args": [] },
+        { "invoke": "getPrimaryPanelWidth", "args": [] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "draghost": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "_clear_focus", "args": [] },
+        { "invoke": "DRAGHOST.SETTEXTURENAME", "args": ["preview"] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "reticle": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "FUEL_UPDATED", "args": [75, 100] },
+        { "invoke": "_clear_focus", "args": [] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "progression": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "clearMarkers", "args": [] },
+        { "invoke": "clearRewards", "args": [] },
+        { "invoke": "moveMap", "args": [1, 1] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "npcstore": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "ResetInternalWallet", "args": [] },
+        { "invoke": "hideTooltip", "args": [] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "pressstart": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "SET_ACCOUNT_NAME", "args": ["Trove"] },
+        { "invoke": "SET_LATEST_NEWS_STATUS", "args": [true] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "eulaui": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setViewOnly", "args": [true] },
+        { "invoke": "ON_RESIZE", "args": [1280, 720] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "forge": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "RESET_INGREDIENTS", "args": [] },
+        { "invoke": "highlightSelection", "args": [0] },
+        { "invoke": "highlightSelection", "args": [-1] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "escapewindow": {
+      "simulate": true,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "highlightSelection", "args": [0] },
+        { "invoke": "setTutorial", "args": [true] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "accountlinking": { "simulate": true, "steps": [] },
+    "communityleaderboard": { "simulate": true, "steps": [] },
+    "crafting": { "simulate": true, "steps": [] },
+    "credits": { "simulate": true, "steps": [] },
+    "delveselectorui": { "simulate": true, "steps": [] },
+    "dropprompt": { "simulate": true, "steps": [] },
+    "friendslist": { "simulate": true, "steps": [] },
+    "hotbar": { "simulate": true, "steps": [] },
+    "kiwistore": { "simulate": true, "steps": [] },
+    "likedworlds": { "simulate": true, "steps": [] },
+    "modloader": { "simulate": true, "steps": [] },
+    "moduleloadout": { "simulate": true, "steps": [] },
+    "pvpscorecard": { "simulate": true, "steps": [] },
+    "recipeconsumeprompt": { "simulate": true, "steps": [] },
+    "royalescorecard": { "simulate": true, "steps": [] },
+    "settings": { "simulate": true, "steps": [] },
+    "tinyquestofferui": { "simulate": true, "steps": [] },
+    "trade": { "simulate": true, "steps": [] }
+  }
+}

@@ -545,11 +545,17 @@ impl AppShell {
     ) -> Entity<crate::swf::Workspace> {
         let dir = self.configured_game_dir();
         if let Some(swf) = &self.swf {
-            swf.update(cx, |view, cx| view.game_dir(dir, cx));
+            swf.update(cx, |view, cx| {
+                view.enter();
+                view.game_dir(dir, cx);
+            });
             return swf.clone();
         }
         let swf = cx.new(|cx| crate::swf::Workspace::new(window, cx));
-        swf.update(cx, |view, cx| view.game_dir(dir, cx));
+        swf.update(cx, |view, cx| {
+            view.enter();
+            view.game_dir(dir, cx);
+        });
         self.swf = Some(swf.clone());
         swf
     }
