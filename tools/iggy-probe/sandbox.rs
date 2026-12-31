@@ -422,7 +422,17 @@ pub fn launch(
     chinese: bool,
     textures: Option<&Path>,
 ) -> io::Result<Child> {
-    launch_timed(dir, scene, size, chinese, textures, 0)
+    launch_with_icons(dir, scene, size, chinese, textures, false)
+}
+pub fn launch_with_icons(
+    dir: &Path,
+    scene: &str,
+    size: usize,
+    chinese: bool,
+    textures: Option<&Path>,
+    stage_icons: bool,
+) -> io::Result<Child> {
+    launch_timed_inner(dir, scene, size, chinese, textures, 0, stage_icons)
 }
 #[doc(hidden)]
 pub fn launch_timed(
@@ -432,6 +442,17 @@ pub fn launch_timed(
     chinese: bool,
     textures: Option<&Path>,
     seconds: u64,
+) -> io::Result<Child> {
+    launch_timed_inner(dir, scene, size, chinese, textures, seconds, false)
+}
+fn launch_timed_inner(
+    dir: &Path,
+    scene: &str,
+    size: usize,
+    chinese: bool,
+    textures: Option<&Path>,
+    seconds: u64,
+    stage_icons: bool,
 ) -> io::Result<Child> {
     use super::embedded;
     if !embedded::valid_scene(scene) || !(8..=embedded::MAX_MOVIE).contains(&size) {
@@ -450,9 +471,12 @@ pub fn launch_timed(
             embedded::verify_dll(stage)?;
             fs::write(stage.join("shared.bin"), embedded::shared(dir)?)?;
             fs::write(stage.join("text.tsv"), text)?;
-            if scene == "custom" && matches!(size, 602496 | 491692 | 931604 | 219235) {
+            if stage_icons {
                 if let Err(e) = embedded::item_icons::stage(dir, stage) {
                     eprintln!("Local icon staging: {e}");
+                }
+                if let Err(e) = embedded::stage_item_locale(dir, stage, locale) {
+                    eprintln!("Local item locale staging: {e}");
                 }
             }
             if let Some(root) = textures {

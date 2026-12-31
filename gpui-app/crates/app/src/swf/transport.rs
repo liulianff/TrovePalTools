@@ -164,12 +164,13 @@ impl Connection {
                 }
                 let scene = if console { "console" } else { movie.scene };
                 let root = output().join("textures");
-                let mut child = iggy_preview::sandbox::launch(
+                let mut child = iggy_preview::sandbox::launch_with_icons(
                     &dir,
                     scene,
                     movie.bytes.len(),
                     chinese,
                     textures.then_some(root.as_path()),
+                    iggy_preview::embedded::uses_item_icons(&movie.bytes),
                 )?;
                 let mut stdin = child.input.take().unwrap();
                 let stdout = child.output.take().unwrap();

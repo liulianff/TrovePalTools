@@ -19,6 +19,7 @@ mod dynamic_host;
 mod host_scene;
 struct Session {
     world: dynamic_host::World,
+    world_seed: J,
     full: bool,
     audit: bool,
     simulate: bool,
@@ -81,6 +82,7 @@ pub fn start(bytes: &[u8]) {
 
     DEBUG.replace(Some(Session {
         world: Default::default(),
+        world_seed: config.get("world").cloned().unwrap_or(J::Null),
         full: config["full"] == true,
         simulate: config["simulate"] == true,
         platform_override: false,
@@ -110,6 +112,21 @@ pub fn reset(bytes: &[u8]) -> Option<Vec<u8>> {
     with(|s| {
         s.platform_override = false;
         s.world = Default::default();
+        let locale_json = {
+            #[cfg(feature = "embedded")]
+            {
+                super::embedded::ASSETS
+                    .get()
+                    .map(|a| a.item_locale.clone())
+                    .unwrap_or(J::Null)
+            }
+            #[cfg(not(feature = "embedded"))]
+            {
+                J::Null
+            }
+        };
+        let seed = s.world_seed.clone();
+        s.world.hydrate(&seed, &locale_json);
     });
     let mut resources: Vec<String> = vec![];
     #[cfg(feature = "embedded")]
@@ -122,10 +139,7 @@ pub fn reset(bytes: &[u8]) -> Option<Vec<u8>> {
                 with(|s| s.platform_override = true);
             } else {
                 let mut icons = String::new();
-                if matches!(
-                    scene,
-                    "inventory" | "marketplace" | "charsheet" | "tinyquestui"
-                ) {
+                if crate::items::catalog().uses_icons(scene) {
                     (icons, resources) = super::embedded::item_icons::load();
                 }
                 fixture = host_scene::prepare(bytes, scene, &icons)
@@ -689,6 +703,9 @@ pub unsafe fn poll(player: P, mut invoke: impl FnMut(&str, &[Value])) -> usize {
             }
         }
     }
+    if let Some(state) = with(|s| s.world.take_world_update()).flatten() {
+        send(json!({"event":"world","state":state}));
+    }
     let Some(command) = with(|d| d.commands.try_recv()) else {
         return 0;
     };
@@ -711,6 +728,9 @@ pub unsafe fn poll(player: P, mut invoke: impl FnMut(&str, &[Value])) -> usize {
                 d.rules = checked_rules(&cmd["rules"]);
                 d.full = cmd["full"] == true;
                 d.simulate = cmd["simulate"] == true;
+                if let Some(world) = cmd.get("world") {
+                    d.world_seed = world.clone();
+                }
             });
             return 3;
         }

@@ -93,6 +93,7 @@ impl Replay {
 pub(super) struct Inspector {
     movie: Movie,
     dir: Option<PathBuf>,
+    shared_world: Arc<std::sync::Mutex<J>>,
     console: bool,
     chinese: bool,
     textures: bool,
@@ -251,6 +252,7 @@ impl Inspector {
     pub(super) fn new(
         movie: Movie,
         dir: Option<PathBuf>,
+        shared_world: Arc<std::sync::Mutex<J>>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -316,6 +318,7 @@ impl Inspector {
             wake,
             movie,
             dir,
+            shared_world,
             console: false,
             chinese: trovepal_core::i18n::current().starts_with("zh"),
             textures: false,
@@ -588,7 +591,8 @@ impl Inspector {
         self.started = Instant::now();
         self.pending = None;
         self.release(w);
-        self.send(json!({"op":"reload","rules":self.host.applied,"full":self.full,"simulate":replay && self.simulated_scene()}));
+        let world = self.shared_world.lock().unwrap().clone();
+        self.send(json!({"op":"reload","rules":self.host.applied,"full":self.full,"simulate":replay && self.simulated_scene(),"world":world}));
     }
     fn next(&mut self) {
         let Some(replay) = &mut self.replay else {
@@ -630,8 +634,14 @@ impl Inspector {
                 self.selected.clear();
                 self.fields.clear();
                 self.browsing = true;
+                let world = self.shared_world.lock().unwrap().clone();
                 self.send(json!({"op":"configure","rules":self.host.applied,
-                    "localChat":self.movie.scene=="chat"}));
+                    "localChat":self.movie.scene=="chat","world":world}));
+            }
+            "world" => {
+                if let Some(state) = v.get("state") {
+                    *self.shared_world.lock().unwrap() = state.clone();
+                }
             }
             "start" => {
                 self.host.state = iggy_preview::host_rules::INITIAL.into();

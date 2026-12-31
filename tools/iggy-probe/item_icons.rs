@@ -1,47 +1,68 @@
-//! Read only named blueprints. The worker never receives an archive path.
+//! Read only blueprints declared in items.json. The worker never receives an archive path.
 use super::{hash, number, ZlibDecoder};
 use std::{
+    collections::BTreeMap,
     fmt::Write,
     fs,
     io::{self, Read},
     path::Path,
 };
 
-const ITEMS: [&str; 5] = [
-    "item_fluxrock_01.blueprint",
-    "item_currency_crystal_small.blueprint",
-    "item_crafting_pearl.blueprint",
-    "item_currency_clubit.blueprint",
-    "equipment_weapon_1h_sword_364.blueprint",
-];
-
 pub(crate) fn stage(root: &Path, out: &Path) -> io::Result<()> {
+    let catalog = crate::items::catalog();
     let dir = root.join("blueprints");
     let index = fs::read(dir.join("index.tfi"))?;
+    let mut wanted: BTreeMap<&str, usize> = BTreeMap::new();
+    for item in &catalog.items {
+        wanted.insert(item.blueprint.as_str(), item.code);
+    }
+    let mut by_part: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
     let mut r = index.as_slice();
-    let mut found = [false; ITEMS.len()];
     while !r.is_empty() {
         let len = number(&mut r)?;
         let (key, rest) = r.split_at_checked(len).ok_or(io::ErrorKind::InvalidData)?;
         r = rest;
-        let (part, offset, len, _) = (
+        let (part, offset, block_len, _) = (
             number(&mut r)?,
             number(&mut r)?,
             number(&mut r)?,
             number(&mut r)?,
         );
-        let Some(id) = ITEMS.iter().position(|s| s.as_bytes() == key) else {
+        let Ok(name) = std::str::from_utf8(key) else {
             continue;
         };
-        if found[id] || offset > 32 << 20 || !(10..=65536).contains(&len) {
+        let Some(&code) = wanted.get(name) else {
+            continue;
+        };
+        if offset > 64 << 20 || !(10..=65536).contains(&block_len) {
             continue;
         }
-        found[id] = true;
+        wanted.remove(name);
+        by_part
+            .entry(part)
+            .or_default()
+            .push((code, offset, block_len));
+    }
+    for (part, mut entries) in by_part {
+        entries.sort_by_key(|&(_, offset, _)| offset);
         let mut stream = ZlibDecoder::new(fs::File::open(dir.join(format!("archive{part}.tfa")))?);
-        io::copy(&mut stream.by_ref().take(offset as u64), &mut io::sink())?;
-        let mut block = vec![0; len];
-        stream.read_exact(&mut block)?;
-        fs::write(out.join(ITEMS[id]), block)?;
+        let mut cursor = 0u64;
+        for (code, offset, block_len) in entries {
+            let start = offset as u64;
+            if start > cursor {
+                io::copy(&mut stream.by_ref().take(start - cursor), &mut io::sink())?;
+                cursor = start;
+            }
+            if start < cursor {
+                continue;
+            }
+            let mut block = vec![0; block_len];
+            stream.read_exact(&mut block)?;
+            cursor += block_len as u64;
+            if let Some(item) = catalog.by_code(code) {
+                fs::write(out.join(&item.blueprint), block)?;
+            }
+        }
     }
     Ok(())
 }
@@ -118,14 +139,16 @@ fn render(b: &[u8]) -> Option<String> {
     }
     (!result.is_empty()).then_some(result)
 }
+
 pub(crate) fn load() -> (String, Vec<String>) {
     let mut sources = vec![];
     let mut icons = vec![];
-    for key in ITEMS {
+    for item in &crate::items::catalog().items {
+        let key = item.blueprint.as_str();
         let raw = fs::read(key);
         let state = raw.as_ref().map(|v| v.len()).map_err(|e| e.to_string());
-        let item = raw.ok().and_then(|b| Some((render(&b)?, hash(&b))));
-        if let Some((runs, sha)) = item {
+        let rendered = raw.ok().and_then(|b| Some((render(&b)?, hash(&b))));
+        if let Some((runs, sha)) = rendered {
             icons.push(runs);
             sources.push(format!("{key} {sha}"))
         } else {
@@ -135,6 +158,7 @@ pub(crate) fn load() -> (String, Vec<String>) {
     }
     (icons.join("|"), sources)
 }
+
 #[cfg(test)]
 mod tests {
     #[test]

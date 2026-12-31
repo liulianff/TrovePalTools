@@ -1,0 +1,725 @@
+//! Data-driven Trove item catalog, official game-locale resolution,
+//! stat calculation, market filtering, declarative scene events,
+//! and cross-SWF shared world state.
+use serde_json::{json, Value as J};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::OnceLock,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub power_rank: i64,
+    pub health: i64,
+    pub damage: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct StatKeys {
+    pub power_rank: String,
+    pub health: String,
+    pub damage: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: String,
+    pub code: usize,
+    pub fallback: String,
+    pub name_key: String,
+    pub desc_key: String,
+    pub category: String,
+    pub category_id: i64,
+    pub rarity: u32,
+    pub rarity_key: String,
+    pub color: u32,
+    pub blueprint: String,
+    pub equip_slot: Option<String>,
+    pub default_qty: u32,
+    pub base_price: u64,
+    pub stats: Stats,
+}
+
+#[derive(Clone, Debug)]
+pub struct MarketListing {
+    pub id: usize,
+    pub item_id: String,
+    pub qty: u32,
+    pub price: u64,
+    pub seller: String,
+    pub tag: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SceneEventRule {
+    pub scene: String,
+    pub event: String,
+    pub calls: Vec<(String, J)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    pub version: u64,
+    pub icon_scenes: Vec<String>,
+    pub stat_keys: StatKeys,
+    pub base_stats: Stats,
+    pub items: Vec<Item>,
+    pub initial_inventory: BTreeMap<usize, (String, u32)>,
+    pub initial_equipment: BTreeMap<String, String>,
+    pub initial_market: Vec<MarketListing>,
+    pub scene_events: Vec<SceneEventRule>,
+}
+
+/// Official game strings staged from Live/languages/{en,<locale>}/*.tfa.
+#[derive(Clone, Debug, Default)]
+pub struct LocaleMap {
+    pub en: BTreeMap<String, String>,
+    pub active: BTreeMap<String, String>,
+}
+
+impl LocaleMap {
+    pub fn from_json(v: &J) -> Self {
+        let read_map = |name: &str| {
+            let mut m = BTreeMap::new();
+            if let Some(obj) = v.get(name).and_then(J::as_object) {
+                for (k, val) in obj {
+                    if let Some(s) = val.as_str() {
+                        m.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            m
+        };
+        Self {
+            en: read_map("en"),
+            active: read_map("active"),
+        }
+    }
+
+    pub fn active_or_en<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        if key.is_empty() {
+            return fallback;
+        }
+        self.active
+            .get(key)
+            .or_else(|| self.en.get(key))
+            .map(String::as_str)
+            .unwrap_or(fallback)
+    }
+
+    pub fn en_or<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        if key.is_empty() {
+            return fallback;
+        }
+        self.en.get(key).map(String::as_str).unwrap_or(fallback)
+    }
+
+    pub fn both<'a>(&'a self, key: &str, fallback: &'a str) -> (&'a str, &'a str) {
+        (self.active_or_en(key, fallback), self.en_or(key, fallback))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldState {
+    pub inventory: BTreeMap<usize, (String, u32)>,
+    pub equipped: BTreeMap<String, String>,
+    pub quest_progress: usize,
+    pub selected_item: Option<String>,
+    pub flux: u64,
+}
+
+fn safe_blueprint(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.ends_with(".blueprint")
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']'))
+}
+
+fn parse_stats(v: &J) -> Stats {
+    Stats {
+        power_rank: v["power_rank"].as_i64().unwrap_or(0),
+        health: v["health"].as_i64().unwrap_or(0),
+        damage: v["damage"].as_i64().unwrap_or(0),
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let root: J = serde_json::from_str(include_str!("items.json")).expect("valid items.json");
+        let version = root["version"].as_u64().expect("items.json version");
+        assert_eq!(version, 1, "unsupported items.json version");
+        let icon_scenes: Vec<String> = root["iconScenes"]
+            .as_array()
+            .expect("iconScenes array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let stat_keys = StatKeys {
+            power_rank: root["statKeys"]["power_rank"]
+                .as_str()
+                .unwrap_or("$Stat_PowerRank")
+                .to_owned(),
+            health: root["statKeys"]["health"]
+                .as_str()
+                .unwrap_or("$Stat_MaxHealth")
+                .to_owned(),
+            damage: root["statKeys"]["damage"]
+                .as_str()
+                .unwrap_or("$Stat_PhysicalDamage")
+                .to_owned(),
+        };
+        let base_stats = parse_stats(&root["baseStats"]);
+        let mut seen_ids = HashSet::new();
+        let mut items = Vec::new();
+        for (expected_code, entry) in root["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .enumerate()
+        {
+            let id = entry["id"].as_str().expect("item id").to_owned();
+            let code = entry["code"].as_u64().expect("item code") as usize;
+            let blueprint = entry["blueprint"]
+                .as_str()
+                .expect("item blueprint")
+                .to_owned();
+            assert!(seen_ids.insert(id.clone()), "duplicate item id: {id}");
+            assert_eq!(code, expected_code, "item code must be sequential: {id}");
+            assert!(
+                safe_blueprint(&blueprint),
+                "unsafe blueprint filename: {blueprint}"
+            );
+            items.push(Item {
+                id,
+                code,
+                fallback: entry["fallback"].as_str().unwrap_or("").to_owned(),
+                name_key: entry["nameKey"].as_str().unwrap_or("").to_owned(),
+                desc_key: entry["descKey"].as_str().unwrap_or("").to_owned(),
+                category: entry["category"].as_str().unwrap_or("misc").to_owned(),
+                category_id: entry["categoryId"].as_i64().unwrap_or(0),
+                rarity: entry["rarity"].as_u64().unwrap_or(1) as u32,
+                rarity_key: entry["rarityKey"].as_str().unwrap_or("").to_owned(),
+                color: entry["color"].as_u64().unwrap_or(0xffffff) as u32,
+                blueprint,
+                equip_slot: entry["equipSlot"].as_str().map(str::to_owned),
+                default_qty: entry["defaultQty"].as_u64().unwrap_or(1) as u32,
+                base_price: entry["basePrice"].as_u64().unwrap_or(100),
+                stats: parse_stats(&entry["stats"]),
+            });
+        }
+        let mut initial_inventory = BTreeMap::new();
+        for entry in root["initialInventory"].as_array().into_iter().flatten() {
+            let slot = entry["slot"].as_u64().unwrap_or(usize::MAX as u64) as usize;
+            let Some(item_id) = entry["item"].as_str() else {
+                continue;
+            };
+            if slot < 150 && seen_ids.contains(item_id) {
+                let qty = entry["qty"].as_u64().unwrap_or(1).max(1) as u32;
+                initial_inventory.insert(slot, (item_id.to_owned(), qty));
+            }
+        }
+        let mut initial_equipment = BTreeMap::new();
+        if let Some(obj) = root["initialEquipment"].as_object() {
+            for (slot, val) in obj {
+                if let Some(item_id) = val.as_str() {
+                    if seen_ids.contains(item_id) {
+                        initial_equipment.insert(slot.clone(), item_id.to_owned());
+                    }
+                }
+            }
+        }
+        let mut initial_market = Vec::new();
+        for entry in root["initialMarket"].as_array().into_iter().flatten() {
+            let Some(item_id) = entry["item"].as_str() else {
+                continue;
+            };
+            if !seen_ids.contains(item_id) {
+                continue;
+            }
+            initial_market.push(MarketListing {
+                id: entry["id"].as_u64().unwrap_or(0) as usize,
+                item_id: item_id.to_owned(),
+                qty: entry["qty"].as_u64().unwrap_or(1).max(1) as u32,
+                price: entry["price"].as_u64().unwrap_or(100),
+                seller: entry["seller"].as_str().unwrap_or("Local").to_owned(),
+                tag: entry["tag"].as_str().unwrap_or("").to_owned(),
+            });
+        }
+        let mut scene_events = Vec::new();
+        for entry in root["sceneEvents"].as_array().into_iter().flatten() {
+            let (Some(scene), Some(event)) = (entry["scene"].as_str(), entry["event"].as_str())
+            else {
+                continue;
+            };
+            let calls = entry["calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    let name = c["name"].as_str()?.to_owned();
+                    let args = c.get("args").cloned().unwrap_or_else(|| json!([]));
+                    args.is_array().then_some((name, args))
+                })
+                .collect();
+            scene_events.push(SceneEventRule {
+                scene: scene.to_owned(),
+                event: event.to_owned(),
+                calls,
+            });
+        }
+        Catalog {
+            version,
+            icon_scenes,
+            stat_keys,
+            base_stats,
+            items,
+            initial_inventory,
+            initial_equipment,
+            initial_market,
+            scene_events,
+        }
+    })
+}
+
+impl Catalog {
+    pub fn locale_keys(&self) -> HashSet<&str> {
+        let mut keys = HashSet::new();
+        for k in [
+            self.stat_keys.power_rank.as_str(),
+            self.stat_keys.health.as_str(),
+            self.stat_keys.damage.as_str(),
+        ] {
+            if !k.is_empty() {
+                keys.insert(k);
+            }
+        }
+        for it in &self.items {
+            for k in [
+                it.name_key.as_str(),
+                it.desc_key.as_str(),
+                it.rarity_key.as_str(),
+            ] {
+                if !k.is_empty() {
+                    keys.insert(k);
+                }
+            }
+        }
+        keys
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&Item> {
+        self.items.iter().find(|it| it.id == id)
+    }
+
+    pub fn by_code(&self, code: usize) -> Option<&Item> {
+        self.items.get(code).filter(|it| it.code == code)
+    }
+
+    pub fn equip_options(&self, slot: &str) -> Vec<&Item> {
+        self.items
+            .iter()
+            .filter(|it| it.equip_slot.as_deref() == Some(slot))
+            .collect()
+    }
+
+    pub fn item_name<'a>(&self, item: &'a Item, loc: &'a LocaleMap) -> &'a str {
+        loc.active_or_en(&item.name_key, &item.fallback)
+    }
+
+    pub fn item_desc<'a>(&self, item: &'a Item, loc: &'a LocaleMap) -> &'a str {
+        loc.active_or_en(&item.desc_key, "")
+    }
+
+    pub fn rarity_label<'a>(&self, item: &'a Item, loc: &'a LocaleMap) -> &'a str {
+        let fb = item
+            .rarity_key
+            .strip_prefix("$Rarity_")
+            .unwrap_or(&item.category);
+        loc.active_or_en(&item.rarity_key, fb)
+    }
+
+    pub fn calc_stats(&self, equipped: &BTreeMap<String, String>) -> Stats {
+        let mut total = self.base_stats.clone();
+        for item_id in equipped.values() {
+            if let Some(it) = self.by_id(item_id) {
+                total.power_rank += it.stats.power_rank;
+                total.health += it.stats.health;
+                total.damage += it.stats.damage;
+            }
+        }
+        total
+    }
+
+    pub fn filter_market<'a>(
+        &'a self,
+        listings: &'a [MarketListing],
+        category_id: Option<i64>,
+        query: &str,
+        sort_desc: bool,
+        loc: &LocaleMap,
+    ) -> Vec<&'a MarketListing> {
+        let q = query.trim().to_lowercase();
+        let (rarity_filter, cat_filter, text_filter) = if let Some(rest) = q.strip_prefix("rarity:")
+        {
+            (Some(rest.trim()), None, "")
+        } else if let Some(rest) = q.strip_prefix("cat:") {
+            (None, Some(rest.trim()), "")
+        } else {
+            (None, None, q.as_str())
+        };
+        let mut hits: Vec<&MarketListing> = listings
+            .iter()
+            .filter(|l| {
+                let Some(it) = self.by_id(&l.item_id) else {
+                    return false;
+                };
+                if let Some(cid) = category_id {
+                    if cid > 0 && it.category_id != cid {
+                        return false;
+                    }
+                }
+                let rarity_fb = it.rarity_key.strip_prefix("$Rarity_").unwrap_or("");
+                let (rarity_act, rarity_en) = loc.both(&it.rarity_key, rarity_fb);
+                if let Some(rf) = rarity_filter {
+                    return rarity_act.to_lowercase().contains(rf)
+                        || rarity_en.to_lowercase().contains(rf);
+                }
+                if let Some(cf) = cat_filter {
+                    return it.category.to_lowercase().contains(cf);
+                }
+                if text_filter.is_empty() {
+                    return true;
+                }
+                let (name_act, name_en) = loc.both(&it.name_key, &it.fallback);
+                let (desc_act, desc_en) = loc.both(&it.desc_key, "");
+                let hay = format!(
+                    "{name_act} {name_en} {} {rarity_act} {rarity_en} {desc_act} {desc_en}",
+                    it.category
+                )
+                .to_lowercase();
+                hay.contains(text_filter)
+            })
+            .collect();
+        if sort_desc {
+            hits.sort_by(|a, b| b.price.cmp(&a.price).then_with(|| b.id.cmp(&a.id)));
+        } else {
+            hits.sort_by(|a, b| a.price.cmp(&b.price).then_with(|| a.id.cmp(&b.id)));
+        }
+        hits
+    }
+
+    pub fn tooltip_fields(&self, item: &Item, loc: &LocaleMap) -> (String, String, u32, String, String) {
+        let title = self.item_name(item, loc).to_owned();
+        let rarity = format!("{} · {}", self.rarity_label(item, loc), item.category);
+        let desc = truncate_chars(self.item_desc(item, loc), 140);
+        let mut parts = Vec::new();
+        if item.stats.power_rank != 0 {
+            let lbl = loc.active_or_en(&self.stat_keys.power_rank, "Power Rank");
+            parts.push(format!("{lbl} +{}", item.stats.power_rank));
+        }
+        if item.stats.health != 0 {
+            let lbl = loc.active_or_en(&self.stat_keys.health, "Maximum Health");
+            parts.push(format!("{lbl} +{}", item.stats.health));
+        }
+        if item.stats.damage != 0 {
+            let lbl = loc.active_or_en(&self.stat_keys.damage, "Physical Damage");
+            parts.push(format!("{lbl} +{}", item.stats.damage));
+        }
+        let stats_line = if parts.is_empty() {
+            let flux_lbl = loc.active_or_en("$prefabs_item_crafting_flux_item_name", "Flux");
+            format!("{} {flux_lbl}", item.base_price)
+        } else {
+            parts.join("  |  ")
+        };
+        (title, rarity, item.color, desc, stats_line)
+    }
+
+    pub fn uses_icons(&self, scene: &str) -> bool {
+        self.icon_scenes.iter().any(|s| s == scene)
+    }
+}
+
+impl WorldState {
+    pub fn from_catalog(cat: &Catalog) -> Self {
+        Self {
+            inventory: cat.initial_inventory.clone(),
+            equipped: cat.initial_equipment.clone(),
+            quest_progress: 0,
+            selected_item: None,
+            flux: 5000,
+        }
+    }
+
+    pub fn to_json(&self) -> J {
+        let mut inv = serde_json::Map::new();
+        for (slot, (id, qty)) in &self.inventory {
+            inv.insert(slot.to_string(), json!([id, qty]));
+        }
+        let mut eq = serde_json::Map::new();
+        for (slot, id) in &self.equipped {
+            eq.insert(slot.clone(), json!(id));
+        }
+        json!({
+            "inventory": inv,
+            "equipped": eq,
+            "questProgress": self.quest_progress,
+            "selectedItem": self.selected_item,
+            "flux": self.flux,
+        })
+    }
+
+    pub fn from_json(v: &J, cat: &Catalog) -> Self {
+        let mut state = Self::from_catalog(cat);
+        let Some(obj) = v.as_object() else {
+            return state;
+        };
+        if let Some(inv_obj) = obj.get("inventory").and_then(J::as_object) {
+            let mut parsed = BTreeMap::new();
+            for (k, val) in inv_obj.iter().take(150) {
+                let Ok(slot) = k.parse::<usize>() else {
+                    continue;
+                };
+                if slot >= 150 {
+                    continue;
+                }
+                let Some(arr) = val.as_array() else {
+                    continue;
+                };
+                if arr.len() != 2 {
+                    continue;
+                }
+                let Some(id) = arr[0].as_str() else {
+                    continue;
+                };
+                if cat.by_id(id).is_none() {
+                    continue;
+                }
+                let qty = arr[1].as_u64().unwrap_or(1).clamp(1, 999_999) as u32;
+                parsed.insert(slot, (id.to_owned(), qty));
+            }
+            if !parsed.is_empty() {
+                state.inventory = parsed;
+            }
+        }
+        if let Some(eq_obj) = obj.get("equipped").and_then(J::as_object) {
+            state.equipped.clear();
+            for (slot, val) in eq_obj.iter().take(16) {
+                if !matches!(slot.as_str(), "weapon" | "hat" | "face") {
+                    continue;
+                }
+                if let Some(id) = val.as_str() {
+                    if cat
+                        .by_id(id)
+                        .is_some_and(|it| it.equip_slot.as_deref() == Some(slot.as_str()))
+                    {
+                        state.equipped.insert(slot.clone(), id.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(q) = obj.get("questProgress").and_then(J::as_u64) {
+            state.quest_progress = (q as usize).min(10);
+        }
+        if let Some(sel) = obj.get("selectedItem").and_then(J::as_str) {
+            if cat.by_id(sel).is_some() {
+                state.selected_item = Some(sel.to_owned());
+            }
+        }
+        if let Some(f) = obj.get("flux").and_then(J::as_u64) {
+            state.flux = f.min(999_999_999);
+        }
+        state
+    }
+
+    pub fn swap_slots(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= 150 || to >= 150 {
+            return false;
+        }
+        let a = self.inventory.remove(&from);
+        let b = self.inventory.remove(&to);
+        if a.is_none() && b.is_none() {
+            return false;
+        }
+        if let Some(item_a) = a {
+            self.inventory.insert(to, item_a);
+        }
+        if let Some(item_b) = b {
+            self.inventory.insert(from, item_b);
+        }
+        true
+    }
+
+    pub fn cycle_equip(&mut self, slot: &str, cat: &Catalog) -> Option<String> {
+        let options = cat.equip_options(slot);
+        if options.is_empty() {
+            return None;
+        }
+        let next = match self.equipped.get(slot).map(String::as_str) {
+            None => Some(options[0].id.clone()),
+            Some(current) => {
+                let idx = options.iter().position(|it| it.id == current);
+                match idx {
+                    Some(i) if i + 1 < options.len() => Some(options[i + 1].id.clone()),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(ref id) = next {
+            self.equipped.insert(slot.to_owned(), id.clone());
+        } else {
+            self.equipped.remove(slot);
+        }
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_locale() -> LocaleMap {
+        LocaleMap::from_json(&json!({
+            "en": {
+                "$prefabs_item_crafting_flux_item_name": "Flux",
+                "$prefabs_item_crafting_pearl_item_name": "Pearl of Wisdom",
+                "$Rarity_Uncommon": "Uncommon",
+                "$Rarity_Crystal": "Crystal",
+                "$Stat_PowerRank": "Power Rank"
+            },
+            "active": {
+                "$prefabs_item_crafting_flux_item_name": "原晶",
+                "$prefabs_item_crafting_pearl_item_name": "智慧珍珠",
+                "$Rarity_Uncommon": "罕见",
+                "$Stat_PowerRank": "战斗力"
+            }
+        }))
+    }
+
+    #[test]
+    fn catalog_loads_and_validates_all_16_items() {
+        let cat = catalog();
+        assert_eq!(cat.version, 1);
+        assert_eq!(cat.items.len(), 16);
+        assert_eq!(cat.by_code(0).unwrap().id, "flux");
+        assert_eq!(cat.by_code(4).unwrap().id, "sword_crystal");
+        assert!(cat.uses_icons("inventory"));
+        assert!(!cat.uses_icons("chat"));
+        assert_eq!(cat.initial_market.len(), 25);
+        assert!(cat.locale_keys().contains("$prefabs_item_crafting_flux_item_name"));
+        assert!(cat.locale_keys().contains("$Rarity_Crystal"));
+        assert!(cat.locale_keys().contains("$Stat_PowerRank"));
+    }
+
+    #[test]
+    fn locale_map_prefers_official_active_then_en_then_fallback() {
+        let cat = catalog();
+        let loc = mock_locale();
+        let flux = cat.by_id("flux").unwrap();
+        assert_eq!(cat.item_name(flux, &loc), "原晶");
+        assert_eq!(cat.rarity_label(flux, &loc), "罕见");
+        let sword = cat.by_id("sword_crystal").unwrap();
+        assert_eq!(cat.item_name(sword, &loc), "Howlug Handler Blade");
+        assert_eq!(cat.rarity_label(sword, &loc), "Crystal");
+        let (_, _, _, _, stats) = cat.tooltip_fields(sword, &loc);
+        assert!(stats.contains("战斗力 +750"));
+    }
+
+    #[test]
+    fn equipment_stat_calculation_matches_catalog() {
+        let cat = catalog();
+        let mut world = WorldState::from_catalog(cat);
+        let base = cat.calc_stats(&world.equipped);
+        assert_eq!((base.power_rank, base.health), (12500, 42000));
+        assert_eq!(world.cycle_equip("weapon", cat).as_deref(), Some("sword_crystal"));
+        let w = cat.calc_stats(&world.equipped);
+        assert_eq!((w.power_rank, w.health), (13250, 43800));
+        assert_eq!(world.cycle_equip("hat", cat).as_deref(), Some("hat_party"));
+        assert_eq!(world.cycle_equip("face", cat).as_deref(), Some("face_clubit"));
+        let full = cat.calc_stats(&world.equipped);
+        assert_eq!((full.power_rank, full.health), (14400, 48400));
+    }
+
+    #[test]
+    fn inventory_drag_drop_swaps_and_moves_slots() {
+        let cat = catalog();
+        let mut world = WorldState::from_catalog(cat);
+        assert!(world.swap_slots(0, 1));
+        assert_eq!(world.inventory[&0].0, "crystal");
+        assert_eq!(world.inventory[&1].0, "flux");
+        assert!(world.swap_slots(0, 20));
+        assert!(!world.inventory.contains_key(&0));
+        assert_eq!(world.inventory[&20].0, "crystal");
+        assert!(!world.swap_slots(99, 98));
+        assert!(!world.swap_slots(1, 1));
+        assert!(!world.swap_slots(1, 150));
+    }
+
+    #[test]
+    fn market_filters_by_official_locale_category_rarity_and_sort() {
+        let cat = catalog();
+        let loc = mock_locale();
+        assert_eq!(
+            cat.filter_market(&cat.initial_market, None, "", false, &loc)
+                .len(),
+            25
+        );
+        assert_eq!(
+            cat.filter_market(&cat.initial_market, None, "原晶", false, &loc)
+                .len(),
+            5
+        );
+        assert_eq!(
+            cat.filter_market(&cat.initial_market, Some(2), "", false, &loc)
+                .len(),
+            5
+        );
+        assert_eq!(
+            cat.filter_market(&cat.initial_market, None, "rarity:crystal", false, &loc)
+                .len(),
+            5
+        );
+        let desc = cat.filter_market(&cat.initial_market, None, "", true, &loc);
+        assert!(desc[0].price > desc[desc.len() - 1].price);
+        assert_eq!(desc[0].id, 24);
+    }
+
+    #[test]
+    fn world_state_json_roundtrip_and_sanitization() {
+        let cat = catalog();
+        let mut world = WorldState::from_catalog(cat);
+        world.equipped.insert("weapon".into(), "sword_crystal".into());
+        world.quest_progress = 7;
+        world.selected_item = Some("pearl".into());
+        let encoded = world.to_json();
+        let decoded = WorldState::from_json(&encoded, cat);
+        assert_eq!(decoded, world);
+
+        let dirty = json!({
+            "inventory": {"999": ["flux", 1], "0": ["unknown_item", 5]},
+            "equipped": {"weapon": "hat_party", "bogus": "sword_crystal"},
+            "questProgress": 99,
+            "selectedItem": "no_such_item"
+        });
+        let safe = WorldState::from_json(&dirty, cat);
+        assert!(safe.equipped.is_empty());
+        assert_eq!(safe.quest_progress, 10);
+        assert!(safe.selected_item.is_none());
+        assert!(!safe.inventory.is_empty());
+    }
+}

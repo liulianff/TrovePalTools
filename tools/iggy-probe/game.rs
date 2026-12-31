@@ -203,6 +203,8 @@ mod bridge;
 #[cfg(feature = "live")]
 pub mod host_rules;
 #[cfg(feature = "live")]
+pub mod items;
+#[cfg(feature = "live")]
 mod input;
 #[cfg(feature = "live")]
 mod live;

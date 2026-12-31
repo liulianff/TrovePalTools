@@ -10,7 +10,11 @@ pub(super) fn identify(bytes: &[u8]) -> Option<&'static str> {
     if !crate::sandbox::restricted() {
         return None;
     }
-    Some(match super::super::embedded::hash(bytes).as_str() {
+    scene_for_hash(&super::super::embedded::hash(bytes))
+}
+
+pub(crate) fn scene_for_hash(sha: &str) -> Option<&'static str> {
+    Some(match sha {
         "30FBAA3FD5208DAF0CC2906AE52C446C27B2F4143AEC7D4A539ACBA55F3D261F" => "tooltip",
         "537BCD47B07D3D0F1759E4D808D8EFFBEDAB7A92DE58E8DCE3EC3D114BE58D96" => "worldtooltip",
         "16F647E4F09EEE2666308FCAF01585A547FAE54870E545D9F0E8DCFE737BAAB6" => "draghost",

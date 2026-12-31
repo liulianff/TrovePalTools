@@ -44,6 +44,19 @@ const DLL: &str = "6FFA87B7613FA81A921552E922DAC277E4B39A68F9FB7686AF29E6792A6AD
 pub fn hash(b: &[u8]) -> String {
     format!("{:X}", Sha256::digest(b))
 }
+pub fn uses_item_icons(b: &[u8]) -> bool {
+    let sha = hash(b);
+    let scene = match sha.as_str() {
+        "9E570BD7050E0D91B526B4B569D4DAFAB7B1B29326605C12F67FDAE421C5A656" => Some("inventory"),
+        "38B8D93616830C49BC9DF3932D40F611B5729E8A23EE9DF6E9B08E4AB67AD587" => Some("marketplace"),
+        "2653C43DC6BF516024FF12354A326BAC7EB01D743FB00D8489495167591FCA4B" => Some("charsheet"),
+        "6181E41F2769768B8EE47266137774B3F9F05F7E597063E2412CC3A4E9B641AB" => Some("tinyquestui"),
+        "30FBAA3FD5208DAF0CC2906AE52C446C27B2F4143AEC7D4A539ACBA55F3D261F" => Some("tooltip"),
+        "537BCD47B07D3D0F1759E4D808D8EFFBEDAB7A92DE58E8DCE3EC3D114BE58D96" => Some("worldtooltip"),
+        _ => None,
+    };
+    scene.is_some_and(|name| crate::items::catalog().uses_icons(name))
+}
 pub fn identify(b: &[u8]) -> Option<&'static str> {
     MOVIES
         .iter()
@@ -152,11 +165,94 @@ fn translations(dir: &Path, lang: &str) -> io::Result<String> {
     }
     Ok(text)
 }
+fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut value = 0usize;
+    for shift in (0..28).step_by(7) {
+        let b = *bytes.get(*pos)?;
+        *pos += 1;
+        value |= usize::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+fn extract_lang_keys(
+    dir: &Path,
+    lang: &str,
+    wanted: &std::collections::HashSet<&str>,
+) -> io::Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for f in fs::read_dir(dir.join("languages").join(lang))? {
+        let path = f?.path();
+        if path.extension().is_none_or(|ext| ext != "tfa") {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let result = ZlibDecoder::new(fs::File::open(path)?)
+            .take(64 << 20)
+            .read_to_end(&mut bytes);
+        if let Err(e) = result {
+            if e.kind() != io::ErrorKind::UnexpectedEof {
+                return Err(e);
+            }
+        }
+        let mut scan = 0usize;
+        while let Some(rel) = bytes[scan..].iter().position(|&b| b == 0x08) {
+            let idx = scan + rel;
+            scan = idx + 1;
+            let mut p = idx + 1;
+            let Some(klen) = read_varint(&bytes, &mut p) else {
+                continue;
+            };
+            if !(2..=160).contains(&klen) || p + klen + 2 > bytes.len() || bytes[p] != b'$' {
+                continue;
+            }
+            let key_bytes = &bytes[p..p + klen];
+            let Ok(key) = std::str::from_utf8(key_bytes) else {
+                continue;
+            };
+            if !wanted.contains(key) {
+                continue;
+            }
+            p += klen;
+            if bytes[p] != 0x18 {
+                continue;
+            }
+            p += 1;
+            let Some(vlen) = read_varint(&bytes, &mut p) else {
+                continue;
+            };
+            if !(1..=4096).contains(&vlen) || p + vlen > bytes.len() {
+                continue;
+            }
+            if let Ok(val) = std::str::from_utf8(&bytes[p..p + vlen]) {
+                if !val.contains('\0') {
+                    let clean = val.replace("\\n", "\n").trim().to_owned();
+                    out.insert(key.to_owned(), clean);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+pub(crate) fn stage_item_locale(dir: &Path, out: &Path, locale: &str) -> io::Result<()> {
+    let wanted = crate::items::catalog().locale_keys();
+    let en = extract_lang_keys(dir, "en", &wanted)?;
+    let active = if locale != "en" {
+        extract_lang_keys(dir, locale, &wanted).unwrap_or_default()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let payload = serde_json::json!({ "en": en, "active": active });
+    fs::write(out.join("item_locale.json"), payload.to_string())
+}
 pub(super) struct Assets {
     pub path: PathBuf,
     pub shared: Vec<u8>,
     pub swf: Vec<u8>,
     pub text: String,
+    pub item_locale: serde_json::Value,
     pub locale: &'static str,
     pub textures: bool,
 }
@@ -251,12 +347,17 @@ fn isolated() -> io::Result<()> {
         "zh" => "zh",
         _ => "en",
     };
+    let item_locale = fs::read_to_string(dir.join("item_locale.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
     ASSETS
         .set(Assets {
             path: dir.join("iggy_w64.dll"),
             shared,
             swf,
             text: fs::read_to_string(dir.join("text.tsv"))?,
+            item_locale,
             locale,
             textures: args[8] == "textures",
         })
@@ -296,6 +397,7 @@ pub fn run() -> io::Result<()> {
         path: dir.join("iggy_w64.dll"),
         shared: shared(&dir)?,
         text,
+        item_locale: serde_json::Value::Null,
         locale,
         textures: std::env::args().nth(8).as_deref() == Some("textures"),
         swf,

@@ -105,8 +105,14 @@ fn audit_movie() -> std::io::Result<()> {
     };
     let args: Vec<_> = std::env::args().collect();
     let bytes = std::fs::read(&args[3])?;
-    let mut child =
-        iggy_preview::sandbox::launch(Path::new(&args[2]), "custom", bytes.len(), true, None)?;
+    let mut child = iggy_preview::sandbox::launch_with_icons(
+        Path::new(&args[2]),
+        "custom",
+        bytes.len(),
+        true,
+        None,
+        iggy_preview::embedded::uses_item_icons(&bytes),
+    )?;
     let mut input = child.input.take().unwrap();
     let output = child.output.take().unwrap();
     let reader =
