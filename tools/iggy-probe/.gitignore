@@ -1,2 +1,19 @@
 __pycache__/
 /target/
+
+# Local handoff docs, audit reports, and standalone/prototype test scripts
+/COMPATIBILITY.csv
+/HANDOFF.md
+/PLAN.md
+/README.md
+/audit_cases.json
+/Gems.preset.json
+/Values.host.json
+/Values.preset.json
+/CallbackFixture.as
+/Probe.as
+/Values.as
+/main.rs
+/value_probe.rs
+/*.py
+/*.ps1
