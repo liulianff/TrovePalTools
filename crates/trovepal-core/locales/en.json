@@ -241,6 +241,8 @@
   "swf.live.auditOffline": "Offline host",
   "swf.live.auditSimVersion": "Simulated scene · 30 frames",
   "swf.live.simReplay": "Simulate and replay (reload to reset)",
+  "swf.live.worldReset": "Reset shared world",
+  "swf.live.worldSummary": "Shared world · Flux {0} · Gear {1} · Bag {2}",
   "swf.live.auditTimeline": "Preview copy with timeline and data initialization fixes",
   "swf.live.auditIcons": "Tested models",
   "swf.live.dynamicSource": "Dynamic host",

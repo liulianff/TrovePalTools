@@ -241,6 +241,8 @@
   "swf.live.auditOffline": "离线宿主",
   "swf.live.auditSimVersion": "离线模拟实测 · 30 帧",
   "swf.live.simReplay": "模拟宿主并回放（重载恢复原版）",
+  "swf.live.worldReset": "重置共享状态",
+  "swf.live.worldSummary": "共享状态 · 原晶 {0} · 装备 {1} · 背包 {2}",
   "swf.live.auditTimeline": "兼容场景 · 在预览副本中补齐时间轴控件或初始化数据",
   "swf.live.auditIcons": "实测模型",
   "swf.live.dynamicSource": "动态宿主",

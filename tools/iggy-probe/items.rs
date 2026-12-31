@@ -50,10 +50,19 @@ pub struct MarketListing {
     pub tag: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StateUpdate {
+    pub add_flux: i64,
+    pub set_selected_item: Option<String>,
+    pub set_quest_progress: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SceneEventRule {
     pub scene: String,
     pub event: String,
+    pub when_args: Option<Vec<J>>,
+    pub state_update: Option<StateUpdate>,
     pub calls: Vec<(String, J)>,
 }
 
@@ -277,9 +286,25 @@ pub fn catalog() -> &'static Catalog {
                     args.is_array().then_some((name, args))
                 })
                 .collect();
+            let when_args = entry.get("whenArgs").and_then(J::as_array).cloned();
+            let state_update = entry.get("stateUpdate").and_then(J::as_object).map(|u| {
+                StateUpdate {
+                    add_flux: u.get("addFlux").and_then(J::as_i64).unwrap_or(0),
+                    set_selected_item: u
+                        .get("setSelectedItem")
+                        .and_then(J::as_str)
+                        .map(str::to_owned),
+                    set_quest_progress: u
+                        .get("setQuestProgress")
+                        .and_then(J::as_u64)
+                        .map(|n| (n as usize).min(10)),
+                }
+            });
             scene_events.push(SceneEventRule {
                 scene: scene.to_owned(),
                 event: event.to_owned(),
+                when_args,
+                state_update,
                 calls,
             });
         }
@@ -453,6 +478,67 @@ impl Catalog {
     pub fn uses_icons(&self, scene: &str) -> bool {
         self.icon_scenes.iter().any(|s| s == scene)
     }
+
+    pub fn match_rule_args(rule: &SceneEventRule, event_args: &[J]) -> bool {
+        let Some(expected) = &rule.when_args else {
+            return true;
+        };
+        if event_args.len() < expected.len() {
+            return false;
+        }
+        expected
+            .iter()
+            .enumerate()
+            .all(|(i, exp)| exp.is_null() || *exp == event_args[i])
+    }
+
+    pub fn expand_args(
+        &self,
+        template: &J,
+        event_args: &[J],
+        state: &WorldState,
+        loc: &LocaleMap,
+    ) -> J {
+        match template {
+            J::Array(items) => J::Array(
+                items
+                    .iter()
+                    .map(|v| self.expand_args(v, event_args, state, loc))
+                    .collect(),
+            ),
+            J::Object(map) => J::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), self.expand_args(v, event_args, state, loc)))
+                    .collect(),
+            ),
+            J::String(s) => match s.as_str() {
+                "$flux" => json!(state.flux),
+                "$questProgress" => json!(state.quest_progress),
+                "$powerRank" => json!(self.calc_stats(&state.equipped).power_rank),
+                "$health" => json!(self.calc_stats(&state.equipped).health),
+                "$damage" => json!(self.calc_stats(&state.equipped).damage),
+                "$selectedItemName" => {
+                    let name = state
+                        .selected_item
+                        .as_deref()
+                        .and_then(|id| self.by_id(id))
+                        .map_or("", |it| self.item_name(it, loc));
+                    json!(name)
+                }
+                _ => {
+                    if let Some(rest) = s.strip_prefix("$arg") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if idx < 8 {
+                                return event_args.get(idx).cloned().unwrap_or(J::Null);
+                            }
+                        }
+                    }
+                    template.clone()
+                }
+            },
+            _ => template.clone(),
+        }
+    }
 }
 
 impl WorldState {
@@ -586,6 +672,89 @@ impl WorldState {
             self.equipped.remove(slot);
         }
         next
+    }
+
+    pub fn add_item(&mut self, item_id: &str, qty: u32, cat: &Catalog) -> Option<usize> {
+        let item = cat.by_id(item_id)?;
+        let qty = qty.max(1);
+        if item.equip_slot.is_none() {
+            if let Some((&slot, entry)) = self
+                .inventory
+                .iter_mut()
+                .find(|(_, (id, _))| id == item_id)
+            {
+                entry.1 = entry.1.saturating_add(qty).min(999_999);
+                return Some(slot);
+            }
+        }
+        for slot in 0..150usize {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.inventory.entry(slot) {
+                e.insert((item_id.to_owned(), qty));
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    pub fn buy_listing(
+        &mut self,
+        listing_id: usize,
+        cat: &Catalog,
+    ) -> Option<(usize, String, u32, u64)> {
+        let listing = cat.initial_market.iter().find(|l| l.id == listing_id)?;
+        if self.flux < listing.price {
+            return None;
+        }
+        let slot = self.add_item(&listing.item_id, listing.qty, cat)?;
+        self.flux -= listing.price;
+        self.selected_item = Some(listing.item_id.clone());
+        let new_qty = self.inventory.get(&slot).map_or(listing.qty, |(_, q)| *q);
+        Some((slot, listing.item_id.clone(), new_qty, self.flux))
+    }
+
+    pub fn equip_from_inventory(&mut self, slot: usize, cat: &Catalog) -> Option<(String, String)> {
+        let (item_id, _) = self.inventory.get(&slot)?.clone();
+        let item = cat.by_id(&item_id)?;
+        let equip_slot = item.equip_slot.clone()?;
+        self.equipped.insert(equip_slot.clone(), item_id.clone());
+        self.selected_item = Some(item_id.clone());
+        Some((equip_slot, item_id))
+    }
+
+    pub fn sort_bag(&mut self, first: usize, cat: &Catalog) -> bool {
+        if first >= 150 || first % 50 != 0 {
+            return false;
+        }
+        let keys: Vec<usize> = self
+            .inventory
+            .keys()
+            .copied()
+            .filter(|&s| s >= first && s < first + 50)
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        let mut items: Vec<(String, u32)> = keys
+            .iter()
+            .filter_map(|k| self.inventory.remove(k))
+            .collect();
+        items.sort_by_key(|(id, _)| {
+            let it = cat.by_id(id);
+            (
+                std::cmp::Reverse(it.map_or(0, |x| x.rarity)),
+                it.map_or(usize::MAX, |x| x.code),
+                id.clone(),
+            )
+        });
+        for (offset, entry) in items.into_iter().enumerate() {
+            self.inventory.insert(first + offset, entry);
+        }
+        true
+    }
+
+    pub fn claim_quest_reward(&mut self, cat: &Catalog) -> bool {
+        self.flux = self.flux.saturating_add(500).min(999_999_999);
+        self.add_item("crystal", 10, cat).is_some()
     }
 }
 
@@ -721,5 +890,52 @@ mod tests {
         assert_eq!(safe.quest_progress, 10);
         assert!(safe.selected_item.is_none());
         assert!(!safe.inventory.is_empty());
+    }
+
+    #[test]
+    fn buy_equip_sort_and_quest_reward_closed_loop() {
+        let cat = catalog();
+        let mut world = WorldState::from_catalog(cat);
+        // Buy pearl listing #2 (qty 1, price 150) -> stacks onto slot 50 (15 -> 16)
+        let (slot, item_id, qty, flux) = world.buy_listing(2, cat).expect("buy pearl");
+        assert_eq!((slot, item_id.as_str(), qty, flux), (50, "pearl", 16, 4850));
+        // Insufficient flux rejected
+        world.flux = 10;
+        assert!(world.buy_listing(2, cat).is_none());
+        // Equip weapon directly from bag slot 4 (sword_ace)
+        let (eq_slot, eq_id) = world.equip_from_inventory(4, cat).expect("equip sword_ace");
+        assert_eq!((eq_slot.as_str(), eq_id.as_str()), ("weapon", "sword_ace"));
+        assert_eq!(cat.calc_stats(&world.equipped).power_rank, 13900);
+        // Sort bag 0 packs highest rarity first
+        assert!(world.sort_bag(0, cat));
+        assert_eq!(world.inventory[&0].0, "sword_ace");
+        // Quest reward grants 500 flux + 10 crystal
+        assert!(world.claim_quest_reward(cat));
+        assert_eq!(world.flux, 510);
+    }
+
+    #[test]
+    fn scene_event_when_args_and_templates_expand() {
+        let cat = catalog();
+        let loc = mock_locale();
+        let mut world = WorldState::from_catalog(cat);
+        world.equipped.insert("weapon".into(), "sword_crystal".into());
+        world.selected_item = Some("flux".into());
+        let rule = SceneEventRule {
+            scene: "test".into(),
+            event: "Ping".into(),
+            when_args: Some(vec![json!("ok"), J::Null]),
+            state_update: None,
+            calls: vec![],
+        };
+        assert!(Catalog::match_rule_args(&rule, &[json!("ok"), json!(42)]));
+        assert!(!Catalog::match_rule_args(&rule, &[json!("no"), json!(42)]));
+        let expanded = cat.expand_args(
+            &json!(["$arg1", "$flux", "$powerRank", "$selectedItemName"]),
+            &[json!("ok"), json!(99)],
+            &world,
+            &loc,
+        );
+        assert_eq!(expanded, json!([99, 5000, 13250, "原晶"]));
     }
 }

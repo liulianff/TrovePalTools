@@ -386,6 +386,10 @@ impl Inspector {
         .detach();
         view
     }
+    fn world_summary(&self) -> String {
+        let state = self.shared_world.lock().unwrap();
+        format_world_summary(&state)
+    }
     fn release(&mut self, w: &mut Window) {
         if let Some(old) = self.frame.take() {
             let _ = w.drop_image(old);
@@ -1688,27 +1692,49 @@ impl Render for Inspector {
                         .child(Editor::new(&self.plan).h_full()),
                 )
                 .child(
-                    button("apply-live")
-                        .small()
-                        .primary()
-                        .disabled(busy && !running)
-                        .label(t(if running {
-                            "swf.live.abort"
-                        } else if self.simulated_scene() {
-                            "swf.live.simReplay"
-                        } else {
-                            "swf.live.replay"
-                        }))
-                        .render(&p)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            if running {
-                                v.fail(t("swf.live.abort"));
-                            } else {
-                                v.reload(true, w, cx)
-                            }
-                            cx.notify()
-                        })),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            button("apply-live")
+                                .small()
+                                .primary()
+                                .disabled(busy && !running)
+                                .label(t(if running {
+                                    "swf.live.abort"
+                                } else if self.simulated_scene() {
+                                    "swf.live.simReplay"
+                                } else {
+                                    "swf.live.replay"
+                                }))
+                                .render(&p)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    if running {
+                                        v.fail(t("swf.live.abort"));
+                                    } else {
+                                        v.reload(true, w, cx)
+                                    }
+                                    cx.notify()
+                                })),
+                        )
+                        .when(self.simulated_scene(), |el| {
+                            el.child(
+                                button("reset-world")
+                                    .small()
+                                    .disabled(busy)
+                                    .label(t("swf.live.worldReset"))
+                                    .render(&p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        *v.shared_world.lock().unwrap() = J::Null;
+                                        v.reload(true, w, cx);
+                                        cx.notify()
+                                    })),
+                            )
+                        }),
                 )
+                .when(self.simulated_scene(), |el| {
+                    el.child(div().text_color(p.ink3).child(self.world_summary()))
+                })
                 .into_any_element()
         };
         h_flex()
@@ -1832,6 +1858,25 @@ impl EntityInputHandler for Inspector {
     }
 }
 
+fn world_summary_counts(state: &J) -> (u64, usize, usize) {
+    let flux = state.get("flux").and_then(J::as_u64).unwrap_or(5000);
+    let gear = state
+        .get("equipped")
+        .and_then(J::as_object)
+        .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
+    let items = state
+        .get("inventory")
+        .and_then(J::as_object)
+        .map_or(13, |m| m.len());
+    (flux, gear, items)
+}
+fn format_world_summary(state: &J) -> String {
+    let (flux, gear, items) = world_summary_counts(state);
+    tf(
+        "swf.live.worldSummary",
+        &[flux.to_string(), gear.to_string(), items.to_string()],
+    )
+}
 #[cfg(test)]
 mod value_tests {
     use super::{parse_complex, projection, valid_step};
@@ -1857,5 +1902,17 @@ mod value_tests {
         assert!(valid_step(
             &json!({"invoke":"echo","args":[{"a":[null,1]}],"fields":{"a":[]},"expect":{"a":[null,1]}})
         ));
+    }
+    #[test]
+    fn world_summary_formats_default_and_populated_state() {
+        assert_eq!(super::world_summary_counts(&json!(null)), (5000, 0, 13));
+        assert_eq!(
+            super::world_summary_counts(&json!({
+                "flux": 4850,
+                "equipped": {"weapon": "sword_ace", "hat": "hat_party"},
+                "inventory": {"0": ["flux", 10], "1": ["crystal", 2]}
+            })),
+            (4850, 2, 2)
+        );
     }
 }

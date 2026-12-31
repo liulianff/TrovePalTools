@@ -3,7 +3,7 @@
 //! events come from items.json; names/descriptions/rarities come from the
 //! user's built-in Trove language archives via LocaleMap.
 use super::{json, VecDeque, J};
-use crate::items::{catalog, LocaleMap, MarketListing, WorldState};
+use crate::items::{catalog, Catalog, LocaleMap, MarketListing, WorldState};
 
 pub(super) struct World {
     pub scene: &'static str,
@@ -117,19 +117,42 @@ impl World {
         }
     }
 
-    fn apply_declarative(&mut self, name: &str) -> bool {
+    fn apply_declarative(&mut self, name: &str, args: &[J]) -> bool {
         let cat = catalog();
-        let matched: Vec<(String, J)> = cat
+        let matched: Vec<_> = cat
             .scene_events
             .iter()
-            .filter(|r| r.scene == self.scene && r.event == name)
-            .flat_map(|r| r.calls.clone())
+            .filter(|r| {
+                r.scene == self.scene && r.event == name && Catalog::match_rule_args(r, args)
+            })
             .collect();
         if matched.is_empty() {
             return false;
         }
-        for (fn_name, args) in matched {
-            self.push(&fn_name, args);
+        for rule in matched {
+            if let Some(u) = &rule.state_update {
+                if u.add_flux != 0 {
+                    let next = (self.state.flux as i64)
+                        .saturating_add(u.add_flux)
+                        .clamp(0, 999_999_999) as u64;
+                    self.state.flux = next;
+                    self.dirty = true;
+                }
+                if let Some(sel) = &u.set_selected_item {
+                    if cat.by_id(sel).is_some() {
+                        self.state.selected_item = Some(sel.clone());
+                        self.dirty = true;
+                    }
+                }
+                if let Some(q) = u.set_quest_progress {
+                    self.state.quest_progress = q.min(10);
+                    self.dirty = true;
+                }
+            }
+            for (fn_name, tmpl) in &rule.calls {
+                let expanded = cat.expand_args(tmpl, args, &self.state, &self.locale);
+                self.push(fn_name, expanded);
+            }
         }
         true
     }
@@ -139,7 +162,7 @@ impl World {
         let index = |i: usize| arg(i).as_f64().unwrap_or(0.).max(0.) as usize;
         let coord = |i: usize| arg(i).as_f64().unwrap_or(0.);
 
-        if self.apply_declarative(name) {
+        if self.apply_declarative(name, args) {
             return Some(json!({"$iggy":"undefined"}));
         }
 
@@ -214,6 +237,19 @@ impl World {
                 self.state.selected_item = Some(item.id.clone());
                 self.dirty = true;
                 self.push("setSearchString", json!([item_name]));
+            }
+            ("marketplace", "OnPurchaseListing" | "Local.BuyListing") => {
+                let id = arg(0)
+                    .as_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .or_else(|| arg(0).as_u64().map(|n| n as usize))?;
+                if let Some((_slot, _item_id, _qty, flux)) = self.state.buy_listing(id, cat) {
+                    self.dirty = true;
+                    self.push("purchaseListingSucceeded", json!([id.to_string()]));
+                    self.push("setCurrencyAmount", json!([0, flux]));
+                } else {
+                    self.push("purchaseListingFailed", json!([id.to_string(), false]));
+                }
             }
             ("inventory", "SetShownSlots") => {
                 let first = index(0);
@@ -302,6 +338,32 @@ impl World {
             ("inventory", "OnTabClicked") => {
                 self.push("setWindowName", json!([arg(0).as_str().unwrap_or("Bag")]));
             }
+            ("inventory", "OnSortBag") => {
+                let first = self.current_bag_first;
+                if self.state.sort_bag(first, cat) {
+                    self.dirty = true;
+                    for slot in first..first + 8 {
+                        self.push_slot(slot, first);
+                    }
+                    self.push(
+                        "setWindowName",
+                        json!([format!("Sorted · Bag {} / 3", first / 50 + 1)]),
+                    );
+                }
+            }
+            ("inventory", "SLOT.ACTIVATE") => {
+                let slot = index(0);
+                let Some((_slot_key, item_id)) = self.state.equip_from_inventory(slot, cat) else {
+                    return None;
+                };
+                self.dirty = true;
+                let item_name = cat
+                    .by_id(&item_id)
+                    .map_or("", |it| cat.item_name(it, &self.locale))
+                    .to_owned();
+                self.push("markSlotEquipped", json!([slot, true]));
+                self.push("setWindowName", json!([format!("Equipped · {item_name}")]));
+            }
             ("charsheet", "Local.Character" | "OnShowTab" | "OnShowStats") => {
                 if name == "Local.Character" && arg(0) == true {
                     self.state.cycle_equip("weapon", cat);
@@ -335,6 +397,10 @@ impl World {
                 self.push("Local.HideTooltip", json!([]));
             }
             ("tinyquestui", "Local.Quest" | "OnClaimAllQuest" | "OnClaimRewards") => {
+                let claiming = name != "Local.Quest" && self.state.quest_progress == 10;
+                if claiming {
+                    self.state.claim_quest_reward(cat);
+                }
                 self.state.quest_progress = match self.state.quest_progress {
                     0 => 7,
                     10 => 1,
@@ -499,5 +565,53 @@ mod tests {
         assert_eq!(host.pending.len(), 1);
         assert_eq!(host.pending[0]["name"], "setRewardInfo");
         assert_eq!(host.pending[0]["args"], json!([1, 2, 3, 5, 0, 0]));
+    }
+
+    #[test]
+    fn purchase_equip_and_sort_closed_loop() {
+        let mut market = World {
+            scene: "marketplace",
+            ..Default::default()
+        };
+        market.hydrate(&J::Null, &test_locale());
+        market.event("OnPurchaseListing", &[json!("2")]);
+        assert!(market
+            .pending
+            .iter()
+            .any(|c| c["name"] == "purchaseListingSucceeded" && c["args"] == json!(["2"])));
+        assert!(market
+            .pending
+            .iter()
+            .any(|c| c["name"] == "setCurrencyAmount" && c["args"] == json!([0, 4850])));
+        let after_buy = market.take_world_update().expect("world after buy");
+        assert_eq!(after_buy["flux"], 4850);
+        assert_eq!(after_buy["inventory"]["50"], json!(["pearl", 16]));
+
+        let mut inv = World {
+            scene: "inventory",
+            ..Default::default()
+        };
+        inv.hydrate(&after_buy, &test_locale());
+        inv.event("SLOT.ACTIVATE", &[json!(4)]);
+        let after_equip = inv.take_world_update().expect("world after equip");
+        assert_eq!(after_equip["equipped"]["weapon"], "sword_ace");
+        inv.pending.clear();
+        inv.event("OnSortBag", &[]);
+        assert!(inv.pending.iter().any(|c| c["name"] == "setWindowName"));
+
+        let mut sheet = World {
+            scene: "charsheet",
+            ..Default::default()
+        };
+        sheet.hydrate(&after_equip, &test_locale());
+        sheet.event("OnShowStats", &[]);
+        assert!(sheet
+            .pending
+            .iter()
+            .any(|c| c["name"] == "updateStat" && c["args"][1] == "13900"));
+        assert!(sheet
+            .pending
+            .iter()
+            .any(|c| c["name"] == "updateStat" && c["args"][1] == "45200"));
     }
 }
