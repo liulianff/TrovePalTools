@@ -145,6 +145,7 @@ pub(super) struct Inspector {
     auto_failed: bool,
     ready_session: u64,
     debug_open: bool,
+    status_is_ready: bool,
     open_started: Instant,
     first_frame_ms: Option<u64>,
     init_done_ms: Option<u64>,
@@ -383,6 +384,7 @@ impl Inspector {
             auto_failed: false,
             ready_session: 0,
             debug_open: false,
+            status_is_ready: false,
             open_started: Instant::now(),
             first_frame_ms: None,
             init_done_ms: None,
@@ -652,6 +654,7 @@ impl Inspector {
         self.replay = None;
         self.records.clear();
         self.lost = 0;
+        self.status_is_ready = false;
         self.status = t("swf.live.loadingResources");
         self.started = Instant::now();
         self.link = Some(Connection::start(
@@ -676,6 +679,7 @@ impl Inspector {
         self.flow = None;
         self.awaiting_execute = None;
         self.error = true;
+        self.status_is_ready = false;
         self.pending = None;
         self.status = if let Some(replay) = self.replay.take() {
             if replay.origin == ReplayOrigin::Auto {
@@ -804,6 +808,7 @@ impl Inspector {
 
     fn call_with_fields(&mut self, name: &str, args: J, fields: J) {
         self.error = false;
+        self.status_is_ready = false;
         self.status = label("running");
         self.request += 1;
         self.pending = Some(self.request);
@@ -863,6 +868,7 @@ impl Inspector {
         self.open_started = Instant::now();
         self.started = Instant::now();
         self.pending = None;
+        self.status_is_ready = false;
         self.status = if self.replay.is_some() {
             t("swf.live.initializing")
         } else {
@@ -896,6 +902,7 @@ impl Inspector {
                     self.init_done_ms = Some(ms);
                     record_perf_time(self.movie.display_scene(), self.session, "init_done_ms", ms);
                 }
+                self.status_is_ready = diagnostics == 0;
                 self.status = if diagnostics == 0 {
                     self.ready_status()
                 } else {
@@ -905,6 +912,7 @@ impl Inspector {
                     self.focus.focus(w, cx);
                 }
             } else {
+                self.status_is_ready = false;
                 self.status = if diagnostics == 0 {
                     t("swf.live.passed")
                 } else {
@@ -915,6 +923,7 @@ impl Inspector {
         };
         replay.index += 1;
         if replay.origin == ReplayOrigin::Auto {
+            self.status_is_ready = false;
             self.status = tf(
                 "swf.live.initializingStep",
                 &[replay.index.to_string(), replay.total.to_string()],
@@ -1010,6 +1019,7 @@ impl Inspector {
                     return;
                 }
                 if self.replay.is_some() {
+                    self.status_is_ready = false;
                     self.status = t("swf.live.initializing");
                     self.send(json!({"op":"pause"}));
                 } else {
@@ -1023,6 +1033,7 @@ impl Inspector {
                             ms,
                         );
                     }
+                    self.status_is_ready = true;
                     self.status = self.ready_status();
                     if !self.debug_open && w.is_window_active() {
                         self.focus.focus(w, cx);
@@ -1107,6 +1118,7 @@ impl Inspector {
                         return;
                     }
                     self.error = false;
+                    self.status_is_ready = false;
                     self.status = result;
                     self.next(w, cx);
                 }
@@ -2031,16 +2043,21 @@ impl Render for Inspector {
             })),
         );
 
+        let display_status = if self.status_is_ready && !self.error && !busy {
+            self.ready_status()
+        } else {
+            self.status.clone()
+        };
         let status_line = if self.debug_open {
             format!(
                 "{}   ·   {}   ·   {}   ·   #{}",
-                self.status,
+                display_status,
                 self.movie.display_scene(),
                 self.session,
                 self.number
             )
         } else {
-            self.status.clone()
+            display_status.clone()
         };
         let stage_footer = h_flex()
             .flex_none()
@@ -2061,7 +2078,7 @@ impl Render for Inspector {
                         p.ink2
                     })
                     .child(status_line),
-                self.status.clone(),
+                display_status.clone(),
             ))
             .when(self.error && !self.debug_open, |el| {
                 el.child(
@@ -2481,8 +2498,8 @@ impl Render for Inspector {
                             .truncate()
                             .py_1()
                             .text_color(if self.error { p.bad } else { p.accent_text })
-                            .child(self.status.clone()),
-                        self.status.clone(),
+                            .child(display_status.clone()),
+                        display_status,
                     ))
                     .child(self.log(&p, cx)),
             );

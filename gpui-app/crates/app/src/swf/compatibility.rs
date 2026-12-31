@@ -281,6 +281,19 @@ mod tests {
         assert!(!dps.uses_simulation() && !dps.steps().is_empty() && dps.has_preset());
         assert!(matches!(dps, AutoInitPlan::Replay { .. }));
 
+        let gems = resolve_auto_init(Some(find("gems")), true, table);
+        assert!(!gems.uses_simulation() && !gems.steps().is_empty() && gems.has_preset());
+        assert!(matches!(gems, AutoInitPlan::Replay { .. }));
+
+        let dialog = resolve_auto_init(Some(find("messagedialog")), true, table);
+        assert!(!dialog.uses_simulation() && !dialog.steps().is_empty() && dialog.has_preset());
+        assert!(matches!(dialog, AutoInitPlan::Replay { .. }));
+
+        assert_eq!(
+            table["scenes"].as_object().unwrap().len(),
+            51
+        );
+
         assert_eq!(
             resolve_auto_init(Some(find("chat")), true, table),
             AutoInitPlan::NativeMatched

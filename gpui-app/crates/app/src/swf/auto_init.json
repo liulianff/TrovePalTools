@@ -180,6 +180,160 @@
     "royalescorecard": { "simulate": true, "steps": [] },
     "settings": { "simulate": true, "steps": [] },
     "tinyquestofferui": { "simulate": true, "steps": [] },
-    "trade": { "simulate": true, "steps": [] }
+    "trade": { "simulate": true, "steps": [] },
+    "gems": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setGemKarma", "args": [65, 100] },
+        { "invoke": "addStat", "args": ["Power", "32%", false, false] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "armorhud": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setMaxArmor", "args": [100] },
+        { "invoke": "setCurrentArmor", "args": [45] },
+        { "invoke": "onUpdateUI", "args": [true] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "playerhud": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setPowerRank", "args": [12345] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "compass": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setHeading", "args": [90, 0] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "healthmeter": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setMaxHealth", "args": [100] },
+        { "invoke": "setHealth", "args": [60] },
+        { "invoke": "setTitanName", "args": ["Trove"] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "starbar": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setFilledPercent", "args": [0, 0.6] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "zonebanner": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "SET_ZONE_DATA", "args": ["Trove", "Trove"] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "broadcast": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setPlayerMessage", "args": ["Trove", 16777215] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "calltoaction": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "addCallToAction", "args": [100, 100] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "controllernotification": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "sendControllerNotification", "args": ["Trove"] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "debugui": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "ADD_ENTRY", "args": [1, "Trove"] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "dimmer": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "UIComponent.onStageResized", "args": [1280, 720, 1] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "info": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "ADD_MESSAGE", "args": ["Trove", "Trove", "Trove", 0] },
+        { "invoke": "_clear_focus", "args": [] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "messagedialog": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "SET_MESSAGE", "args": ["Trove", "Test"] },
+        { "invoke": "ADD_RESPONSE", "args": ["OK", true] },
+        { "invoke": "SETUP_COMPLETE", "args": [] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "notifications": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "ON_NOTIFICATION", "args": [1, 16777215, "Trove", 3000, 1] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "questtracker": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "addNotification", "args": ["Trove"] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "speechbubble": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "setText", "args": ["Trove", 16777215] },
+        { "invoke": "show", "args": [true] },
+        { "advanceFrames": 2 }
+      ]
+    },
+    "waypointdisplay": {
+      "simulate": false,
+      "steps": [
+        { "advanceFrames": 5 },
+        { "invoke": "WAYPOINT.RESET", "args": [] },
+        { "invoke": "WAYPOINT.UPDATE", "args": ["preview", "normal", 16777215, 23, 130, 120, true, 0] },
+        { "advanceFrames": 2 }
+      ]
+    }
   }
 }
