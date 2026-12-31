@@ -55,6 +55,11 @@ pub struct StateUpdate {
     pub add_flux: i64,
     pub set_selected_item: Option<String>,
     pub set_quest_progress: Option<usize>,
+    pub give_item: Option<(String, u32)>,
+    pub consume_item: Option<(String, u32)>,
+    pub equip_item: Option<String>,
+    pub unequip_slot: Option<String>,
+    pub reset_world: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +69,7 @@ pub struct SceneEventRule {
     pub when_args: Option<Vec<J>>,
     pub state_update: Option<StateUpdate>,
     pub calls: Vec<(String, J)>,
+    pub return_value: Option<J>,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +177,38 @@ fn safe_str_field(s: &str, max_len: usize) -> bool {
     !s.is_empty() && s.len() <= max_len && !s.contains('\0')
 }
 
+fn parse_item_qty(v: &J, ctx: &str) -> Result<(String, u32), String> {
+    match v {
+        J::String(s) if safe_str_field(s, 64) => Ok((s.clone(), 1)),
+        J::Object(m) => {
+            for k in m.keys() {
+                if !matches!(k.as_str(), "item" | "qty") {
+                    return Err(format!("{ctx} unknown key: {k}"));
+                }
+            }
+            let id = m
+                .get("item")
+                .and_then(J::as_str)
+                .filter(|s| safe_str_field(s, 64))
+                .ok_or_else(|| format!("{ctx}.item invalid"))?;
+            let qty = match m.get("qty") {
+                None => 1u32,
+                Some(qv) => {
+                    let n = qv
+                        .as_u64()
+                        .ok_or_else(|| format!("{ctx}.qty must be positive integer"))?;
+                    if n == 0 || n > 999_999 {
+                        return Err(format!("{ctx}.qty out of range 1..=999999"));
+                    }
+                    n as u32
+                }
+            };
+            Ok((id.to_owned(), qty))
+        }
+        _ => Err(format!("{ctx} must be item id string or {{item,qty}}")),
+    }
+}
+
 pub fn parse_scene_events(v: &J) -> Result<Vec<SceneEventRule>, String> {
     if v.is_null() {
         return Ok(Vec::new());
@@ -191,7 +229,7 @@ pub fn parse_scene_events(v: &J) -> Result<Vec<SceneEventRule>, String> {
         for k in obj.keys() {
             if !matches!(
                 k.as_str(),
-                "scene" | "event" | "whenArgs" | "stateUpdate" | "calls"
+                "scene" | "event" | "whenArgs" | "stateUpdate" | "calls" | "returnValue"
             ) {
                 return Err(format!("sceneEvents[{i}] unknown key: {k}"));
             }
@@ -225,10 +263,65 @@ pub fn parse_scene_events(v: &J) -> Result<Vec<SceneEventRule>, String> {
                     .as_object()
                     .ok_or_else(|| format!("sceneEvents[{i}].stateUpdate must be object"))?;
                 for k in u.keys() {
-                    if !matches!(k.as_str(), "addFlux" | "setSelectedItem" | "setQuestProgress") {
+                    if !matches!(
+                        k.as_str(),
+                        "addFlux"
+                            | "setSelectedItem"
+                            | "setQuestProgress"
+                            | "giveItem"
+                            | "consumeItem"
+                            | "equipItem"
+                            | "unequipSlot"
+                            | "resetWorld"
+                    ) {
                         return Err(format!("sceneEvents[{i}].stateUpdate unknown key: {k}"));
                     }
                 }
+                let give_item = match u.get("giveItem") {
+                    None | Some(J::Null) => None,
+                    Some(val) => Some(parse_item_qty(
+                        val,
+                        &format!("sceneEvents[{i}].stateUpdate.giveItem"),
+                    )?),
+                };
+                let consume_item = match u.get("consumeItem") {
+                    None | Some(J::Null) => None,
+                    Some(val) => Some(parse_item_qty(
+                        val,
+                        &format!("sceneEvents[{i}].stateUpdate.consumeItem"),
+                    )?),
+                };
+                let equip_item = match u.get("equipItem") {
+                    None | Some(J::Null) => None,
+                    Some(val) => Some(
+                        val.as_str()
+                            .filter(|s| safe_str_field(s, 64))
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                format!("sceneEvents[{i}].stateUpdate.equipItem invalid")
+                            })?,
+                    ),
+                };
+                let unequip_slot = match u.get("unequipSlot") {
+                    None | Some(J::Null) => None,
+                    Some(val) => {
+                        let s = val.as_str().ok_or_else(|| {
+                            format!("sceneEvents[{i}].stateUpdate.unequipSlot must be string")
+                        })?;
+                        if !matches!(s, "weapon" | "hat" | "face") {
+                            return Err(format!(
+                                "sceneEvents[{i}].stateUpdate.unequipSlot invalid: {s}"
+                            ));
+                        }
+                        Some(s.to_owned())
+                    }
+                };
+                let reset_world = match u.get("resetWorld") {
+                    None | Some(J::Null) => false,
+                    Some(val) => val.as_bool().ok_or_else(|| {
+                        format!("sceneEvents[{i}].stateUpdate.resetWorld must be boolean")
+                    })?,
+                };
                 Some(StateUpdate {
                     add_flux: u.get("addFlux").and_then(J::as_i64).unwrap_or(0),
                     set_selected_item: u
@@ -239,6 +332,11 @@ pub fn parse_scene_events(v: &J) -> Result<Vec<SceneEventRule>, String> {
                         .get("setQuestProgress")
                         .and_then(J::as_u64)
                         .map(|n| (n as usize).min(10)),
+                    give_item,
+                    consume_item,
+                    equip_item,
+                    unequip_slot,
+                    reset_world,
                 })
             }
         };
@@ -270,12 +368,22 @@ pub fn parse_scene_events(v: &J) -> Result<Vec<SceneEventRule>, String> {
             };
             calls.push((name.to_owned(), args));
         }
+        let return_value = match obj.get("returnValue") {
+            None => None,
+            Some(rv) => {
+                if !crate::values::valid(rv) {
+                    return Err(format!("sceneEvents[{i}].returnValue invalid value"));
+                }
+                Some(rv.clone())
+            }
+        };
         rules.push(SceneEventRule {
             scene: scene.to_owned(),
             event: event.to_owned(),
             when_args,
             state_update,
             calls,
+            return_value,
         });
     }
     Ok(rules)
@@ -591,58 +699,121 @@ impl Catalog {
                     .map(|(k, v)| (k.clone(), self.expand_args(v, event_args, state, loc)))
                     .collect(),
             ),
-            J::String(s) => match s.as_str() {
-                "$flux" => json!(state.flux),
-                "$questProgress" => json!(state.quest_progress),
-                "$powerRank" => json!(self.calc_stats(&state.equipped).power_rank),
-                "$health" => json!(self.calc_stats(&state.equipped).health),
-                "$damage" => json!(self.calc_stats(&state.equipped).damage),
-                "$selectedItemName" => {
-                    let name = state
-                        .selected_item
-                        .as_deref()
+            J::String(s) => {
+                let equip_name = |slot: &str| {
+                    state
+                        .equipped
+                        .get(slot)
                         .and_then(|id| self.by_id(id))
-                        .map_or("", |it| self.item_name(it, loc));
-                    json!(name)
-                }
-                _ => {
-                    if let Some(rest) = s.strip_prefix("$arg") {
-                        if let Ok(idx) = rest.parse::<usize>() {
-                            if idx < 8 {
-                                return event_args.get(idx).cloned().unwrap_or(J::Null);
-                            }
-                        }
-                    }
-                    if s.contains('$') {
-                        let stats = self.calc_stats(&state.equipped);
-                        let sel_name = state
+                        .map_or("", |it| self.item_name(it, loc))
+                };
+                match s.as_str() {
+                    "$flux" => json!(state.flux),
+                    "$questProgress" => json!(state.quest_progress),
+                    "$powerRank" => json!(self.calc_stats(&state.equipped).power_rank),
+                    "$health" => json!(self.calc_stats(&state.equipped).health),
+                    "$damage" => json!(self.calc_stats(&state.equipped).damage),
+                    "$inventoryCount" => json!(state.inventory.len()),
+                    "$equippedWeapon" => json!(equip_name("weapon")),
+                    "$equippedHat" => json!(equip_name("hat")),
+                    "$equippedFace" => json!(equip_name("face")),
+                    "$selectedItemName" => {
+                        let name = state
                             .selected_item
                             .as_deref()
                             .and_then(|id| self.by_id(id))
                             .map_or("", |it| self.item_name(it, loc));
-                        let mut out = s
-                            .replace("$flux", &state.flux.to_string())
-                            .replace("$questProgress", &state.quest_progress.to_string())
-                            .replace("$powerRank", &stats.power_rank.to_string())
-                            .replace("$health", &stats.health.to_string())
-                            .replace("$damage", &stats.damage.to_string())
-                            .replace("$selectedItemName", sel_name);
-                        for i in (0..8).rev() {
-                            let tok = format!("$arg{i}");
-                            if out.contains(&tok) {
-                                let rep = match event_args.get(i) {
-                                    Some(J::String(t)) => t.clone(),
-                                    Some(v) => v.to_string(),
-                                    None => String::new(),
-                                };
-                                out = out.replace(&tok, &rep);
+                        json!(name)
+                    }
+                    _ => {
+                        if let Some(id) = s.strip_prefix("$itemName:") {
+                            if !id.is_empty()
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                let name =
+                                    self.by_id(id).map_or("", |it| self.item_name(it, loc));
+                                return json!(name);
                             }
                         }
-                        return json!(out);
+                        if let Some(id) = s.strip_prefix("$itemQty:") {
+                            if !id.is_empty()
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                return json!(state.item_qty(id));
+                            }
+                        }
+                        if let Some(rest) = s.strip_prefix("$arg") {
+                            if let Ok(idx) = rest.parse::<usize>() {
+                                if idx < 8 {
+                                    return event_args.get(idx).cloned().unwrap_or(J::Null);
+                                }
+                            }
+                        }
+                        if s.contains('$') {
+                            let stats = self.calc_stats(&state.equipped);
+                            let sel_name = state
+                                .selected_item
+                                .as_deref()
+                                .and_then(|id| self.by_id(id))
+                                .map_or("", |it| self.item_name(it, loc));
+                            let mut out = s.to_owned();
+                            for prefix in ["$itemName:", "$itemQty:"] {
+                                let mut search_from = 0;
+                                while let Some(rel) = out[search_from..].find(prefix) {
+                                    let start = search_from + rel;
+                                    let id_start = start + prefix.len();
+                                    let id_len = out[id_start..]
+                                        .bytes()
+                                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                                        .count();
+                                    if id_len == 0 {
+                                        search_from = id_start;
+                                        continue;
+                                    }
+                                    let id = &out[id_start..id_start + id_len];
+                                    let rep = if prefix == "$itemName:" {
+                                        self.by_id(id)
+                                            .map_or("", |it| self.item_name(it, loc))
+                                            .to_owned()
+                                    } else {
+                                        state.item_qty(id).to_string()
+                                    };
+                                    out.replace_range(start..id_start + id_len, &rep);
+                                    search_from = start + rep.len();
+                                }
+                            }
+                            out = out
+                                .replace("$selectedItemName", sel_name)
+                                .replace("$equippedWeapon", equip_name("weapon"))
+                                .replace("$equippedHat", equip_name("hat"))
+                                .replace("$equippedFace", equip_name("face"))
+                                .replace("$inventoryCount", &state.inventory.len().to_string())
+                                .replace("$questProgress", &state.quest_progress.to_string())
+                                .replace("$powerRank", &stats.power_rank.to_string())
+                                .replace("$health", &stats.health.to_string())
+                                .replace("$damage", &stats.damage.to_string())
+                                .replace("$flux", &state.flux.to_string());
+                            for i in (0..8).rev() {
+                                let tok = format!("$arg{i}");
+                                if out.contains(&tok) {
+                                    let rep = match event_args.get(i) {
+                                        Some(J::String(t)) => t.clone(),
+                                        Some(v) => v.to_string(),
+                                        None => String::new(),
+                                    };
+                                    out = out.replace(&tok, &rep);
+                                }
+                            }
+                            return json!(out);
+                        }
+                        template.clone()
                     }
-                    template.clone()
                 }
-            },
+            }
             _ => template.clone(),
         }
     }
@@ -801,6 +972,49 @@ impl WorldState {
             }
         }
         None
+    }
+
+    pub fn item_qty(&self, item_id: &str) -> u32 {
+        self.inventory
+            .values()
+            .filter(|(id, _)| id == item_id)
+            .fold(0u32, |acc, (_, q)| acc.saturating_add(*q))
+    }
+
+    pub fn remove_item(&mut self, item_id: &str, qty: u32) -> bool {
+        if qty == 0 || self.item_qty(item_id) < qty {
+            return false;
+        }
+        let mut remaining = qty;
+        let slots: Vec<usize> = self
+            .inventory
+            .iter()
+            .filter(|(_, (id, _))| id == item_id)
+            .map(|(s, _)| *s)
+            .collect();
+        for slot in slots {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(entry) = self.inventory.get_mut(&slot) {
+                if entry.1 <= remaining {
+                    remaining -= entry.1;
+                    self.inventory.remove(&slot);
+                } else {
+                    entry.1 -= remaining;
+                    remaining = 0;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn equip_item(&mut self, item_id: &str, cat: &Catalog) -> Option<String> {
+        let item = cat.by_id(item_id)?;
+        let slot = item.equip_slot.as_deref()?;
+        self.equipped.insert(slot.to_owned(), item_id.to_owned());
+        self.selected_item = Some(item_id.to_owned());
+        Some(slot.to_owned())
     }
 
     pub fn buy_listing(
@@ -1034,6 +1248,7 @@ mod tests {
             when_args: Some(vec![json!("ok"), J::Null]),
             state_update: None,
             calls: vec![],
+            return_value: None,
         };
         assert!(Catalog::match_rule_args(&rule, &[json!("ok"), json!(42)]));
         assert!(!Catalog::match_rule_args(&rule, &[json!("no"), json!(42)]));
@@ -1072,5 +1287,77 @@ mod tests {
             .map(|_| json!({"scene":"a","event":"b","calls":[]}))
             .collect();
         assert!(parse_scene_events(&J::Array(too_many)).is_err());
+    }
+
+    #[test]
+    fn parse_scene_events_extended_actions_and_return_value() {
+        let valid = json!([
+            {
+                "scene": "dpsui",
+                "event": "RequestRedraw",
+                "stateUpdate": {
+                    "giveItem": "pearl",
+                    "consumeItem": {"item": "crystal", "qty": 4},
+                    "equipItem": "sword_ace",
+                    "unequipSlot": "hat",
+                    "resetWorld": false
+                },
+                "calls": [{"name": "setDamageText", "args": ["$itemName:pearl:$itemQty:pearl"]}],
+                "returnValue": "$powerRank"
+            }
+        ]);
+        let rules = parse_scene_events(&valid).expect("valid extended rules");
+        let su = rules[0].state_update.as_ref().unwrap();
+        assert_eq!(su.give_item.as_ref().unwrap(), &("pearl".into(), 1));
+        assert_eq!(su.consume_item.as_ref().unwrap(), &("crystal".into(), 4));
+        assert_eq!(su.equip_item.as_deref(), Some("sword_ace"));
+        assert_eq!(su.unequip_slot.as_deref(), Some("hat"));
+        assert!(!su.reset_world);
+        assert_eq!(rules[0].return_value, Some(json!("$powerRank")));
+
+        assert!(parse_scene_events(&json!([{
+            "scene": "a", "event": "b",
+            "stateUpdate": {"unequipSlot": "boots"},
+            "calls": []
+        }])).is_err());
+        assert!(parse_scene_events(&json!([{
+            "scene": "a", "event": "b",
+            "stateUpdate": {"giveItem": {"item": "pearl", "qty": 0}},
+            "calls": []
+        }])).is_err());
+        assert!(parse_scene_events(&json!([{
+            "scene": "a", "event": "b",
+            "calls": [],
+            "returnValue": {"$iggy": "bogus"}
+        }])).is_err());
+    }
+
+    #[test]
+    fn expand_args_supports_equipment_inventory_and_item_lookups() {
+        let cat = catalog();
+        let loc = mock_locale();
+        let mut world = WorldState::from_catalog(cat);
+        assert!(world.remove_item("crystal", 8));
+        assert_eq!(world.item_qty("crystal"), 40);
+        assert!(!world.remove_item("crystal", 999));
+        assert_eq!(world.item_qty("crystal"), 40);
+        assert_eq!(world.equip_item("sword_crystal", cat).as_deref(), Some("weapon"));
+        let exact = cat.expand_args(
+            &json!(["$equippedWeapon", "$inventoryCount", "$itemName:pearl", "$itemQty:pearl"]),
+            &[],
+            &world,
+            &loc,
+        );
+        assert_eq!(exact, json!(["Howlug Handler Blade", 13, "智慧珍珠", 15]));
+        let interp = cat.expand_args(
+            &json!(["W:$equippedWeapon", "Inv:$inventoryCount", "$itemName:pearl:$itemQty:pearl"]),
+            &[],
+            &world,
+            &loc,
+        );
+        assert_eq!(
+            interp,
+            json!(["W:Howlug Handler Blade", "Inv:13", "智慧珍珠:15"])
+        );
     }
 }

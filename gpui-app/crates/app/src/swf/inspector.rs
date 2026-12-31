@@ -133,6 +133,7 @@ pub(super) struct Inspector {
     projection: Entity<InputState>,
     host: host::Host,
     plan: Entity<EditorState>,
+    rules_editor: Option<Entity<EditorState>>,
     records: VecDeque<J>,
     lost: u64,
     status: String,
@@ -359,6 +360,7 @@ impl Inspector {
             projection: cx.new(|cx| InputState::new(w, cx).placeholder(label("keyHint"))),
             host: Default::default(),
             plan,
+            rules_editor: None,
             records: VecDeque::new(),
             lost: 0,
             status: String::new(),
@@ -1766,6 +1768,9 @@ impl Render for Inspector {
             self.host_form(&p, cx)
         } else {
             let running = self.replay.is_some();
+            let has_rules = !self.shared_events.lock().unwrap().is_empty();
+            let show_world = self.simulated_scene() || has_rules;
+            let editing_rules = self.rules_editor.clone();
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -1780,6 +1785,7 @@ impl Render for Inspector {
                 .child(
                     h_flex()
                         .gap_2()
+                        .flex_wrap()
                         .items_center()
                         .child(
                             button("apply-live")
@@ -1803,7 +1809,7 @@ impl Render for Inspector {
                                     cx.notify()
                                 })),
                         )
-                        .when(self.simulated_scene(), |el| {
+                        .when(show_world, |el| {
                             el.child(
                                 button("reset-world")
                                     .small()
@@ -1812,7 +1818,7 @@ impl Render for Inspector {
                                     .render(&p)
                                     .on_click(cx.listener(|v, _, w, cx| {
                                         *v.shared_world.lock().unwrap() = J::Null;
-                                        v.reload(true, w, cx);
+                                        v.reload(v.simulated_scene(), w, cx);
                                         cx.notify()
                                     })),
                             )
@@ -1835,9 +1841,103 @@ impl Render for Inspector {
                                 .on_click(cx.listener(|v, _, w, cx| {
                                     v.import_world_dialog(w, cx);
                                 })),
+                        )
+                        .child(
+                            button("edit-world-rules")
+                                .small()
+                                .label(t(if editing_rules.is_some() {
+                                    "swf.live.worldRulesClose"
+                                } else {
+                                    "swf.live.worldRulesEdit"
+                                }))
+                                .render(&p)
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    if v.rules_editor.is_some() {
+                                        v.rules_editor = None;
+                                    } else {
+                                        let current = v.shared_events.lock().unwrap().clone();
+                                        let text = serde_json::to_string_pretty(&current)
+                                            .unwrap_or_else(|_| "[]".into());
+                                        v.rules_editor = Some(
+                                            cx.new(|cx| EditorState::new(w, cx).default_value(text)),
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
                         ),
                 )
-                .when(self.simulated_scene() || !self.shared_events.lock().unwrap().is_empty(), |el| {
+                .when_some(editing_rules, |el, editor| {
+                    el.child(
+                        div()
+                            .h(rems(9.))
+                            .flex_none()
+                            .child(Editor::new(&editor).h_full()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_none()
+                            .child(
+                                button("apply-world-rules")
+                                    .small()
+                                    .primary()
+                                    .disabled(busy)
+                                    .label(t("swf.live.worldRulesApply"))
+                                    .render(&p)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        let raw = editor.read(cx).value();
+                                        match parse_rules_json(&raw) {
+                                            Ok(rules) => {
+                                                let count = rules.len();
+                                                *v.shared_events.lock().unwrap() = rules;
+                                                v.rules_editor = None;
+                                                v.error = false;
+                                                v.status = tf(
+                                                    "swf.live.worldRulesApplied",
+                                                    &[count.to_string()],
+                                                );
+                                                v.reload(v.simulated_scene(), w, cx);
+                                            }
+                                            Err(e) => v.fail(e),
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button("sample-world-rules")
+                                    .small()
+                                    .label(t("swf.live.worldRulesSample"))
+                                    .render(&p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        let sample = serde_json::to_string_pretty(
+                                            &starter_scene_event(v.movie.display_scene()),
+                                        )
+                                        .unwrap_or_else(|_| "[]".into());
+                                        v.rules_editor = Some(cx.new(|cx| {
+                                            EditorState::new(w, cx).default_value(sample)
+                                        }));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button("clear-world-rules")
+                                    .small()
+                                    .disabled(busy)
+                                    .label(t("swf.live.worldRulesClear"))
+                                    .render(&p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.shared_events.lock().unwrap().clear();
+                                        v.rules_editor = None;
+                                        v.error = false;
+                                        v.status = t("swf.live.worldRulesCleared");
+                                        v.reload(v.simulated_scene(), w, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
+                .when(show_world, |el| {
                     el.child(div().text_color(p.ink3).child(self.world_summary()))
                 })
                 .into_any_element()
@@ -1963,6 +2063,28 @@ impl EntityInputHandler for Inspector {
     }
 }
 
+fn starter_scene_event(scene: &str) -> J {
+    let target = if scene.trim().is_empty() {
+        "*"
+    } else {
+        scene.trim()
+    };
+    json!([{
+        "scene": target,
+        "event": "RequestRedraw",
+        "stateUpdate": {"addFlux": 100},
+        "calls": []
+    }])
+}
+fn parse_rules_json(raw: &str) -> Result<Vec<J>, String> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(vec![]);
+    }
+    let val: J = serde_json::from_str(trimmed).map_err(|e| e.to_string())?;
+    iggy_preview::items::parse_scene_events(&val)?;
+    Ok(val.as_array().cloned().unwrap_or_default())
+}
 fn export_world_pack(world: &J, events: &[J]) -> J {
     json!({
         "version": 1,
@@ -2059,5 +2181,16 @@ mod value_tests {
         assert_eq!(parsed_events.len(), 1);
         assert!(super::parse_world_pack(r#"{"version":2}"#).is_err());
         assert!(super::parse_world_pack(r#"{"version":1,"sceneEvents":[{"scene":"a","event":"b","calls":[],"extra":1}]}"#).is_err());
+    }
+    #[test]
+    fn rules_editor_helpers_validate_starter_and_reject_bad() {
+        let s1 = serde_json::to_string(&super::starter_scene_event("dpsui")).unwrap();
+        let parsed1 = super::parse_rules_json(&s1).unwrap();
+        assert_eq!(parsed1.len(), 1);
+        assert_eq!(parsed1[0]["scene"], "dpsui");
+        let s2 = serde_json::to_string(&super::starter_scene_event("")).unwrap();
+        assert_eq!(super::parse_rules_json(&s2).unwrap()[0]["scene"], "*");
+        assert!(super::parse_rules_json("   ").unwrap().is_empty());
+        assert!(super::parse_rules_json(r#"[{"scene":"a","event":"b","calls":[],"extra":1}]"#).is_err());
     }
 }

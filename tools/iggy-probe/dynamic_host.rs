@@ -122,7 +122,7 @@ impl World {
         }
     }
 
-    fn apply_declarative(&mut self, name: &str, args: &[J]) -> bool {
+    fn apply_declarative(&mut self, name: &str, args: &[J]) -> Option<J> {
         let cat = catalog();
         let matched: Vec<SceneEventRule> = self
             .extra_events
@@ -136,16 +136,41 @@ impl World {
             .cloned()
             .collect();
         if matched.is_empty() {
-            return false;
+            return None;
         }
+        let mut reply = json!({"$iggy":"undefined"});
         for rule in matched {
             if let Some(u) = &rule.state_update {
+                if u.reset_world {
+                    self.state = WorldState::from_catalog(cat);
+                    self.dirty = true;
+                }
                 if u.add_flux != 0 {
                     let next = (self.state.flux as i64)
                         .saturating_add(u.add_flux)
                         .clamp(0, 999_999_999) as u64;
                     self.state.flux = next;
                     self.dirty = true;
+                }
+                if let Some((id, qty)) = &u.give_item {
+                    if self.state.add_item(id, *qty, cat).is_some() {
+                        self.dirty = true;
+                    }
+                }
+                if let Some((id, qty)) = &u.consume_item {
+                    if self.state.remove_item(id, *qty) {
+                        self.dirty = true;
+                    }
+                }
+                if let Some(id) = &u.equip_item {
+                    if self.state.equip_item(id, cat).is_some() {
+                        self.dirty = true;
+                    }
+                }
+                if let Some(slot) = &u.unequip_slot {
+                    if self.state.equipped.remove(slot).is_some() {
+                        self.dirty = true;
+                    }
                 }
                 if let Some(sel) = &u.set_selected_item {
                     if cat.by_id(sel).is_some() {
@@ -162,8 +187,11 @@ impl World {
                 let expanded = cat.expand_args(tmpl, args, &self.state, &self.locale);
                 self.push(fn_name, expanded);
             }
+            if let Some(rv) = &rule.return_value {
+                reply = cat.expand_args(rv, args, &self.state, &self.locale);
+            }
         }
-        true
+        Some(reply)
     }
 
     pub fn event(&mut self, name: &str, args: &[J]) -> Option<J> {
@@ -171,8 +199,8 @@ impl World {
         let index = |i: usize| arg(i).as_f64().unwrap_or(0.).max(0.) as usize;
         let coord = |i: usize| arg(i).as_f64().unwrap_or(0.);
 
-        if self.apply_declarative(name, args) {
-            return Some(json!({"$iggy":"undefined"}));
+        if let Some(reply) = self.apply_declarative(name, args) {
+            return Some(reply);
         }
 
         let cat = catalog();
@@ -653,6 +681,37 @@ mod tests {
         assert_eq!(host.pending[0]["args"][0], "PR:12500");
         assert_eq!(host.pending[1]["name"], "setDpsText");
         assert_eq!(host.pending[1]["args"][0], "Flux:5250");
+        assert!(host.take_world_update().is_some());
+    }
+
+    #[test]
+    fn declarative_actions_and_sync_return_value() {
+        let extra = json!([
+            {
+                "scene": "dpsui",
+                "event": "RequestRedraw",
+                "stateUpdate": {
+                    "equipItem": "sword_ace",
+                    "giveItem": {"item": "pearl", "qty": 3},
+                    "consumeItem": {"item": "crystal", "qty": 8}
+                },
+                "calls": [
+                    {"name": "setDamageText", "args": ["$itemName:pearl:$itemQty:pearl"]}
+                ],
+                "returnValue": "$powerRank"
+            }
+        ]);
+        let mut host = World {
+            scene: "dpsui".into(),
+            ..Default::default()
+        };
+        host.hydrate(&J::Null, &test_locale(), &extra);
+        let ret = host.event("RequestRedraw", &[]).expect("declarative reply");
+        assert_eq!(ret, json!(13900));
+        assert_eq!(host.state.equipped.get("weapon").map(String::as_str), Some("sword_ace"));
+        assert_eq!(host.state.item_qty("pearl"), 18);
+        assert_eq!(host.state.item_qty("crystal"), 40);
+        assert_eq!(host.pending[0]["args"][0], "智慧珍珠:18");
         assert!(host.take_world_update().is_some());
     }
 }
