@@ -361,7 +361,12 @@ package {
                     ExternalInterface.call("Local.SelectSlot", int(target.name.substr(5)) + int(ui.selectedBag) * 50);
                     return;
                 }
+                // The original action button dispatches OnPurchaseListing. Do not
+                // turn its click into a search, even when the button is disabled.
+                if (name == "marketplace" && target.name == "actionButton") return;
                 if (name == "marketplace" && "listingIcon" in target) {
+                    var button:DisplayObject = target.getChildByName("actionButton");
+                    if (button && button.getBounds(target as DisplayObject).contains(target.mouseX, target.mouseY)) return;
                     ExternalInterface.call("Local.SelectListing", target.itemId);
                     target.selected = true;
                     return;

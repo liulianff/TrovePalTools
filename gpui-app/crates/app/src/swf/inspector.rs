@@ -139,6 +139,8 @@ pub(super) struct Inspector {
     host: host::Host,
     plan: Entity<EditorState>,
     rules_editor: Option<Entity<EditorState>>,
+    rules_list: bool,
+    world_inputs: Option<[Entity<InputState>; 2]>,
     records: VecDeque<J>,
     lost: u64,
     status: String,
@@ -366,6 +368,8 @@ impl Inspector {
             host: Default::default(),
             plan,
             rules_editor: None,
+            rules_list: false,
+            world_inputs: None,
             records: VecDeque::new(),
             lost: 0,
             status: String::new(),
@@ -405,6 +409,93 @@ impl Inspector {
         }
         text
     }
+    fn rule_rows(
+        &self,
+        editor: &Entity<EditorState>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut rows = v_flex().id("scene-rule-rows").h_full().overflow_y_scroll().gap_1();
+        match parse_rules_json(&editor.read(cx).value()) {
+            Err(e) => rows = rows.child(e),
+            Ok(rules) if rules.is_empty() => rows = rows.child(t("swf.live.worldEmpty")),
+            Ok(rules) => {
+                for (index, rule) in rules.iter().enumerate() {
+                    let scene = rule["scene"].as_str().unwrap_or_default();
+                    let event = rule["event"].as_str().unwrap_or_default();
+                    let mut targets = rule["calls"].as_array().into_iter().flatten()
+                        .filter_map(|call| call["name"].as_str()).collect::<Vec<_>>();
+                    for key in ["stateUpdate", "returnValue"] {
+                        if rule.get(key).is_some() {
+                            targets.push(key);
+                        }
+                    }
+                    let title = format!("{scene} · {event}");
+                    let detail = targets.join(", ");
+                    rows = rows.child(
+                        h_flex().flex_none().items_center().gap_2()
+                            .child(v_flex().flex_1().min_w_0()
+                                .child(div().truncate().child(title))
+                                .child(div().truncate().text_color(p.ink3).child(detail)))
+                            .child(
+                                button(("remove-draft-rule", index))
+                                    .small()
+                                    .label(t("swf.live.worldRemove"))
+                                    .render(p)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        let Some(editor) = &v.rules_editor else { return };
+                                        let raw = editor.read(cx).value();
+                                        if let Ok(mut draft) = parse_rules_json(&raw) {
+                                            if index < draft.len() {
+                                                draft.remove(index);
+                                                let text = serde_json::to_string_pretty(&draft).unwrap();
+                                                v.rules_editor = Some(cx.new(|cx| {
+                                                    EditorState::new(w, cx).default_value(text)
+                                                }));
+                                                v.status = t("swf.live.worldRemoved");
+                                                v.error = false;
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+            }
+        }
+        rows.into_any_element()
+    }
+
+    fn toggle_world_inputs(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.world_inputs.take().is_none() {
+            let state = self.shared_world.lock().unwrap();
+            let flux = world_summary_counts(&state).0;
+            let progress = state["questProgress"].as_u64().unwrap_or(0);
+            self.world_inputs = Some([flux, progress].map(|n| {
+                cx.new(|cx| InputState::new(w, cx).default_value(n.to_string()))
+            }));
+        }
+        cx.notify();
+    }
+
+    fn apply_world_inputs(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some([balance, progress]) = &self.world_inputs else {
+            return;
+        };
+        let balance = balance.read(cx).value();
+        let progress = progress.read(cx).value();
+        let result = edit_world(&mut self.shared_world.lock().unwrap(), &balance, &progress);
+        match result {
+            Ok(()) => {
+                self.world_inputs = None;
+                self.error = false;
+                self.reload(self.simulated_scene(), w, cx);
+            }
+            Err(key) => self.fail(t(key)),
+        }
+        cx.notify();
+    }
+
     fn export_world_dialog(&mut self, cx: &mut Context<Self>) {
         let start = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
@@ -457,6 +548,8 @@ impl Inspector {
                     Ok((world, events)) => {
                         *v.shared_world.lock().unwrap() = world;
                         *v.shared_events.lock().unwrap() = events;
+                        v.world_inputs = None;
+                        v.rules_editor = None;
                         v.reload(v.simulated_scene(), w, cx);
                     }
                     Err(e) => v.fail(e),
@@ -1774,7 +1867,8 @@ impl Render for Inspector {
         } else {
             let running = self.replay.is_some();
             let has_rules = !self.shared_events.lock().unwrap().is_empty();
-            let show_world = self.simulated_scene() || has_rules;
+            let show_world = self.simulated_scene() || has_rules || self.world_inputs.is_some()
+                || self.shared_world.lock().unwrap().is_object();
             let editing_rules = self.rules_editor.clone();
             v_flex()
                 .flex_1()
@@ -1822,6 +1916,7 @@ impl Render for Inspector {
                                     .label(t("swf.live.worldReset"))
                                     .render(&p)
                                     .on_click(cx.listener(|v, _, w, cx| {
+                                        v.world_inputs = None;
                                         *v.shared_world.lock().unwrap() = J::Null;
                                         v.reload(v.simulated_scene(), w, cx);
                                         cx.notify()
@@ -1850,6 +1945,7 @@ impl Render for Inspector {
                         .child(
                             button("edit-world-rules")
                                 .small()
+                                .disabled(self.world_inputs.is_some())
                                 .label(t(if editing_rules.is_some() {
                                     "swf.live.worldRulesClose"
                                 } else {
@@ -1857,6 +1953,7 @@ impl Render for Inspector {
                                 }))
                                 .render(&p)
                                 .on_click(cx.listener(|v, _, w, cx| {
+                                    v.rules_list = false;
                                     if v.rules_editor.is_some() {
                                         v.rules_editor = None;
                                     } else {
@@ -1869,8 +1966,44 @@ impl Render for Inspector {
                                     }
                                     cx.notify();
                                 })),
-                        ),
+                        )
+                        .when(show_world, |el| {
+                            el.child(
+                                button("edit-world-state")
+                                    .small()
+                                    .disabled(busy || editing_rules.is_some())
+                                    .label(t(if self.world_inputs.is_some() {
+                                        "swf.live.worldCancel"
+                                    } else {
+                                        "swf.live.worldEdit"
+                                    }))
+                                    .render(&p)
+                                    .on_click(cx.listener(|v, _, w, cx| v.toggle_world_inputs(w, cx))),
+                            )
+                        }),
                 )
+                .when_some(self.world_inputs.as_ref(), |el, fields| {
+                    el.child(
+                        h_flex()
+                            .flex_none()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(t("swf.live.worldBalance"))
+                            .child(div().w(rems(7.)).child(Input::new(&fields[0]).small()))
+                            .child(t("swf.live.worldProgress"))
+                            .child(div().w(rems(4.)).child(Input::new(&fields[1]).small()))
+                            .child(
+                                button("apply-world-state")
+                                    .small()
+                                    .primary()
+                                    .disabled(busy)
+                                    .label(t("swf.live.worldApply"))
+                                    .render(&p)
+                                    .on_click(cx.listener(|v, _, w, cx| v.apply_world_inputs(w, cx))),
+                            ),
+                    )
+                })
                 .when_some(editing_rules, |el, editor| {
                     let draft = editor.clone();
                     let scene = &self.movie.rule_scene;
@@ -1883,7 +2016,11 @@ impl Render for Inspector {
                         div()
                             .h(rems(9.))
                             .flex_none()
-                            .child(Editor::new(&editor).h_full()),
+                            .child(if self.rules_list {
+                                self.rule_rows(&editor, &p, cx)
+                            } else {
+                                Editor::new(&editor).h_full().into_any_element()
+                            }),
                     )
                     .child(
                         h_flex()
@@ -1914,6 +2051,20 @@ impl Render for Inspector {
                                             }
                                             Err(e) => v.fail(e),
                                         }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                button("toggle-rule-list")
+                                    .small()
+                                    .label(t(if self.rules_list {
+                                        "swf.live.worldJSON"
+                                    } else {
+                                        "swf.live.worldList"
+                                    }))
+                                    .render(&p)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.rules_list = !v.rules_list;
                                         cx.notify();
                                     })),
                             )
@@ -2166,6 +2317,19 @@ fn parse_world_pack(raw: &str) -> Result<(J, Vec<J>), String> {
     let events = events_val.as_array().cloned().unwrap_or_default();
     Ok((world, events))
 }
+fn edit_world(state: &mut J, balance: &str, progress: &str) -> Result<(), &'static str> {
+    let flux = balance.trim().parse::<u64>().ok().filter(|v| *v <= 999_999_999)
+        .ok_or("swf.live.worldBalanceInvalid")?;
+    let quest = progress.trim().parse::<u64>().ok().filter(|v| *v <= 10)
+        .ok_or("swf.live.worldProgressInvalid")?;
+    if !state.is_object() {
+        *state = iggy_preview::items::WorldState::from_catalog(iggy_preview::items::catalog()).to_json();
+    }
+    state["flux"] = json!(flux);
+    state["questProgress"] = json!(quest);
+    Ok(())
+}
+
 fn world_summary_counts(state: &J) -> (u64, usize, usize) {
     let catalog = iggy_preview::items::catalog();
     let flux = state.get("flux").and_then(J::as_u64).unwrap_or(5000);
@@ -2183,7 +2347,11 @@ fn format_world_summary(state: &J) -> String {
     let (flux, gear, items) = world_summary_counts(state);
     tf(
         "swf.live.worldSummary",
-        &[flux.to_string(), gear.to_string(), items.to_string()],
+        &[
+            flux.to_string(), gear.to_string(), items.to_string(),
+            state["questProgress"].as_u64().unwrap_or(0).to_string(),
+            state["soldListings"].as_array().map_or(0, Vec::len).to_string(),
+        ],
     )
 }
 #[cfg(test)]
@@ -2212,6 +2380,24 @@ mod value_tests {
             &json!({"invoke":"echo","args":[{"a":[null,1]}],"fields":{"a":[]},"expect":{"a":[null,1]}})
         ));
     }
+    #[test]
+    fn world_edits_validate_before_mutating_and_keep_inventory_and_purchases() {
+        let mut state = json!(null);
+        super::edit_world(&mut state, "0", "10").unwrap();
+        assert_eq!(state["flux"], 0);
+        assert_eq!(state["questProgress"], 10);
+        assert!(state["inventory"].get("54").is_some());
+        state["soldListings"] = json!([25]);
+        let before = state.clone();
+        for (balance, progress) in [("-1", "2"), ("1000000000", "0"), ("7", "11"), ("0", "")] {
+            assert!(super::edit_world(&mut state, balance, progress).is_err());
+            assert_eq!(state, before);
+        }
+        super::edit_world(&mut state, " 724 ", "3").unwrap();
+        assert_eq!(state["soldListings"], before["soldListings"]);
+        assert_eq!(state["inventory"], before["inventory"]);
+    }
+
     #[test]
     fn world_summary_formats_default_and_populated_state() {
         assert_eq!(super::world_summary_counts(&json!(null)), (5000, 0, 25));

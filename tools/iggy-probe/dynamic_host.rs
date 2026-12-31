@@ -241,13 +241,18 @@ impl World {
                         &self.locale,
                     )
                     .into_iter()
+                    .filter(|l| !self.state.sold_listings.contains(&l.id))
                     .map(|l| l.id)
                     .collect();
                 self.pending.retain(|c| {
                     c["name"] != "addListing"
                         && c["name"] != "Local.SetListingIcon"
                         && c["name"] != "searchSucceeded"
+                        && c["name"] != "setCurrencyAmount"
                 });
+                // MarketplaceItem enables the native action button from the
+                // currency balance at construction time, before addListing.
+                self.push("setCurrencyAmount", json!([0, self.state.flux]));
                 self.push("searchSucceeded", json!([ids.len()]));
                 self.hits = Some(ids);
             }
@@ -261,6 +266,7 @@ impl World {
                     .get(start..end)
                     .unwrap_or_default()
                     .iter()
+                    .filter(|id| !self.state.sold_listings.contains(id))
                     .filter_map(|id| cat.initial_market.iter().find(|l| l.id == *id))
                     .collect();
                 for listing in listings {
@@ -548,12 +554,18 @@ mod tests {
         host.event("OnSaveFilters", &[json!(2), json!(0), json!("Chaos Core")]);
         host.event("OnSearch", &[]);
         host.event("GetListingsRange", &[json!(0), json!(11)]);
-        assert_eq!(host.pending[0]["args"], json!([1]));
-        assert_eq!(host.pending[1]["args"][1], "Chaos Core");
-        assert_eq!(host.pending[2]["args"], json!(["25", 16]));
+        assert_eq!(host.pending[0]["name"], "setCurrencyAmount");
+        assert_eq!(host.pending[0]["args"], json!([0, 5000]));
+        assert_eq!(host.pending[1]["args"], json!([1]));
+        assert_eq!(host.pending[2]["args"][1], "Chaos Core");
+        assert_eq!(host.pending[3]["args"], json!(["25", 16]));
         host.event("Local.BuyListing", &[json!("25")]);
         assert_eq!(host.state.item_qty("chaoscore"), 25);
         assert_eq!(host.state.flux, 4275);
+        host.pending.clear();
+        host.event("OnSearch", &[]);
+        assert_eq!(host.pending[0]["args"], json!([0, 4275]));
+        assert_eq!(host.pending[1]["args"], json!([0]));
     }
 
     #[test]
@@ -565,18 +577,18 @@ mod tests {
         host.hydrate(&J::Null, &test_locale(), &J::Null);
         host.event("OnSearch", &[]);
         host.event("GetListingsRange", &[json!(12), json!(23)]);
-        // 1 searchSucceeded + 12 addListing + 12 Local.SetListingIcon
-        assert_eq!(host.pending.len(), 25);
-        assert_eq!(host.pending[1]["args"][0], "12");
+        // 1 setCurrencyAmount + 1 searchSucceeded + 12 addListing + 12 Local.SetListingIcon
+        assert_eq!(host.pending.len(), 26);
+        assert_eq!(host.pending[2]["args"][0], "12");
         host.event("OnSaveFilters", &[json!(0), json!(1), json!("水晶")]);
         host.event("OnSearch", &[]);
         host.event("GetListingsRange", &[json!(0), json!(11)]);
-        assert_eq!(host.pending.len(), 11);
-        assert_eq!(host.pending[0]["args"][0], 5);
+        assert_eq!(host.pending.len(), 12);
+        assert_eq!(host.pending[1]["args"][0], 5);
         host.event("OnSaveFilters", &[json!(0), json!(1), json!("智慧珍珠")]);
         host.event("OnSearch", &[]);
         host.event("GetListingsRange", &[json!(0), json!(11)]);
-        assert_eq!(host.pending.len(), 11);
+        assert_eq!(host.pending.len(), 12);
         assert!(host
             .pending
             .iter()
@@ -584,8 +596,8 @@ mod tests {
             .all(|q| q["args"][1] == "智慧珍珠"));
         host.event("OnSaveFilters", &[json!(0), json!(1), json!("missing")]);
         host.event("OnSearch", &[]);
-        assert_eq!(host.pending.len(), 1);
-        assert_eq!(host.pending[0]["args"][0], 0);
+        assert_eq!(host.pending.len(), 2);
+        assert_eq!(host.pending[1]["args"][0], 0);
     }
 
     #[test]

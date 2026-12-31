@@ -541,6 +541,13 @@
   ],
   "sceneEvents": [
     {
+      "scene": "charsheet",
+      "event": "OnMasteryButton",
+      "calls": [
+        { "name": "setSelectedTrack", "args": ["$arg0"] }
+      ]
+    },
+    {
       "scene": "pvpscorecard",
       "event": "RequestRewards",
       "calls": [

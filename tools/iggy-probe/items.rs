@@ -3,7 +3,7 @@
 //! and cross-SWF shared world state.
 use serde_json::{json, Value as J};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::OnceLock,
 };
 
@@ -132,6 +132,7 @@ pub struct WorldState {
     pub quest_progress: usize,
     pub selected_item: Option<String>,
     pub flux: u64,
+    pub sold_listings: BTreeSet<usize>,
 }
 
 fn safe_blueprint(name: &str) -> bool {
@@ -829,6 +830,7 @@ impl WorldState {
             quest_progress: 0,
             selected_item: None,
             flux: 5000,
+            sold_listings: BTreeSet::new(),
         }
     }
 
@@ -847,6 +849,7 @@ impl WorldState {
             "questProgress": self.quest_progress,
             "selectedItem": self.selected_item,
             "flux": self.flux,
+            "soldListings": self.sold_listings,
         })
     }
 
@@ -907,6 +910,13 @@ impl WorldState {
                 state.selected_item = Some(sel.to_owned());
             }
         }
+        if let Some(ids) = obj.get("soldListings").and_then(J::as_array) {
+            for id in ids.iter().take(cat.initial_market.len()).filter_map(J::as_u64) {
+                if cat.initial_market.iter().any(|listing| listing.id as u64 == id) {
+                    state.sold_listings.insert(id as usize);
+                }
+            }
+        }
         if let Some(f) = obj.get("flux").and_then(J::as_u64) {
             state.flux = f.min(999_999_999);
         }
@@ -963,7 +973,7 @@ impl WorldState {
                 .iter_mut()
                 .find(|(_, (id, _))| id == item_id)
             {
-                entry.1 = entry.1.saturating_add(qty).min(999_999);
+                entry.1 = entry.1.checked_add(qty).filter(|&n| n <= 999_999)?;
                 return Some(slot);
             }
         }
@@ -1025,10 +1035,11 @@ impl WorldState {
         cat: &Catalog,
     ) -> Option<(usize, String, u32, u64)> {
         let listing = cat.initial_market.iter().find(|l| l.id == listing_id)?;
-        if self.flux < listing.price {
+        if self.flux < listing.price || self.sold_listings.contains(&listing_id) {
             return None;
         }
         let slot = self.add_item(&listing.item_id, listing.qty, cat)?;
+        self.sold_listings.insert(listing_id);
         self.flux -= listing.price;
         self.selected_item = Some(listing.item_id.clone());
         let new_qty = self.inventory.get(&slot).map_or(listing.qty, |(_, q)| *q);
@@ -1227,6 +1238,30 @@ mod tests {
     }
 
     #[test]
+    fn purchase_is_atomic_and_sold_ids_survive_world_transfer() {
+        let cat = catalog();
+        let mut world = WorldState::from_catalog(cat);
+        let old = world.to_json();
+        world.buy_listing(25, cat).unwrap();
+        let mut loaded = WorldState::from_json(&world.to_json(), cat);
+        assert_eq!(loaded, world);
+        assert!(loaded.buy_listing(25, cat).is_none());
+        assert_eq!(loaded, world);
+        let mut legacy = old;
+        legacy.as_object_mut().unwrap().remove("soldListings");
+        assert_eq!(WorldState::from_json(&legacy, cat), WorldState::from_catalog(cat));
+
+        for (balance, qty) in [(724, 24), (5000, 999_999)] {
+            let mut state = WorldState::from_catalog(cat);
+            state.flux = balance;
+            state.inventory.get_mut(&54).unwrap().1 = qty;
+            let before = state.clone();
+            assert!(state.buy_listing(25, cat).is_none());
+            assert_eq!(state, before);
+        }
+    }
+
+    #[test]
     fn buy_equip_sort_and_quest_reward_closed_loop() {
         let cat = catalog();
         let mut world = WorldState::from_catalog(cat);
@@ -1235,7 +1270,7 @@ mod tests {
         assert_eq!((slot, item_id.as_str(), qty, flux), (50, "pearl", 16, 4850));
         // Insufficient flux rejected
         world.flux = 10;
-        assert!(world.buy_listing(2, cat).is_none());
+        assert!(world.buy_listing(3, cat).is_none());
         // Equip weapon directly from bag slot 4 (sword_ace)
         let (eq_slot, eq_id) = world.equip_from_inventory(4, cat).expect("equip sword_ace");
         assert_eq!((eq_slot.as_str(), eq_id.as_str()), ("weapon", "sword_ace"));
