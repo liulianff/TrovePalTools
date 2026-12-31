@@ -475,9 +475,10 @@ fn launch_timed_inner(
                 if let Err(e) = embedded::item_icons::stage(dir, stage) {
                     eprintln!("Local icon staging: {e}");
                 }
-                if let Err(e) = embedded::stage_item_locale(dir, stage, locale) {
-                    eprintln!("Local item locale staging: {e}");
-                }
+            }
+            // Runtime sceneEvents can reference item names even on movies without icons.
+            if let Err(e) = embedded::stage_item_locale(dir, stage, locale) {
+                eprintln!("Local item locale staging: {e}");
             }
             if let Some(root) = textures {
                 let dest = stage.join("textures");

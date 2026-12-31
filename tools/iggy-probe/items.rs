@@ -25,7 +25,6 @@ pub struct StatKeys {
 pub struct Item {
     pub id: String,
     pub code: usize,
-    pub fallback: String,
     pub name_key: String,
     pub desc_key: String,
     pub category: String,
@@ -67,6 +66,7 @@ pub struct SceneEventRule {
     pub scene: String,
     pub event: String,
     pub when_args: Option<Vec<J>>,
+    pub calls_once_per_invoke: bool,
     pub state_update: Option<StateUpdate>,
     pub calls: Vec<(String, J)>,
     pub return_value: Option<J>,
@@ -111,26 +111,17 @@ impl LocaleMap {
         }
     }
 
-    pub fn active_or_en<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
-        if key.is_empty() {
-            return fallback;
-        }
+    pub fn active_or_en(&self, key: &str) -> &str {
         self.active
             .get(key)
+            .filter(|s| !s.is_empty())
             .or_else(|| self.en.get(key))
             .map(String::as_str)
-            .unwrap_or(fallback)
+            .unwrap_or_default()
     }
 
-    pub fn en_or<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
-        if key.is_empty() {
-            return fallback;
-        }
-        self.en.get(key).map(String::as_str).unwrap_or(fallback)
-    }
-
-    pub fn both<'a>(&'a self, key: &str, fallback: &'a str) -> (&'a str, &'a str) {
-        (self.active_or_en(key, fallback), self.en_or(key, fallback))
+    fn both(&self, key: &str) -> (&str, &str) {
+        (self.active_or_en(key), self.en.get(key).map(String::as_str).unwrap_or_default())
     }
 }
 
@@ -230,6 +221,7 @@ pub fn parse_scene_events(v: &J) -> Result<Vec<SceneEventRule>, String> {
             if !matches!(
                 k.as_str(),
                 "scene" | "event" | "whenArgs" | "stateUpdate" | "calls" | "returnValue"
+                    | "callsOncePerInvoke"
             ) {
                 return Err(format!("sceneEvents[{i}] unknown key: {k}"));
             }
@@ -381,6 +373,11 @@ pub fn parse_scene_events(v: &J) -> Result<Vec<SceneEventRule>, String> {
             scene: scene.to_owned(),
             event: event.to_owned(),
             when_args,
+            calls_once_per_invoke: match obj.get("callsOncePerInvoke") {
+                None => false,
+                Some(J::Bool(value)) => *value,
+                _ => return Err(format!("sceneEvents[{i}].callsOncePerInvoke must be boolean")),
+            },
             state_update,
             calls,
             return_value,
@@ -439,7 +436,6 @@ pub fn catalog() -> &'static Catalog {
             items.push(Item {
                 id,
                 code,
-                fallback: entry["fallback"].as_str().unwrap_or("").to_owned(),
                 name_key: entry["nameKey"].as_str().unwrap_or("").to_owned(),
                 desc_key: entry["descKey"].as_str().unwrap_or("").to_owned(),
                 category: entry["category"].as_str().unwrap_or("misc").to_owned(),
@@ -552,19 +548,15 @@ impl Catalog {
     }
 
     pub fn item_name<'a>(&self, item: &'a Item, loc: &'a LocaleMap) -> &'a str {
-        loc.active_or_en(&item.name_key, &item.fallback)
+        loc.active_or_en(&item.name_key)
     }
 
     pub fn item_desc<'a>(&self, item: &'a Item, loc: &'a LocaleMap) -> &'a str {
-        loc.active_or_en(&item.desc_key, "")
+        loc.active_or_en(&item.desc_key)
     }
 
     pub fn rarity_label<'a>(&self, item: &'a Item, loc: &'a LocaleMap) -> &'a str {
-        let fb = item
-            .rarity_key
-            .strip_prefix("$Rarity_")
-            .unwrap_or(&item.category);
-        loc.active_or_en(&item.rarity_key, fb)
+        loc.active_or_en(&item.rarity_key)
     }
 
     pub fn calc_stats(&self, equipped: &BTreeMap<String, String>) -> Stats {
@@ -607,8 +599,8 @@ impl Catalog {
                         return false;
                     }
                 }
-                let rarity_fb = it.rarity_key.strip_prefix("$Rarity_").unwrap_or("");
-                let (rarity_act, rarity_en) = loc.both(&it.rarity_key, rarity_fb);
+
+                let (rarity_act, rarity_en) = loc.both(&it.rarity_key);
                 if let Some(rf) = rarity_filter {
                     return rarity_act.to_lowercase().contains(rf)
                         || rarity_en.to_lowercase().contains(rf);
@@ -619,8 +611,8 @@ impl Catalog {
                 if text_filter.is_empty() {
                     return true;
                 }
-                let (name_act, name_en) = loc.both(&it.name_key, &it.fallback);
-                let (desc_act, desc_en) = loc.both(&it.desc_key, "");
+                let (name_act, name_en) = loc.both(&it.name_key);
+                let (desc_act, desc_en) = loc.both(&it.desc_key);
                 let hay = format!(
                     "{name_act} {name_en} {} {rarity_act} {rarity_en} {desc_act} {desc_en}",
                     it.category
@@ -639,24 +631,34 @@ impl Catalog {
 
     pub fn tooltip_fields(&self, item: &Item, loc: &LocaleMap) -> (String, String, u32, String, String) {
         let title = self.item_name(item, loc).to_owned();
-        let rarity = format!("{} · {}", self.rarity_label(item, loc), item.category);
+        let rarity = self.rarity_label(item, loc).to_owned();
         let desc = truncate_chars(self.item_desc(item, loc), 140);
         let mut parts = Vec::new();
         if item.stats.power_rank != 0 {
-            let lbl = loc.active_or_en(&self.stat_keys.power_rank, "Power Rank");
-            parts.push(format!("{lbl} +{}", item.stats.power_rank));
+            let lbl = loc.active_or_en(&self.stat_keys.power_rank);
+            if !lbl.is_empty() {
+                parts.push(format!("{lbl} +{}", item.stats.power_rank));
+            }
         }
         if item.stats.health != 0 {
-            let lbl = loc.active_or_en(&self.stat_keys.health, "Maximum Health");
-            parts.push(format!("{lbl} +{}", item.stats.health));
+            let lbl = loc.active_or_en(&self.stat_keys.health);
+            if !lbl.is_empty() {
+                parts.push(format!("{lbl} +{}", item.stats.health));
+            }
         }
         if item.stats.damage != 0 {
-            let lbl = loc.active_or_en(&self.stat_keys.damage, "Physical Damage");
-            parts.push(format!("{lbl} +{}", item.stats.damage));
+            let lbl = loc.active_or_en(&self.stat_keys.damage);
+            if !lbl.is_empty() {
+                parts.push(format!("{lbl} +{}", item.stats.damage));
+            }
         }
-        let stats_line = if parts.is_empty() {
-            let flux_lbl = loc.active_or_en("$prefabs_item_crafting_flux_item_name", "Flux");
-            format!("{} {flux_lbl}", item.base_price)
+        let stats_line = if item.equip_slot.is_none() && parts.is_empty() {
+            let flux_lbl = loc.active_or_en("$prefabs_item_crafting_flux_item_name");
+            if flux_lbl.is_empty() {
+                String::new()
+            } else {
+                format!("{} {flux_lbl}", item.base_price)
+            }
         } else {
             parts.join("  |  ")
         };
@@ -1090,6 +1092,7 @@ mod tests {
                 "$prefabs_item_crafting_pearl_item_name": "Pearl of Wisdom",
                 "$Rarity_Uncommon": "Uncommon",
                 "$Rarity_Crystal": "Crystal",
+                "$prefabs_loot_Weapon_Melee_equipment_weapon_1h_sword_geode_name": "Howlug Handler Blade",
                 "$Stat_PowerRank": "Power Rank"
             },
             "active": {
@@ -1105,19 +1108,29 @@ mod tests {
     fn catalog_loads_and_validates_all_16_items() {
         let cat = catalog();
         assert_eq!(cat.version, 1);
-        assert_eq!(cat.items.len(), 16);
+        assert_eq!(cat.items.len(), 28);
         assert_eq!(cat.by_code(0).unwrap().id, "flux");
         assert_eq!(cat.by_code(4).unwrap().id, "sword_crystal");
         assert!(cat.uses_icons("inventory"));
         assert!(!cat.uses_icons("chat"));
-        assert_eq!(cat.initial_market.len(), 25);
+        assert_eq!(cat.initial_market.len(), 37);
         assert!(cat.locale_keys().contains("$prefabs_item_crafting_flux_item_name"));
         assert!(cat.locale_keys().contains("$Rarity_Crystal"));
         assert!(cat.locale_keys().contains("$Stat_PowerRank"));
     }
 
     #[test]
-    fn locale_map_prefers_official_active_then_en_then_fallback() {
+    fn missing_locale_never_invents_item_text() {
+        let cat = catalog();
+        let loc = LocaleMap::default();
+        let sword = cat.by_id("sword_crystal").unwrap();
+        let (name, rarity, _, desc, stats) = cat.tooltip_fields(sword, &loc);
+        assert!(name.is_empty() && rarity.is_empty() && desc.is_empty() && stats.is_empty());
+        assert!(cat.filter_market(&cat.initial_market, None, "rarity:crystal", false, &loc).is_empty());
+    }
+
+    #[test]
+    fn locale_map_prefers_official_active_then_en() {
         let cat = catalog();
         let loc = mock_locale();
         let flux = cat.by_id("flux").unwrap();
@@ -1167,7 +1180,7 @@ mod tests {
         assert_eq!(
             cat.filter_market(&cat.initial_market, None, "", false, &loc)
                 .len(),
-            25
+            cat.initial_market.len()
         );
         assert_eq!(
             cat.filter_market(&cat.initial_market, None, "原晶", false, &loc)
@@ -1177,7 +1190,7 @@ mod tests {
         assert_eq!(
             cat.filter_market(&cat.initial_market, Some(2), "", false, &loc)
                 .len(),
-            5
+            17
         );
         assert_eq!(
             cat.filter_market(&cat.initial_market, None, "rarity:crystal", false, &loc)
@@ -1186,7 +1199,7 @@ mod tests {
         );
         let desc = cat.filter_market(&cat.initial_market, None, "", true, &loc);
         assert!(desc[0].price > desc[desc.len() - 1].price);
-        assert_eq!(desc[0].id, 24);
+        assert_eq!(desc[0].id, 36);
     }
 
     #[test]
@@ -1245,6 +1258,7 @@ mod tests {
         let rule = SceneEventRule {
             scene: "test".into(),
             event: "Ping".into(),
+            calls_once_per_invoke: false,
             when_args: Some(vec![json!("ok"), J::Null]),
             state_update: None,
             calls: vec![],
@@ -1348,7 +1362,7 @@ mod tests {
             &world,
             &loc,
         );
-        assert_eq!(exact, json!(["Howlug Handler Blade", 13, "智慧珍珠", 15]));
+        assert_eq!(exact, json!(["Howlug Handler Blade", 25, "智慧珍珠", 15]));
         let interp = cat.expand_args(
             &json!(["W:$equippedWeapon", "Inv:$inventoryCount", "$itemName:pearl:$itemQty:pearl"]),
             &[],
@@ -1357,7 +1371,7 @@ mod tests {
         );
         assert_eq!(
             interp,
-            json!(["W:Howlug Handler Blade", "Inv:13", "智慧珍珠:15"])
+            json!(["W:Howlug Handler Blade", "Inv:25", "智慧珍珠:15"])
         );
     }
 }

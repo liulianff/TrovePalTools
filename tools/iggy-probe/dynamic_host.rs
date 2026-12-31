@@ -13,6 +13,7 @@ pub(super) struct World {
     pub state: WorldState,
     locale: LocaleMap,
     extra_events: Vec<SceneEventRule>,
+    dispatched: std::collections::BTreeSet<usize>,
     dirty: bool,
     query: String,
     category_id: Option<i64>,
@@ -30,6 +31,7 @@ impl Default for World {
             state: WorldState::from_catalog(catalog()),
             locale: LocaleMap::default(),
             extra_events: Vec::new(),
+            dispatched: Default::default(),
             dirty: false,
             query: String::new(),
             category_id: None,
@@ -43,6 +45,7 @@ impl Default for World {
 
 impl World {
     pub fn hydrate(&mut self, seed: &J, locale_json: &J, extra_events_json: &J) {
+        self.begin_invoke();
         self.locale = LocaleMap::from_json(locale_json);
         self.extra_events = parse_scene_events(extra_events_json).unwrap_or_default();
         self.state = if seed.is_object() {
@@ -63,7 +66,8 @@ impl World {
     }
 
     fn push(&mut self, name: &str, args: J) {
-        if self.pending.len() < 64 {
+        // One full bag page needs 50 slot/icon pairs plus its title.
+        if self.pending.len() < 128 {
             self.pending
                 .push_back(json!({"name":name,"args":args,"dynamic":true}));
         }
@@ -122,24 +126,31 @@ impl World {
         }
     }
 
+    // A dynamic callback can itself schedule another redraw on the next frame.
+    // Only a new explicit invocation or a new session re-arms opted-in calls.
+    pub fn begin_invoke(&mut self) {
+        self.dispatched.clear();
+    }
+
     fn apply_declarative(&mut self, name: &str, args: &[J]) -> Option<J> {
         let cat = catalog();
-        let matched: Vec<SceneEventRule> = self
+        let matched: Vec<_> = self
             .extra_events
             .iter()
             .chain(cat.scene_events.iter())
-            .filter(|r| {
+            .enumerate()
+            .filter(|(_, r)| {
                 (r.scene == "*" || r.scene == self.scene)
                     && r.event == name
                     && Catalog::match_rule_args(r, args)
             })
-            .cloned()
+            .map(|(index, rule)| (index, rule.clone()))
             .collect();
         if matched.is_empty() {
             return None;
         }
         let mut reply = json!({"$iggy":"undefined"});
-        for rule in matched {
+        for (index, rule) in matched {
             if let Some(u) = &rule.state_update {
                 if u.reset_world {
                     self.state = WorldState::from_catalog(cat);
@@ -183,9 +194,11 @@ impl World {
                     self.dirty = true;
                 }
             }
-            for (fn_name, tmpl) in &rule.calls {
-                let expanded = cat.expand_args(tmpl, args, &self.state, &self.locale);
-                self.push(fn_name, expanded);
+            if !rule.calls_once_per_invoke || self.dispatched.insert(index) {
+                for (fn_name, tmpl) in &rule.calls {
+                    let expanded = cat.expand_args(tmpl, args, &self.state, &self.locale);
+                    self.push(fn_name, expanded);
+                }
             }
             if let Some(rv) = &rule.return_value {
                 reply = cat.expand_args(rv, args, &self.state, &self.locale);
@@ -307,7 +320,6 @@ impl World {
                     .keys()
                     .copied()
                     .filter(|&s| s >= first && s < first + 50)
-                    .take(8)
                     .collect();
                 for slot in occupied {
                     self.push_slot(slot, first);
@@ -462,23 +474,14 @@ impl World {
                         self.push("Local.SetTooltipTitle", json!([title]));
                         self.push("CLEAR_STATS", json!([]));
                         self.push("ADD_STAT", json!([rarity, "", color, 0]));
-                        if item.stats.power_rank != 0 {
-                            let lbl = self
-                                .locale
-                                .active_or_en(&cat.stat_keys.power_rank, "Power Rank");
-                            self.push(
-                                "ADD_STAT",
-                                json!([lbl, format!("+{}", item.stats.power_rank), color, 0]),
-                            );
-                        }
-                        if item.stats.health != 0 {
-                            let lbl = self
-                                .locale
-                                .active_or_en(&cat.stat_keys.health, "Maximum Health");
-                            self.push(
-                                "ADD_STAT",
-                                json!([lbl, format!("+{}", item.stats.health), color, 0]),
-                            );
+                        for (key, amount) in [
+                            (&cat.stat_keys.power_rank, item.stats.power_rank),
+                            (&cat.stat_keys.health, item.stats.health),
+                        ] {
+                            let label = self.locale.active_or_en(key);
+                            if amount != 0 && !label.is_empty() {
+                                self.push("ADD_STAT", json!([label, format!("+{amount}"), color, 0]));
+                            }
                         }
                         self.push("REDRAW", json!([]));
                     }
@@ -512,6 +515,45 @@ mod tests {
                 "$Stat_PowerRank": "战斗力"
             }
         })
+    }
+
+    #[test]
+    fn redraw_guard_limits_calls_but_preserves_sync_replies() {
+        let mut host = World { scene: "custom".into(), ..Default::default() };
+        let mut rules = json!([{
+            "scene":"*", "event":"refresh", "callsOncePerInvoke":true,
+            "calls":[{"name":"update","args":[]}], "returnValue":"$flux"
+        }]);
+        host.hydrate(&J::Null, &test_locale(), &rules);
+        for _ in 0..50 {
+            assert_eq!(host.event("refresh", &[]), Some(json!(5000)));
+        }
+        assert_eq!(host.pending.len(), 1);
+        host.begin_invoke();
+        host.event("refresh", &[]);
+        assert_eq!(host.pending.len(), 2);
+        host.hydrate(&J::Null, &test_locale(), &rules);
+        host.event("refresh", &[]);
+        assert_eq!(host.pending.len(), 3);
+        rules[0]["callsOncePerInvoke"] = json!(1);
+        assert!(parse_scene_events(&rules).is_err());
+    }
+
+    #[test]
+    fn material_search_binds_catalog_icon_and_purchase_stacks() {
+        let mut host = World { scene: "marketplace".into(), ..Default::default() };
+        let mut locale = test_locale();
+        locale["en"]["$prefabs_item_crafting_chaoscore_item_name"] = json!("Chaos Core");
+        host.hydrate(&J::Null, &locale, &J::Null);
+        host.event("OnSaveFilters", &[json!(2), json!(0), json!("Chaos Core")]);
+        host.event("OnSearch", &[]);
+        host.event("GetListingsRange", &[json!(0), json!(11)]);
+        assert_eq!(host.pending[0]["args"], json!([1]));
+        assert_eq!(host.pending[1]["args"][1], "Chaos Core");
+        assert_eq!(host.pending[2]["args"], json!(["25", 16]));
+        host.event("Local.BuyListing", &[json!("25")]);
+        assert_eq!(host.state.item_qty("chaoscore"), 25);
+        assert_eq!(host.state.flux, 4275);
     }
 
     #[test]

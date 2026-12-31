@@ -1,0 +1,20 @@
+{
+  "*": [
+    {
+      "event": "RequestRedraw",
+      "stateUpdate": { "addFlux": 100 },
+      "calls": []
+    }
+  ],
+  "dpsui": [
+    {
+      "event": "RequestRedraw",
+      "callsOncePerInvoke": true,
+      "calls": [
+        { "name": "setDamageText", "args": ["PR: $powerRank", 16777215] },
+        { "name": "setDpsText", "args": ["$itemName:chaoscore × $itemQty:chaoscore", 5429487] }
+      ],
+      "returnValue": "$powerRank"
+    }
+  ]
+}

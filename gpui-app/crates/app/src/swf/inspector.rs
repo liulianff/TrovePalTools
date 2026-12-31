@@ -26,6 +26,7 @@ use transport::Connection;
 #[derive(Clone)]
 pub(super) struct Movie {
     scene: &'static str,
+    rule_scene: String,
     original: bool,
     audit: Option<&'static J>,
     size: (u32, u32),
@@ -50,6 +51,10 @@ impl Movie {
         });
         let audit = compatibility::lookup(b);
         Some(Self {
+            rule_scene: audit
+                .and_then(|a| a["name"].as_str())
+                .unwrap_or_else(|| template_scene(name, scene))
+                .to_owned(),
             audit,
             scene,
             original: pinned.is_some() || audit.is_some(),
@@ -674,7 +679,7 @@ impl Inspector {
             "rules":self.host.applied,
             "full":self.full,
             "simulate":replay && self.simulated_scene(),
-            "scene":self.movie.display_scene(),
+            "scene":self.movie.rule_scene,
             "sceneEvents":events,
             "world":world
         }));
@@ -725,7 +730,7 @@ impl Inspector {
                     "op":"configure",
                     "rules":self.host.applied,
                     "localChat":self.movie.scene=="chat",
-                    "scene":self.movie.display_scene(),
+                    "scene":self.movie.rule_scene,
                     "sceneEvents":events,
                     "world":world
                 }));
@@ -1867,6 +1872,13 @@ impl Render for Inspector {
                         ),
                 )
                 .when_some(editing_rules, |el, editor| {
+                    let draft = editor.clone();
+                    let scene = &self.movie.rule_scene;
+                    let sample_label = if scene_templates().get(scene).is_some() {
+                        tf("swf.live.worldRulesSceneSample", std::slice::from_ref(scene))
+                    } else {
+                        t("swf.live.worldRulesSample")
+                    };
                     el.child(
                         div()
                             .h(rems(9.))
@@ -1876,6 +1888,7 @@ impl Render for Inspector {
                     .child(
                         h_flex()
                             .gap_2()
+                            .flex_wrap()
                             .items_center()
                             .flex_none()
                             .child(
@@ -1907,16 +1920,25 @@ impl Render for Inspector {
                             .child(
                                 button("sample-world-rules")
                                     .small()
-                                    .label(t("swf.live.worldRulesSample"))
+                                    .disabled(busy)
+                                    .label(sample_label)
                                     .render(&p)
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        let sample = serde_json::to_string_pretty(
-                                            &starter_scene_event(v.movie.display_scene()),
-                                        )
-                                        .unwrap_or_else(|_| "[]".into());
-                                        v.rules_editor = Some(cx.new(|cx| {
-                                            EditorState::new(w, cx).default_value(sample)
-                                        }));
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        let raw = draft.read(cx).value();
+                                        match insert_template(&raw, &v.movie.rule_scene) {
+                                            Ok(Some(text)) => {
+                                                v.rules_editor = Some(cx.new(|cx| {
+                                                    EditorState::new(w, cx).default_value(text)
+                                                }));
+                                                v.error = false;
+                                                v.status = t("swf.live.worldRulesDraft");
+                                            }
+                                            Ok(None) => {
+                                                v.error = false;
+                                                v.status = t("swf.live.worldRulesPresent");
+                                            }
+                                            Err(e) => v.fail(e),
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -2063,19 +2085,53 @@ impl EntityInputHandler for Inspector {
     }
 }
 
-fn starter_scene_event(scene: &str) -> J {
-    let target = if scene.trim().is_empty() {
-        "*"
-    } else {
-        scene.trim()
-    };
-    json!([{
-        "scene": target,
-        "event": "RequestRedraw",
-        "stateUpdate": {"addFlux": 100},
-        "calls": []
-    }])
+fn scene_templates() -> &'static J {
+    static DATA: std::sync::OnceLock<J> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        serde_json::from_str(include_str!("scene_templates.json")).expect("embedded scene templates")
+    })
 }
+
+// A mod's filename can select a rule template, never a native worker or an audit result.
+fn template_scene(name: &str, scene: &'static str) -> &'static str {
+    if scene == "custom" {
+        if let Some(stem) = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()) {
+            if let Some(key) = scene_templates().as_object().unwrap().keys()
+                .find(|k| *k != "*" && k.eq_ignore_ascii_case(stem))
+            {
+                return key;
+            }
+        }
+    }
+    scene
+}
+
+fn starter_scene_event(scene: &str) -> J {
+    let target = if scene.trim().is_empty() { "*" } else { scene.trim() };
+    let library = scene_templates();
+    let mut rules = library.get(target).unwrap_or(&library["*"]).clone();
+    for rule in rules.as_array_mut().expect("template rule list") {
+        rule["scene"] = json!(target);
+    }
+    rules
+}
+
+fn insert_template(raw: &str, scene: &str) -> Result<Option<String>, String> {
+    let mut rules = parse_rules_json(raw)?;
+    let before = rules.len();
+    for rule in starter_scene_event(scene).as_array().unwrap() {
+        if !rules.contains(rule) {
+            rules.push(rule.clone());
+        }
+    }
+    if rules.len() == before {
+        return Ok(None);
+    }
+    let merged = J::Array(rules);
+    iggy_preview::items::parse_scene_events(&merged)?;
+    serde_json::to_string_pretty(&merged).map(Some).map_err(|e| e.to_string())
+}
+
 fn parse_rules_json(raw: &str) -> Result<Vec<J>, String> {
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -2111,15 +2167,16 @@ fn parse_world_pack(raw: &str) -> Result<(J, Vec<J>), String> {
     Ok((world, events))
 }
 fn world_summary_counts(state: &J) -> (u64, usize, usize) {
+    let catalog = iggy_preview::items::catalog();
     let flux = state.get("flux").and_then(J::as_u64).unwrap_or(5000);
     let gear = state
         .get("equipped")
         .and_then(J::as_object)
-        .map_or(0, |m| m.values().filter(|v| v.is_string()).count());
+        .map_or(catalog.initial_equipment.len(), |m| m.values().filter(|v| v.is_string()).count());
     let items = state
         .get("inventory")
         .and_then(J::as_object)
-        .map_or(13, |m| m.len());
+        .map_or(catalog.initial_inventory.len(), |m| m.len());
     (flux, gear, items)
 }
 fn format_world_summary(state: &J) -> String {
@@ -2157,7 +2214,7 @@ mod value_tests {
     }
     #[test]
     fn world_summary_formats_default_and_populated_state() {
-        assert_eq!(super::world_summary_counts(&json!(null)), (5000, 0, 13));
+        assert_eq!(super::world_summary_counts(&json!(null)), (5000, 0, 25));
         assert_eq!(
             super::world_summary_counts(&json!({
                 "flux": 4850,
@@ -2182,6 +2239,23 @@ mod value_tests {
         assert!(super::parse_world_pack(r#"{"version":2}"#).is_err());
         assert!(super::parse_world_pack(r#"{"version":1,"sceneEvents":[{"scene":"a","event":"b","calls":[],"extra":1}]}"#).is_err());
     }
+    #[test]
+    fn template_drafts_preserve_other_rules_and_validate_before_applying() {
+        assert_eq!(super::template_scene("DPSUI.swf", "custom"), "dpsui");
+        assert_eq!(super::template_scene("DPSUI.swf", "chat"), "chat");
+        assert_eq!(super::template_scene("other.swf", "custom"), "custom");
+        for scene in super::scene_templates().as_object().unwrap().keys() {
+            let text = super::insert_template("[]", scene).unwrap().unwrap();
+            assert!(super::insert_template(&text, scene).unwrap().is_none());
+        }
+        let raw = r#"[{"scene":"chat","event":"OnExecute","calls":[]}]"#;
+        let merged = super::insert_template(raw, "dpsui").unwrap().unwrap();
+        let rules = super::parse_rules_json(&merged).unwrap();
+        assert_eq!(rules[0]["scene"], "chat");
+        assert_eq!(rules[1]["calls"][1]["name"], "setDpsText");
+        assert!(super::insert_template("[", "dpsui").is_err());
+    }
+
     #[test]
     fn rules_editor_helpers_validate_starter_and_reject_bad() {
         let s1 = serde_json::to_string(&super::starter_scene_event("dpsui")).unwrap();

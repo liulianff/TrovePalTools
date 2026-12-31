@@ -771,6 +771,7 @@ pub unsafe fn poll(player: P, mut invoke: impl FnMut(&str, &[Value])) -> usize {
             v
         }
         Ok(args) => {
+            with(|s| s.world.begin_invoke());
             invoke(cmd["name"].as_str().unwrap(), &args);
             with(|s| s.pending.back().cloned().unwrap()).unwrap()
         }
