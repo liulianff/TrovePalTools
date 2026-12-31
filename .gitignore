@@ -65,3 +65,4 @@ pnpm-debug.log*
 /TrovePalTools/wails_windows_amd64.syso
 /TrovePalTools/docs/ui-proposals/**/shots/
 /TrovePalTools/docs/recaptcha-relay-plan.md
+tools/iggy-probe/PREVIEW_SIMPLIFICATION.md
