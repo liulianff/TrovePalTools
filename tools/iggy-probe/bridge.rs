@@ -20,6 +20,8 @@ mod host_scene;
 struct Session {
     world: dynamic_host::World,
     world_seed: J,
+    scene_hint: String,
+    scene_events: J,
     full: bool,
     audit: bool,
     simulate: bool,
@@ -83,6 +85,8 @@ pub fn start(bytes: &[u8]) {
     DEBUG.replace(Some(Session {
         world: Default::default(),
         world_seed: config.get("world").cloned().unwrap_or(J::Null),
+        scene_hint: config["scene"].as_str().unwrap_or("").to_owned(),
+        scene_events: config.get("sceneEvents").cloned().unwrap_or(J::Null),
         full: config["full"] == true,
         simulate: config["simulate"] == true,
         platform_override: false,
@@ -126,7 +130,11 @@ pub fn reset(bytes: &[u8]) -> Option<Vec<u8>> {
             }
         };
         let seed = s.world_seed.clone();
-        s.world.hydrate(&seed, &locale_json);
+        let extra = s.scene_events.clone();
+        s.world.hydrate(&seed, &locale_json, &extra);
+        if extra.as_array().is_some_and(|a| !a.is_empty()) && !s.scene_hint.is_empty() {
+            s.world.scene = s.scene_hint.clone();
+        }
     });
     let mut resources: Vec<String> = vec![];
     #[cfg(feature = "embedded")]
@@ -146,7 +154,7 @@ pub fn reset(bytes: &[u8]) -> Option<Vec<u8>> {
                     .map_err(|e| error = Some(e))
                     .ok();
                 if fixture.is_some() {
-                    with(|s| s.world.scene = scene);
+                    with(|s| s.world.scene = scene.to_owned());
                 }
             }
         }
@@ -688,8 +696,8 @@ pub unsafe fn poll(player: P, mut invoke: impl FnMut(&str, &[Value])) -> usize {
             }
         }
     }
-    // Drain at most one page plus follow-ups. Never execute recursively in respond().
-    for _ in 0..16 {
+    // Drain at most one page plus icons and follow-ups. Never execute recursively in respond().
+    for _ in 0..32 {
         let Some(cmd) = with(|s| s.world.pending.pop_front()).flatten() else {
             break;
         };
@@ -730,6 +738,12 @@ pub unsafe fn poll(player: P, mut invoke: impl FnMut(&str, &[Value])) -> usize {
                 d.simulate = cmd["simulate"] == true;
                 if let Some(world) = cmd.get("world") {
                     d.world_seed = world.clone();
+                }
+                if let Some(scene) = cmd["scene"].as_str() {
+                    d.scene_hint = scene.to_owned();
+                }
+                if let Some(events) = cmd.get("sceneEvents") {
+                    d.scene_events = events.clone();
                 }
             });
             return 3;

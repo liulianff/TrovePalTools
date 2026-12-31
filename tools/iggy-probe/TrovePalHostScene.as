@@ -15,6 +15,7 @@ package {
         private var frames:int;
         private var lastPage:int = -1;
         private var slotIconMap:Object = {};
+        private var listingIconMap:Object = {};
         private var gearIconMap:Object = { gearWeapon: 4, gearHat: -1, gearFace: -1 };
         private var tooltipBox:Sprite;
         private var dragFrom:int = -1;
@@ -46,6 +47,7 @@ package {
                         ExternalInterface.addCallback("Local.ShowTooltip", showTooltip);
                         ExternalInterface.addCallback("Local.HideTooltip", hideTooltip);
                         ExternalInterface.addCallback("Local.SetSlotIcon", setSlotIcon);
+                        ExternalInterface.addCallback("Local.SetListingIcon", setListingIcon);
                         ExternalInterface.addCallback("Local.SetGearIcon", setGearIcon);
                         ExternalInterface.addCallback("Local.SetTooltipTitle", setTooltipTitle);
                     } catch (err:Error) {
@@ -138,6 +140,10 @@ package {
             if (iconIdx >= 0) {
                 paint(slot, iconIdx, -19, -24, 38);
             }
+        }
+
+        private function setListingIcon(listingId:String, iconIdx:int):void {
+            listingIconMap[listingId] = iconIdx;
         }
 
         private function setGearIcon(slotName:String, iconIdx:int):void {
@@ -301,7 +307,8 @@ package {
             for (var i:int = 0; i < box.numChildren; i++) {
                 var entry:Object = box.getChildAt(i);
                 if ("listingIcon" in entry && "itemId" in entry) {
-                    var id:int = int(entry.itemId) % 5;
+                    var key:String = String(entry.itemId);
+                    var id:int = (key in listingIconMap) ? int(listingIconMap[key]) : (int(entry.itemId) % 5);
                     paint(entry as DisplayObjectContainer, id, 43, 28, 64);
                 } else if (entry is DisplayObjectContainer) {
                     listings(entry as DisplayObjectContainer, depth + 1);

@@ -167,6 +167,120 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+fn safe_str_field(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.len() <= max_len && !s.contains('\0')
+}
+
+pub fn parse_scene_events(v: &J) -> Result<Vec<SceneEventRule>, String> {
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let compact = v.to_string();
+    if compact.len() > 65536 {
+        return Err("sceneEvents exceeds 64 KiB limit".into());
+    }
+    let arr = v.as_array().ok_or("sceneEvents must be an array")?;
+    if arr.len() > 128 {
+        return Err("sceneEvents exceeds 128 rules limit".into());
+    }
+    let mut rules = Vec::with_capacity(arr.len());
+    for (i, entry) in arr.iter().enumerate() {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| format!("sceneEvents[{i}] must be an object"))?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "scene" | "event" | "whenArgs" | "stateUpdate" | "calls"
+            ) {
+                return Err(format!("sceneEvents[{i}] unknown key: {k}"));
+            }
+        }
+        let scene = obj
+            .get("scene")
+            .and_then(J::as_str)
+            .filter(|s| safe_str_field(s, 128))
+            .ok_or_else(|| format!("sceneEvents[{i}].scene invalid"))?;
+        let event = obj
+            .get("event")
+            .and_then(J::as_str)
+            .filter(|s| safe_str_field(s, 128))
+            .ok_or_else(|| format!("sceneEvents[{i}].event invalid"))?;
+        let when_args = match obj.get("whenArgs") {
+            None | Some(J::Null) => None,
+            Some(wa) => {
+                let a = wa
+                    .as_array()
+                    .ok_or_else(|| format!("sceneEvents[{i}].whenArgs must be array"))?;
+                if a.len() > 32 {
+                    return Err(format!("sceneEvents[{i}].whenArgs exceeds 32"));
+                }
+                Some(a.clone())
+            }
+        };
+        let state_update = match obj.get("stateUpdate") {
+            None | Some(J::Null) => None,
+            Some(su) => {
+                let u = su
+                    .as_object()
+                    .ok_or_else(|| format!("sceneEvents[{i}].stateUpdate must be object"))?;
+                for k in u.keys() {
+                    if !matches!(k.as_str(), "addFlux" | "setSelectedItem" | "setQuestProgress") {
+                        return Err(format!("sceneEvents[{i}].stateUpdate unknown key: {k}"));
+                    }
+                }
+                Some(StateUpdate {
+                    add_flux: u.get("addFlux").and_then(J::as_i64).unwrap_or(0),
+                    set_selected_item: u
+                        .get("setSelectedItem")
+                        .and_then(J::as_str)
+                        .map(str::to_owned),
+                    set_quest_progress: u
+                        .get("setQuestProgress")
+                        .and_then(J::as_u64)
+                        .map(|n| (n as usize).min(10)),
+                })
+            }
+        };
+        let calls_arr = obj
+            .get("calls")
+            .and_then(J::as_array)
+            .ok_or_else(|| format!("sceneEvents[{i}].calls must be array"))?;
+        if calls_arr.len() > 16 {
+            return Err(format!("sceneEvents[{i}].calls exceeds 16"));
+        }
+        let mut calls = Vec::with_capacity(calls_arr.len());
+        for (j, c) in calls_arr.iter().enumerate() {
+            let name = c
+                .get("name")
+                .and_then(J::as_str)
+                .filter(|s| safe_str_field(s, 128))
+                .ok_or_else(|| format!("sceneEvents[{i}].calls[{j}].name invalid"))?;
+            let args = match c.get("args") {
+                None | Some(J::Null) => json!([]),
+                Some(a) => {
+                    let list = a
+                        .as_array()
+                        .ok_or_else(|| format!("sceneEvents[{i}].calls[{j}].args must be array"))?;
+                    if list.len() > 32 {
+                        return Err(format!("sceneEvents[{i}].calls[{j}].args exceeds 32"));
+                    }
+                    a.clone()
+                }
+            };
+            calls.push((name.to_owned(), args));
+        }
+        rules.push(SceneEventRule {
+            scene: scene.to_owned(),
+            event: event.to_owned(),
+            when_args,
+            state_update,
+            calls,
+        });
+    }
+    Ok(rules)
+}
+
 pub fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
@@ -270,44 +384,10 @@ pub fn catalog() -> &'static Catalog {
                 tag: entry["tag"].as_str().unwrap_or("").to_owned(),
             });
         }
-        let mut scene_events = Vec::new();
-        for entry in root["sceneEvents"].as_array().into_iter().flatten() {
-            let (Some(scene), Some(event)) = (entry["scene"].as_str(), entry["event"].as_str())
-            else {
-                continue;
-            };
-            let calls = entry["calls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| {
-                    let name = c["name"].as_str()?.to_owned();
-                    let args = c.get("args").cloned().unwrap_or_else(|| json!([]));
-                    args.is_array().then_some((name, args))
-                })
-                .collect();
-            let when_args = entry.get("whenArgs").and_then(J::as_array).cloned();
-            let state_update = entry.get("stateUpdate").and_then(J::as_object).map(|u| {
-                StateUpdate {
-                    add_flux: u.get("addFlux").and_then(J::as_i64).unwrap_or(0),
-                    set_selected_item: u
-                        .get("setSelectedItem")
-                        .and_then(J::as_str)
-                        .map(str::to_owned),
-                    set_quest_progress: u
-                        .get("setQuestProgress")
-                        .and_then(J::as_u64)
-                        .map(|n| (n as usize).min(10)),
-                }
-            });
-            scene_events.push(SceneEventRule {
-                scene: scene.to_owned(),
-                event: event.to_owned(),
-                when_args,
-                state_update,
-                calls,
-            });
-        }
+        let scene_events = root
+            .get("sceneEvents")
+            .map(|v| parse_scene_events(v).expect("valid sceneEvents in items.json"))
+            .unwrap_or_default();
         Catalog {
             version,
             icon_scenes,
@@ -532,6 +612,33 @@ impl Catalog {
                                 return event_args.get(idx).cloned().unwrap_or(J::Null);
                             }
                         }
+                    }
+                    if s.contains('$') {
+                        let stats = self.calc_stats(&state.equipped);
+                        let sel_name = state
+                            .selected_item
+                            .as_deref()
+                            .and_then(|id| self.by_id(id))
+                            .map_or("", |it| self.item_name(it, loc));
+                        let mut out = s
+                            .replace("$flux", &state.flux.to_string())
+                            .replace("$questProgress", &state.quest_progress.to_string())
+                            .replace("$powerRank", &stats.power_rank.to_string())
+                            .replace("$health", &stats.health.to_string())
+                            .replace("$damage", &stats.damage.to_string())
+                            .replace("$selectedItemName", sel_name);
+                        for i in (0..8).rev() {
+                            let tok = format!("$arg{i}");
+                            if out.contains(&tok) {
+                                let rep = match event_args.get(i) {
+                                    Some(J::String(t)) => t.clone(),
+                                    Some(v) => v.to_string(),
+                                    None => String::new(),
+                                };
+                                out = out.replace(&tok, &rep);
+                            }
+                        }
+                        return json!(out);
                     }
                     template.clone()
                 }
@@ -937,5 +1044,33 @@ mod tests {
             &loc,
         );
         assert_eq!(expanded, json!([99, 5000, 13250, "原晶"]));
+        let interp = cat.expand_args(
+            &json!(["PR:$powerRank", "Flux:$flux"]),
+            &[],
+            &world,
+            &loc,
+        );
+        assert_eq!(interp, json!(["PR:13250", "Flux:5000"]));
+    }
+
+    #[test]
+    fn parse_scene_events_validates_and_rejects_bad_input() {
+        let valid = json!([
+            {
+                "scene": "*",
+                "event": "RequestRedraw",
+                "stateUpdate": {"addFlux": 250},
+                "calls": [{"name": "setDamageText", "args": ["PR:$powerRank", 16777215]}]
+            }
+        ]);
+        let rules = parse_scene_events(&valid).expect("valid rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].scene, "*");
+        assert!(parse_scene_events(&json!([{"scene":"a","event":"b","calls":[],"bad":1}])).is_err());
+        assert!(parse_scene_events(&json!([{"scene":"a","event":"b","calls":"nope"}])).is_err());
+        let too_many: Vec<J> = (0..129)
+            .map(|_| json!({"scene":"a","event":"b","calls":[]}))
+            .collect();
+        assert!(parse_scene_events(&J::Array(too_many)).is_err());
     }
 }

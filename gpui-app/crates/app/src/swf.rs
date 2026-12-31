@@ -263,6 +263,7 @@ fn category_from_id(id: &str) -> Option<(AssetKind, &'static str)> {
 pub struct Workspace {
     game_dir: Option<PathBuf>,
     shared_world: Arc<std::sync::Mutex<serde_json::Value>>,
+    shared_events: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     movie: Option<Movie>,
     inspector: Option<Entity<Inspector>>,
     doc: Option<Arc<Document>>,
@@ -371,6 +372,7 @@ impl Workspace {
         Self {
             game_dir: None,
             shared_world: Arc::new(std::sync::Mutex::new(serde_json::Value::Null)),
+            shared_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             movie: None,
             inspector: None,
             doc: None,
@@ -1180,7 +1182,8 @@ impl Render for Workspace {
                                 if let Some(movie) = this.movie.clone() {
                                     let dir = this.game_dir.clone();
                                     let world = this.shared_world.clone();
-                                    this.inspector = Some(cx.new(|cx| Inspector::new(movie, dir, world, w, cx)));
+                                    let events = this.shared_events.clone();
+                                    this.inspector = Some(cx.new(|cx| Inspector::new(movie, dir, world, events, w, cx)));
                                 }
                             }
                             cx.notify();

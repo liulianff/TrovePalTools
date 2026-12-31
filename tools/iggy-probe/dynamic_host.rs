@@ -3,13 +3,16 @@
 //! events come from items.json; names/descriptions/rarities come from the
 //! user's built-in Trove language archives via LocaleMap.
 use super::{json, VecDeque, J};
-use crate::items::{catalog, Catalog, LocaleMap, MarketListing, WorldState};
+use crate::items::{
+    catalog, parse_scene_events, Catalog, LocaleMap, MarketListing, SceneEventRule, WorldState,
+};
 
 pub(super) struct World {
-    pub scene: &'static str,
+    pub scene: String,
     pub pending: VecDeque<J>,
     pub state: WorldState,
     locale: LocaleMap,
+    extra_events: Vec<SceneEventRule>,
     dirty: bool,
     query: String,
     category_id: Option<i64>,
@@ -22,10 +25,11 @@ pub(super) struct World {
 impl Default for World {
     fn default() -> Self {
         Self {
-            scene: "",
+            scene: String::new(),
             pending: VecDeque::new(),
             state: WorldState::from_catalog(catalog()),
             locale: LocaleMap::default(),
+            extra_events: Vec::new(),
             dirty: false,
             query: String::new(),
             category_id: None,
@@ -38,8 +42,9 @@ impl Default for World {
 }
 
 impl World {
-    pub fn hydrate(&mut self, seed: &J, locale_json: &J) {
+    pub fn hydrate(&mut self, seed: &J, locale_json: &J, extra_events_json: &J) {
         self.locale = LocaleMap::from_json(locale_json);
+        self.extra_events = parse_scene_events(extra_events_json).unwrap_or_default();
         self.state = if seed.is_object() {
             WorldState::from_json(seed, catalog())
         } else {
@@ -119,12 +124,16 @@ impl World {
 
     fn apply_declarative(&mut self, name: &str, args: &[J]) -> bool {
         let cat = catalog();
-        let matched: Vec<_> = cat
-            .scene_events
+        let matched: Vec<SceneEventRule> = self
+            .extra_events
             .iter()
+            .chain(cat.scene_events.iter())
             .filter(|r| {
-                r.scene == self.scene && r.event == name && Catalog::match_rule_args(r, args)
+                (r.scene == "*" || r.scene == self.scene)
+                    && r.event == name
+                    && Catalog::match_rule_args(r, args)
             })
+            .cloned()
             .collect();
         if matched.is_empty() {
             return false;
@@ -167,7 +176,7 @@ impl World {
         }
 
         let cat = catalog();
-        match (self.scene, name) {
+        match (self.scene.as_str(), name) {
             ("marketplace", "OnSaveFilters") => {
                 let raw_cat = arg(0).as_f64().unwrap_or(-1.) as i64;
                 self.category_id = (raw_cat > 0).then_some(raw_cat);
@@ -193,13 +202,17 @@ impl World {
                     .into_iter()
                     .map(|l| l.id)
                     .collect();
-                self.pending
-                    .retain(|c| c["name"] != "addListing" && c["name"] != "searchSucceeded");
+                self.pending.retain(|c| {
+                    c["name"] != "addListing"
+                        && c["name"] != "Local.SetListingIcon"
+                        && c["name"] != "searchSucceeded"
+                });
                 self.push("searchSucceeded", json!([ids.len()]));
                 self.hits = Some(ids);
             }
             ("marketplace", "GetListingsRange") if self.hits.is_some() => {
-                self.pending.retain(|c| c["name"] != "addListing");
+                self.pending
+                    .retain(|c| c["name"] != "addListing" && c["name"] != "Local.SetListingIcon");
                 let ids = self.hits.as_ref()?.clone();
                 let start = index(0).min(ids.len());
                 let end = index(1).saturating_add(1).min(ids.len()).min(start + 12);
@@ -227,6 +240,7 @@ impl World {
                             listing.tag
                         ]),
                     );
+                    self.push("Local.SetListingIcon", json!([listing.id.to_string(), item.code]));
                 }
             }
             ("marketplace", "Local.SelectListing") => {
@@ -475,27 +489,28 @@ mod tests {
     #[test]
     fn filter_page_and_reset() {
         let mut host = World {
-            scene: "marketplace",
+            scene: "marketplace".into(),
             ..Default::default()
         };
-        host.hydrate(&J::Null, &test_locale());
+        host.hydrate(&J::Null, &test_locale(), &J::Null);
         host.event("OnSearch", &[]);
         host.event("GetListingsRange", &[json!(12), json!(23)]);
-        assert_eq!(host.pending.len(), 13);
+        // 1 searchSucceeded + 12 addListing + 12 Local.SetListingIcon
+        assert_eq!(host.pending.len(), 25);
         assert_eq!(host.pending[1]["args"][0], "12");
         host.event("OnSaveFilters", &[json!(0), json!(1), json!("水晶")]);
         host.event("OnSearch", &[]);
         host.event("GetListingsRange", &[json!(0), json!(11)]);
-        assert_eq!(host.pending.len(), 6);
+        assert_eq!(host.pending.len(), 11);
         assert_eq!(host.pending[0]["args"][0], 5);
         host.event("OnSaveFilters", &[json!(0), json!(1), json!("智慧珍珠")]);
         host.event("OnSearch", &[]);
         host.event("GetListingsRange", &[json!(0), json!(11)]);
-        assert_eq!(host.pending.len(), 6);
+        assert_eq!(host.pending.len(), 11);
         assert!(host
             .pending
             .iter()
-            .skip(1)
+            .filter(|q| q["name"] == "addListing")
             .all(|q| q["args"][1] == "智慧珍珠"));
         host.event("OnSaveFilters", &[json!(0), json!(1), json!("missing")]);
         host.event("OnSearch", &[]);
@@ -506,10 +521,10 @@ mod tests {
     #[test]
     fn inventory_tooltip_and_drag_drop() {
         let mut host = World {
-            scene: "inventory",
+            scene: "inventory".into(),
             ..Default::default()
         };
-        host.hydrate(&J::Null, &test_locale());
+        host.hydrate(&J::Null, &test_locale(), &J::Null);
         host.event("SetShownSlots", &[json!(0), json!(50)]);
         host.pending.clear();
         host.event("SLOT.POINTER_ENTER", &[json!(0), json!(100), json!(200)]);
@@ -532,21 +547,21 @@ mod tests {
     #[test]
     fn charsheet_multi_slot_and_world_sync() {
         let mut host = World {
-            scene: "charsheet",
+            scene: "charsheet".into(),
             ..Default::default()
         };
-        host.hydrate(&J::Null, &test_locale());
+        host.hydrate(&J::Null, &test_locale(), &J::Null);
         host.event("Local.Character", &[json!(true)]);
         host.event("Local.EquipSlot", &[json!("hat")]);
         host.event("Local.EquipSlot", &[json!("face")]);
         let snapshot = host.take_world_update().expect("dirty world update");
         let mut other = World {
-            scene: "tooltip",
+            scene: "tooltip".into(),
             ..Default::default()
         };
         let mut seeded = snapshot.clone();
         seeded["selectedItem"] = json!("sword_crystal");
-        other.hydrate(&seeded, &test_locale());
+        other.hydrate(&seeded, &test_locale(), &J::Null);
         other.event("Local.SyncSharedTooltip", &[]);
         assert!(other
             .pending
@@ -558,7 +573,7 @@ mod tests {
     #[test]
     fn declarative_scene_event_dispatches_from_json() {
         let mut host = World {
-            scene: "pvpscorecard",
+            scene: "pvpscorecard".into(),
             ..Default::default()
         };
         host.event("RequestRewards", &[]);
@@ -570,10 +585,10 @@ mod tests {
     #[test]
     fn purchase_equip_and_sort_closed_loop() {
         let mut market = World {
-            scene: "marketplace",
+            scene: "marketplace".into(),
             ..Default::default()
         };
-        market.hydrate(&J::Null, &test_locale());
+        market.hydrate(&J::Null, &test_locale(), &J::Null);
         market.event("OnPurchaseListing", &[json!("2")]);
         assert!(market
             .pending
@@ -588,10 +603,10 @@ mod tests {
         assert_eq!(after_buy["inventory"]["50"], json!(["pearl", 16]));
 
         let mut inv = World {
-            scene: "inventory",
+            scene: "inventory".into(),
             ..Default::default()
         };
-        inv.hydrate(&after_buy, &test_locale());
+        inv.hydrate(&after_buy, &test_locale(), &J::Null);
         inv.event("SLOT.ACTIVATE", &[json!(4)]);
         let after_equip = inv.take_world_update().expect("world after equip");
         assert_eq!(after_equip["equipped"]["weapon"], "sword_ace");
@@ -600,10 +615,10 @@ mod tests {
         assert!(inv.pending.iter().any(|c| c["name"] == "setWindowName"));
 
         let mut sheet = World {
-            scene: "charsheet",
+            scene: "charsheet".into(),
             ..Default::default()
         };
-        sheet.hydrate(&after_equip, &test_locale());
+        sheet.hydrate(&after_equip, &test_locale(), &J::Null);
         sheet.event("OnShowStats", &[]);
         assert!(sheet
             .pending
@@ -613,5 +628,31 @@ mod tests {
             .pending
             .iter()
             .any(|c| c["name"] == "updateStat" && c["args"][1] == "45200"));
+    }
+
+    #[test]
+    fn runtime_extra_scene_events_work_for_any_swf_and_wildcard() {
+        let extra = json!([
+            {
+                "scene": "dpsui",
+                "event": "RequestRedraw",
+                "stateUpdate": {"addFlux": 250},
+                "calls": [
+                    {"name": "setDamageText", "args": ["PR:$powerRank", 16777215]},
+                    {"name": "setDpsText", "args": ["Flux:$flux", 5429487]}
+                ]
+            }
+        ]);
+        let mut host = World {
+            scene: "dpsui".into(),
+            ..Default::default()
+        };
+        host.hydrate(&J::Null, &test_locale(), &extra);
+        assert!(host.event("RequestRedraw", &[]).is_some());
+        assert_eq!(host.pending[0]["name"], "setDamageText");
+        assert_eq!(host.pending[0]["args"][0], "PR:12500");
+        assert_eq!(host.pending[1]["name"], "setDpsText");
+        assert_eq!(host.pending[1]["args"][0], "Flux:5250");
+        assert!(host.take_world_update().is_some());
     }
 }

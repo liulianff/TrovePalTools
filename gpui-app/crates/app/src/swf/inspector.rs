@@ -94,6 +94,7 @@ pub(super) struct Inspector {
     movie: Movie,
     dir: Option<PathBuf>,
     shared_world: Arc<std::sync::Mutex<J>>,
+    shared_events: Arc<std::sync::Mutex<Vec<J>>>,
     console: bool,
     chinese: bool,
     textures: bool,
@@ -253,6 +254,7 @@ impl Inspector {
         movie: Movie,
         dir: Option<PathBuf>,
         shared_world: Arc<std::sync::Mutex<J>>,
+        shared_events: Arc<std::sync::Mutex<Vec<J>>>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -319,6 +321,7 @@ impl Inspector {
             movie,
             dir,
             shared_world,
+            shared_events,
             console: false,
             chinese: trovepal_core::i18n::current().starts_with("zh"),
             textures: false,
@@ -388,7 +391,74 @@ impl Inspector {
     }
     fn world_summary(&self) -> String {
         let state = self.shared_world.lock().unwrap();
-        format_world_summary(&state)
+        let extra = self.shared_events.lock().unwrap().len();
+        let mut text = format_world_summary(&state);
+        if extra > 0 {
+            text.push_str(&tf("swf.live.worldRulesCount", &[extra.to_string()]));
+        }
+        text
+    }
+    fn export_world_dialog(&mut self, cx: &mut Context<Self>) {
+        let start = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let save = cx.prompt_for_new_path(&start, Some("trovepal-world.json"));
+        let payload = export_world_pack(
+            &self.shared_world.lock().unwrap(),
+            &self.shared_events.lock().unwrap(),
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = save.await else {
+                return;
+            };
+            let res = serde_json::to_string_pretty(&payload)
+                .map_err(|e| e.to_string())
+                .and_then(|s| fs::write(&path, s).map_err(|e| e.to_string()));
+            this.update(cx, |v, cx| {
+                match res {
+                    Ok(()) => {
+                        v.error = false;
+                        v.status = path.display().to_string();
+                    }
+                    Err(e) => v.fail(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+    fn import_world_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let open = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t("swf.live.worldImport").into()),
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = open.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| parse_world_pack(&raw));
+            this.update_in(cx, |v, w, cx| {
+                match res {
+                    Ok((world, events)) => {
+                        *v.shared_world.lock().unwrap() = world;
+                        *v.shared_events.lock().unwrap() = events;
+                        v.reload(v.simulated_scene(), w, cx);
+                    }
+                    Err(e) => v.fail(e),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
     fn release(&mut self, w: &mut Window) {
         if let Some(old) = self.frame.take() {
@@ -596,7 +666,16 @@ impl Inspector {
         self.pending = None;
         self.release(w);
         let world = self.shared_world.lock().unwrap().clone();
-        self.send(json!({"op":"reload","rules":self.host.applied,"full":self.full,"simulate":replay && self.simulated_scene(),"world":world}));
+        let events = self.shared_events.lock().unwrap().clone();
+        self.send(json!({
+            "op":"reload",
+            "rules":self.host.applied,
+            "full":self.full,
+            "simulate":replay && self.simulated_scene(),
+            "scene":self.movie.display_scene(),
+            "sceneEvents":events,
+            "world":world
+        }));
     }
     fn next(&mut self) {
         let Some(replay) = &mut self.replay else {
@@ -639,8 +718,15 @@ impl Inspector {
                 self.fields.clear();
                 self.browsing = true;
                 let world = self.shared_world.lock().unwrap().clone();
-                self.send(json!({"op":"configure","rules":self.host.applied,
-                    "localChat":self.movie.scene=="chat","world":world}));
+                let events = self.shared_events.lock().unwrap().clone();
+                self.send(json!({
+                    "op":"configure",
+                    "rules":self.host.applied,
+                    "localChat":self.movie.scene=="chat",
+                    "scene":self.movie.display_scene(),
+                    "sceneEvents":events,
+                    "world":world
+                }));
             }
             "world" => {
                 if let Some(state) = v.get("state") {
@@ -1730,9 +1816,28 @@ impl Render for Inspector {
                                         cx.notify()
                                     })),
                             )
-                        }),
+                        })
+                        .child(
+                            button("export-world")
+                                .small()
+                                .label(t("swf.live.worldExport"))
+                                .render(&p)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.export_world_dialog(cx);
+                                })),
+                        )
+                        .child(
+                            button("import-world")
+                                .small()
+                                .disabled(busy)
+                                .label(t("swf.live.worldImport"))
+                                .render(&p)
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.import_world_dialog(w, cx);
+                                })),
+                        ),
                 )
-                .when(self.simulated_scene(), |el| {
+                .when(self.simulated_scene() || !self.shared_events.lock().unwrap().is_empty(), |el| {
                     el.child(div().text_color(p.ink3).child(self.world_summary()))
                 })
                 .into_any_element()
@@ -1858,6 +1963,31 @@ impl EntityInputHandler for Inspector {
     }
 }
 
+fn export_world_pack(world: &J, events: &[J]) -> J {
+    json!({
+        "version": 1,
+        "world": world,
+        "sceneEvents": events,
+    })
+}
+fn parse_world_pack(raw: &str) -> Result<(J, Vec<J>), String> {
+    if raw.len() > 65536 {
+        return Err("world pack exceeds 64 KiB".into());
+    }
+    let root: J = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| e.to_string())?;
+    if root["version"].as_u64() != Some(1) {
+        return Err("world pack version must be 1".into());
+    }
+    let world = root.get("world").cloned().unwrap_or(J::Null);
+    if !world.is_null() && !world.is_object() {
+        return Err("world field must be object or null".into());
+    }
+    let events_val = root.get("sceneEvents").cloned().unwrap_or(json!([]));
+    iggy_preview::items::parse_scene_events(&events_val)?;
+    let events = events_val.as_array().cloned().unwrap_or_default();
+    Ok((world, events))
+}
 fn world_summary_counts(state: &J) -> (u64, usize, usize) {
     let flux = state.get("flux").and_then(J::as_u64).unwrap_or(5000);
     let gear = state
@@ -1914,5 +2044,20 @@ mod value_tests {
             })),
             (4850, 2, 2)
         );
+    }
+    #[test]
+    fn world_pack_roundtrip_and_validation() {
+        let rules = vec![json!({
+            "scene": "*",
+            "event": "RequestRedraw",
+            "calls": [{"name": "setDamageText", "args": ["PR:$powerRank", 16777215]}]
+        })];
+        let world = json!({"flux": 4850, "equipped": {"weapon": "sword_ace"}});
+        let raw = serde_json::to_string(&super::export_world_pack(&world, &rules)).unwrap();
+        let (parsed_world, parsed_events) = super::parse_world_pack(&raw).unwrap();
+        assert_eq!(parsed_world["flux"], 4850);
+        assert_eq!(parsed_events.len(), 1);
+        assert!(super::parse_world_pack(r#"{"version":2}"#).is_err());
+        assert!(super::parse_world_pack(r#"{"version":1,"sceneEvents":[{"scene":"a","event":"b","calls":[],"extra":1}]}"#).is_err());
     }
 }
