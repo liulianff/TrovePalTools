@@ -173,6 +173,7 @@ pub(super) struct Inspector {
     auto_failed: bool,
     ready_session: u64,
     debug_open: bool,
+    log_open: bool,
     status_is_ready: bool,
     external_pack: Option<trovepal_core::sim_pack::SimPack>,
     mod_cfg_entries: Vec<(String, String)>,
@@ -433,6 +434,7 @@ impl Inspector {
             auto_failed: false,
             ready_session: 0,
             debug_open: false,
+            log_open: true,
             status_is_ready: false,
             external_pack,
             mod_cfg_entries,
@@ -509,6 +511,274 @@ impl Inspector {
         })
         .detach();
         view
+    }
+    fn sim_env_tab(&self, p: &Palette, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+        let pack_status = if let Some(pack) = &self.external_pack {
+            tf("swf.live.simPackLoaded", &[pack.scenes.len().to_string()])
+        } else {
+            t("swf.live.simPackEmpty")
+        };
+        let mod_cfg_badge = self
+            .movie
+            .tmod_base
+            .as_ref()
+            .filter(|_| !self.mod_cfg_entries.is_empty())
+            .map(|base| {
+                tf(
+                    "swf.live.simPackModCfg",
+                    &[base.clone(), self.mod_cfg_entries.len().to_string()],
+                )
+            });
+        let has_pack = self.external_pack.is_some();
+        let pack_busy = busy || self.sim_pack_busy;
+        v_flex()
+            .id("sim-env-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_4()
+            .pr_1()
+            // Section 1: External simulation pack
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(crate::widgets::W600)
+                                    .text_color(p.ink)
+                                    .child(t("swf.live.sectionSimPack")),
+                            )
+                            .when_some(mod_cfg_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(1.))
+                                        .rounded(p.radius_sm())
+                                        .bg(p.accent_soft)
+                                        .text_size(px(11.))
+                                        .text_color(p.accent_text)
+                                        .child(badge),
+                                )
+                            }),
+                    )
+                    .child(div().text_size(px(11.5)).text_color(p.ink3).child(pack_status))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                button("import-sim-pack")
+                                    .small()
+                                    .disabled(pack_busy)
+                                    .label(t("swf.live.simPackImport"))
+                                    .render(p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.import_sim_pack_dialog(w, cx);
+                                    })),
+                            )
+                            .when(has_pack, |el| {
+                                el.child(
+                                    button("clear-sim-pack")
+                                        .small()
+                                        .quiet()
+                                        .disabled(pack_busy)
+                                        .label(t("swf.live.simPackClear"))
+                                        .render(p)
+                                        .on_click(cx.listener(|v, _, w, cx| {
+                                            match trovepal_core::sim_pack::remove_installed() {
+                                                Ok(()) => {
+                                                    v.external_pack = None;
+                                                    v.reload_with(ReloadMode::Current, w, cx);
+                                                    v.status = t("swf.live.simPackCleared");
+                                                }
+                                                Err(e) => v.fail(e),
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.sim_pack_url).small()),
+                            )
+                            .child(
+                                button("download-sim-pack")
+                                    .small()
+                                    .disabled(pack_busy)
+                                    .label(t(if self.sim_pack_busy {
+                                        "swf.live.simPackDownloading"
+                                    } else {
+                                        "swf.live.simPackDownload"
+                                    }))
+                                    .render(p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.download_sim_pack(w, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Section 2: Recorder & anonymize export
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(crate::widgets::W600)
+                            .text_color(p.ink)
+                            .child(t("swf.live.sectionRecorder")),
+                    )
+                    .child(Input::new(&self.sim_pack_anon).small())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                button("build-recorder-mod")
+                                    .small()
+                                    .disabled(pack_busy)
+                                    .label(t(if self.sim_pack_busy {
+                                        "swf.live.genRecorderBusy"
+                                    } else {
+                                        "swf.live.genRecorderMod"
+                                    }))
+                                    .render(p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.build_recorder_dialog(w, cx);
+                                    })),
+                            )
+                            .when(has_pack, |el| {
+                                el.child(
+                                    button("export-sim-pack")
+                                        .small()
+                                        .disabled(pack_busy)
+                                        .label(t("swf.live.simPackExport"))
+                                        .render(p)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.export_sim_pack_dialog(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            // Section 3: Runtime environment switches
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(crate::widgets::W600)
+                            .text_color(p.ink)
+                            .child(t("swf.live.sectionRuntime")),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
+                            .when(self.movie.scene == "gems", |el| {
+                                el.child(
+                                    button("console")
+                                        .small()
+                                        .disabled(busy)
+                                        .label(if self.console { "Windows" } else { "PS4" })
+                                        .render(p)
+                                        .on_click(cx.listener(|v, _, w, cx| {
+                                            v.console = !v.console;
+                                            v.plan = cx.new(|cx| {
+                                                EditorState::new(w, cx).default_value(
+                                                    serde_json::to_string_pretty(&preset(
+                                                        if v.console { "console" } else { "gems" },
+                                                    ))
+                                                    .unwrap(),
+                                                )
+                                            });
+                                            v.start(w);
+                                            cx.notify()
+                                        })),
+                                )
+                            })
+                            .child(
+                                button("preview-language")
+                                    .small()
+                                    .disabled(busy)
+                                    .label(if self.chinese { "EN" } else { "中文" })
+                                    .render(p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.chinese = !v.chinese;
+                                        v.start(w);
+                                        cx.notify()
+                                    })),
+                            )
+                            .child(crate::widgets::with_tip(
+                                button("texture-override")
+                                    .small()
+                                    .disabled(busy)
+                                    .label(t(if self.textures {
+                                        "swf.live.original"
+                                    } else {
+                                        "swf.live.replace"
+                                    }))
+                                    .render(p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.textures = !v.textures;
+                                        v.start(w);
+                                        cx.notify()
+                                    })),
+                                format!(
+                                    "{}  {}",
+                                    t("swf.live.textureHint"),
+                                    transport::output().join("textures").display()
+                                ),
+                            ))
+                            .child({
+                                let mode = button("full-values")
+                                    .small()
+                                    .disabled(busy)
+                                    .label(label(if self.full { "fullOn" } else { "fullOff" }))
+                                    .tip(label("fullHelp"));
+                                (if self.full { mode.primary() } else { mode })
+                                    .render(p)
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        if v.busy() {
+                                            return;
+                                        }
+                                        v.full = !v.full;
+                                        v.reload_with(ReloadMode::Current, w, cx);
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+            )
+            .into_any_element()
     }
     fn world_summary(&self) -> String {
         let state = self.shared_world.lock().unwrap();
@@ -2070,93 +2340,127 @@ impl Inspector {
         if shown == 0 {
             rows = rows.child(div().text_color(p.ink3).child(label("noCalls")))
         }
+        let log_open = self.log_open;
         v_flex()
-            .h(rems(10.))
-            .gap_1()
+            .w_full()
             .flex_none()
             .border_t_1()
             .border_color(p.line)
-            .pt_1()
+            .when(log_open, |el| el.h(rems(11.)))
             .child(
                 h_flex()
+                    .w_full()
+                    .h(px(30.))
+                    .px_3()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().child(format!(
-                        "{} · {}",
-                        label("log"),
-                        self.records.len()
-                    )))
+                    .items_center()
+                    .bg(p.panel2)
+                    .when(log_open, |el| el.border_b_1().border_color(p.line))
                     .child(
-                        button("host-only")
-                            .small()
-                            .quiet()
-                            .label(label(if self.host.only {
-                                "hostBoth"
-                            } else {
-                                "hostOnly"
+                        h_flex()
+                            .id("toggle-log")
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.log_open = !v.log_open;
+                                cx.notify();
                             }))
-                            .render(p)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.host.only = !v.host.only;
-                                cx.notify()
-                            })),
+                            .child(
+                                crate::widgets::icon(
+                                    if log_open { "chevDown" } else { "chevRight" },
+                                    true,
+                                    11.,
+                                )
+                                .flex_none()
+                                .text_color(p.ink3),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(crate::widgets::W600)
+                                    .text_color(p.ink2)
+                                    .child(format!("{} · {}", label("log"), self.records.len())),
+                            ),
                     )
-                    .child(
-                        button("draw-log")
-                            .disabled(self.host.only)
-                            .quiet()
-                            .small()
-                            .label(label(if self.all_events {
-                                "hideDraw"
-                            } else {
-                                "showDraw"
-                            }))
-                            .render(p)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.all_events = !v.all_events;
-                                cx.notify()
-                            })),
-                    )
-                    .child(
-                        button("export-trace")
-                            .small()
-                            .label(t("swf.live.save"))
-                            .render(p)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                let records = v.records.clone();
-                                cx.spawn(async move |this, cx| {
-                                    let result = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            let stamp = std::time::SystemTime::now()
-                                                .duration_since(std::time::UNIX_EPOCH)
-                                                .unwrap()
-                                                .as_millis();
-                                            let path = transport::output()
-                                                .join(format!("trace-{stamp}.jsonl"));
-                                            let data = records
-                                                .iter()
-                                                .map(|v| format!("{v}\n"))
-                                                .collect::<String>();
-                                            fs::write(&path, data)
-                                                .map(|_| path.display().to_string())
+                    .when(log_open, |el| {
+                        el.child(
+                            button("host-only")
+                                .small()
+                                .quiet()
+                                .label(label(if self.host.only {
+                                    "hostBoth"
+                                } else {
+                                    "hostOnly"
+                                }))
+                                .render(p)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.host.only = !v.host.only;
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            button("draw-log")
+                                .disabled(self.host.only)
+                                .quiet()
+                                .small()
+                                .label(label(if self.all_events {
+                                    "hideDraw"
+                                } else {
+                                    "showDraw"
+                                }))
+                                .render(p)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.all_events = !v.all_events;
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            button("export-trace")
+                                .small()
+                                .quiet()
+                                .label(t("swf.live.save"))
+                                .render(p)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    let records = v.records.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let result = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let stamp = std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .unwrap()
+                                                    .as_millis();
+                                                let path = transport::output()
+                                                    .join(format!("trace-{stamp}.jsonl"));
+                                                let data = records
+                                                    .iter()
+                                                    .map(|v| format!("{v}\n"))
+                                                    .collect::<String>();
+                                                fs::write(&path, data)
+                                                    .map(|_| path.display().to_string())
+                                            })
+                                            .await;
+                                        this.update(cx, |v, cx| {
+                                            v.status = result.unwrap_or_else(|e| e.to_string());
+                                            cx.notify()
                                         })
-                                        .await;
-                                    this.update(cx, |v, cx| {
-                                        v.status = result.unwrap_or_else(|e| e.to_string());
-                                        cx.notify()
+                                        .ok();
                                     })
-                                    .ok();
-                                })
-                                .detach()
-                            })),
-                    ),
+                                    .detach()
+                                })),
+                        )
+                    }),
             )
-            .child(rows)
+            .when(log_open, |el| el.child(div().flex_1().min_h_0().px_2().py_1().child(rows)))
     }
 }
 impl Render for Inspector {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = crate::theme::palette(crate::theme::Skin::Refined, cx.theme().is_dark());
+        let p = crate::theme::palette(crate::theme::active_skin(), cx.theme().is_dark());
         let busy = self.busy();
         let has_preset = self.auto_init_plan().has_preset()
             || compatibility::resolve_auto_init(
@@ -2166,7 +2470,16 @@ impl Render for Inspector {
             )
             .has_preset();
         let sim_on = self.simulate_enabled && has_preset;
-        let mut controls = h_flex().w_full().gap_1().flex_wrap().items_center();
+        let mut controls = h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(38.))
+            .px_3()
+            .gap_1()
+            .items_center()
+            .bg(p.panel2)
+            .border_b_1()
+            .border_color(p.line);
         for (op, key) in [
             (
                 if self.paused { "resume" } else { "pause" },
@@ -2178,95 +2491,104 @@ impl Render for Inspector {
             ),
             ("step", "swf.live.step"),
             ("reload", "swf.live.reload"),
-            (
-                "size",
-                if self.native_size {
-                    "swf.live.fit"
-                } else {
-                    "swf.live.size"
-                },
-            ),
         ] {
             controls = controls.child(
                 button(op)
                     .small()
+                    .quiet()
                     .label(t(key))
                     .disabled(busy)
                     .render(&p)
                     .on_click(cx.listener(move |v, _, w, cx| {
                         match op {
                             "reload" => v.reload_with(ReloadMode::Current, w, cx),
-                            "size" => v.native_size = !v.native_size,
                             _ => v.send(json!({"op":op})),
                         }
                         cx.notify()
                     })),
             );
         }
-        controls = controls.child(crate::widgets::with_tip(
-            h_flex()
-                .id("toggle-simulate")
-                .flex_none()
-                .items_center()
-                .gap(px(5.))
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(p.radius_sm())
-                .cursor_pointer()
-                .when(!has_preset || busy, |el| el.opacity(0.45).cursor_default())
-                .when(has_preset && !busy, |el| {
-                    el.hover(move |s| s.bg(p.hover)).on_click(cx.listener(
-                        |v, _, w, cx| {
-                            if v.busy() {
-                                return;
-                            }
-                            v.simulate_enabled = !v.simulate_enabled;
-                            let mode = if v.simulate_enabled {
-                                ReloadMode::Current
-                            } else {
-                                ReloadMode::Native
-                            };
-                            v.reload_with(mode, w, cx);
-                            cx.notify();
-                        },
-                    ))
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(14.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(if sim_on { p.accent } else { p.line2 })
-                        .bg(if sim_on { p.accent } else { p.input })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(sim_on, |el| {
-                            el.child(
-                                crate::widgets::icon("check", true, 10.)
-                                    .text_color(p.accent_ink),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(p.ink2)
-                        .whitespace_nowrap()
-                        .child(label("simData")),
-                ),
-            label(if has_preset {
-                "simDataTip"
-            } else {
-                "noAutoPreset"
-            }),
-        ));
+        controls = controls
+            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(p.line))
+            .child(
+                button("size")
+                    .small()
+                    .quiet()
+                    .label(t(if self.native_size {
+                        "swf.live.fit"
+                    } else {
+                        "swf.live.size"
+                    }))
+                    .disabled(busy)
+                    .render(&p)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.native_size = !v.native_size;
+                        cx.notify()
+                    })),
+            )
+            .child(crate::widgets::with_tip(
+                h_flex()
+                    .id("toggle-simulate")
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(p.radius_sm())
+                    .cursor_pointer()
+                    .when(!has_preset || busy, |el| el.opacity(0.45).cursor_default())
+                    .when(has_preset && !busy, |el| {
+                        el.hover(move |s| s.bg(p.hover)).on_click(cx.listener(
+                            |v, _, w, cx| {
+                                if v.busy() {
+                                    return;
+                                }
+                                v.simulate_enabled = !v.simulate_enabled;
+                                let mode = if v.simulate_enabled {
+                                    ReloadMode::Current
+                                } else {
+                                    ReloadMode::Native
+                                };
+                                v.reload_with(mode, w, cx);
+                                cx.notify();
+                            },
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(14.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if sim_on { p.accent } else { p.line2 })
+                            .bg(if sim_on { p.accent } else { p.input })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(sim_on, |el| {
+                                el.child(
+                                    crate::widgets::icon("check", true, 10.)
+                                        .text_color(p.accent_ink),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.ink2)
+                            .whitespace_nowrap()
+                            .child(label("simData")),
+                    ),
+                label(if has_preset {
+                    "simDataTip"
+                } else {
+                    "noAutoPreset"
+                }),
+            ));
         if self.link.is_none() {
             controls = controls.child(
                 button("retry")
                     .small()
-                    .primary()
                     .label(t("swf.live.retry"))
                     .render(&p)
                     .on_click(cx.listener(|v, _, w, cx| {
@@ -2278,7 +2600,6 @@ impl Render for Inspector {
             controls = controls.child(
                 button("retry-native")
                     .small()
-                    .primary()
                     .label(label("retryNative"))
                     .render(&p)
                     .on_click(cx.listener(|v, _, w, cx| {
@@ -2288,77 +2609,12 @@ impl Render for Inspector {
                     })),
             );
         }
-        let debug_btn = button("toggle-debug").small().label(label(if self.debug_open {
-            "collapseDebug"
-        } else {
-            "expandDebug"
-        }));
-        controls = controls.child(div().flex_1()).child(
-            (if self.debug_open {
-                debug_btn.primary()
-            } else {
-                debug_btn
-            })
-            .render(&p)
-            .on_click(cx.listener(|v, _, _, cx| {
-                v.debug_open = !v.debug_open;
-                cx.notify()
-            })),
-        );
-
-        let display_status = if self.status_is_ready && !self.error && !busy {
-            self.ready_status()
-        } else {
-            self.status.clone()
-        };
-        let status_line = if self.debug_open {
-            format!(
-                "{}   ·   {}   ·   {}   ·   #{}",
-                display_status,
-                self.movie.display_scene(),
-                self.session,
-                self.number
-            )
-        } else {
-            display_status.clone()
-        };
-        let stage_footer = h_flex()
-            .flex_none()
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .child(crate::widgets::with_tip(
-                div()
-                    .id("stage-status")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(if self.error {
-                        p.bad
-                    } else if busy {
-                        p.accent_text
-                    } else {
-                        p.ink2
-                    })
-                    .child(status_line),
-                display_status.clone(),
-            ))
-            .when(self.error && !self.debug_open, |el| {
-                el.child(
-                    button("view-diag")
-                        .small()
-                        .quiet()
-                        .label(label("viewDiag"))
-                        .render(&p)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.debug_open = true;
-                            cx.notify()
-                        })),
-                )
-            })
+        controls = controls
+            .child(div().flex_1())
             .child(
                 button("capture")
                     .small()
+                    .quiet()
                     .label(t("swf.live.shot"))
                     .disabled(busy)
                     .render(&p)
@@ -2366,15 +2622,110 @@ impl Render for Inspector {
                         v.send(json!({"op":"capture"}));
                         cx.notify()
                     })),
+            )
+            .child(
+                div()
+                    .id("toggle-debug")
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(p.radius_sm())
+                    .border_1()
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .when(self.debug_open, |el| {
+                        el.border_color(p.accent.opacity(0.45))
+                            .bg(p.accent_soft)
+                            .text_color(p.accent_text)
+                            .font_weight(crate::widgets::W600)
+                    })
+                    .when(!self.debug_open, |el| {
+                        el.border_color(p.line)
+                            .bg(p.panel)
+                            .text_color(p.ink2)
+                            .hover(move |s| s.bg(p.hover))
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.debug_open = !v.debug_open;
+                        cx.notify()
+                    }))
+                    .child(label(if self.debug_open {
+                        "collapseDebug"
+                    } else {
+                        "expandDebug"
+                    })),
             );
 
-        let preview_card = v_flex()
-            .flex_1()
-            .min_w_0()
+        let display_status = if self.status_is_ready && !self.error && !busy {
+            self.ready_status()
+        } else {
+            self.status.clone()
+        };
+        let dot_color = if self.error {
+            p.bad
+        } else if self.status_is_ready {
+            p.good
+        } else {
+            p.accent
+        };
+        let frame_meta = tf(
+            "swf.live.frameMeta",
+            &[
+                self.number.to_string(),
+                self.movie.size.0.to_string(),
+                self.movie.size.1.to_string(),
+            ],
+        );
+        let stage_footer = h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(30.))
+            .px_3()
+            .items_center()
             .gap_2()
             .bg(p.panel)
-            .rounded(p.radius())
-            .p_2()
+            .border_t_1()
+            .border_color(p.line)
+            .text_size(px(11.5))
+            .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
+            .child(crate::widgets::with_tip(
+                div()
+                    .id("stage-status")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if self.error { p.bad } else { p.ink2 })
+                    .child(display_status.clone()),
+                display_status,
+            ))
+            .when(self.error, |el| {
+                el.child(
+                    button("view-diag")
+                        .small()
+                        .quiet()
+                        .label(t("swf.live.viewLog"))
+                        .render(&p)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.debug_open = true;
+                            v.log_open = true;
+                            cx.notify()
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(crate::widgets::MONO_FONT)
+                    .text_size(px(11.))
+                    .text_color(p.ink3)
+                    .child(frame_meta),
+            );
+
+        let preview_col = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(p.bg)
             .child(controls)
             .child(self.stage(cx))
             .child(stage_footer);
@@ -2382,109 +2733,62 @@ impl Render for Inspector {
         let mut root = h_flex()
             .items_stretch()
             .flex_1()
+            .size_full()
             .min_h_0()
-            .gap_2()
             .text_size(px(12.))
-            .child(preview_card);
+            .child(preview_col);
 
         if self.debug_open {
-            let mut runtime_bar = h_flex().w_full().gap_1().flex_wrap().items_center();
-            if self.movie.scene == "gems" {
-                runtime_bar = runtime_bar.child(
-                    button("console")
-                        .small()
-                        .disabled(busy)
-                        .label(if self.console { "Windows" } else { "PS4" })
-                        .render(&p)
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.console = !v.console;
-                            v.plan = cx.new(|cx| {
-                                EditorState::new(w, cx).default_value(
-                                    serde_json::to_string_pretty(&preset(if v.console {
-                                        "console"
-                                    } else {
-                                        "gems"
-                                    }))
-                                    .unwrap(),
-                                )
-                            });
-                            v.start(w);
-                            cx.notify()
-                        })),
-                );
-            }
-            runtime_bar = runtime_bar
-                .child(
-                    button("preview-language")
-                        .small()
-                        .disabled(busy)
-                        .label(if self.chinese { "EN" } else { "中文" })
-                        .render(&p)
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.chinese = !v.chinese;
-                            v.start(w);
-                            cx.notify()
-                        })),
-                )
-                .child(crate::widgets::with_tip(
-                    button("texture-override")
-                        .small()
-                        .disabled(busy)
-                        .label(t(if self.textures {
-                            "swf.live.original"
-                        } else {
-                            "swf.live.replace"
-                        }))
-                        .render(&p)
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.textures = !v.textures;
-                            v.start(w);
-                            cx.notify()
-                        })),
-                    format!(
-                        "{}  {}",
-                        t("swf.live.textureHint"),
-                        transport::output().join("textures").display()
-                    ),
-                ));
-            let mode = button("full-values")
-                .small()
-                .disabled(busy)
-                .label(label(if self.full { "fullOn" } else { "fullOff" }))
-                .tip(label("fullHelp"));
-            runtime_bar = runtime_bar.child(div().flex_1()).child(
-                (if self.full { mode.primary() } else { mode })
-                    .render(&p)
-                    .px_1()
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        if v.busy() {
-                            return;
-                        }
-                        v.full = !v.full;
-                        v.reload_with(ReloadMode::Current, w, cx);
-                        cx.notify();
-                    })),
-            );
-            let mut tabs = h_flex().w_full().gap_1().items_center().flex_wrap();
+            let mut tabs = h_flex()
+                .flex_none()
+                .w_full()
+                .px_2()
+                .py_2()
+                .gap_1()
+                .items_center()
+                .flex_wrap()
+                .bg(p.panel2)
+                .border_b_1()
+                .border_color(p.line);
             for (i, key) in [
-                (0, "swf.live.functions"),
-                (3, "swf.live.quick"),
-                (1, "swf.live.host"),
-                (2, "swf.live.preset"),
-                (4, "swf.live.audit"),
+                (0, "swf.live.tabCalls"),
+                (3, "swf.live.tabQuick"),
+                (2, "swf.live.tabPreset"),
+                (5, "swf.live.tabSimEnv"),
+                (1, "swf.live.tabHost"),
+                (4, "swf.live.tabAudit"),
             ] {
-                let tab = button(("live-tab", i)).small().label(t(key));
+                let active = i == self.tab;
                 tabs = tabs.child(
-                    (if i == self.tab { tab.primary() } else { tab })
-                        .render(&p)
-                        .px_1()
+                    div()
+                        .id(("live-tab", i))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(p.radius_sm())
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .when(active, |el| {
+                            el.bg(p.panel)
+                                .border_1()
+                                .border_color(p.line2)
+                                .text_color(p.ink)
+                                .font_weight(crate::widgets::W600)
+                        })
+                        .when(!active, |el| {
+                            el.text_color(p.ink3)
+                                .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                        })
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.tab = i;
                             cx.notify()
-                        })),
+                        }))
+                        .child(t(key)),
                 );
             }
-            let right = if self.tab == 4 {
+            let right = if self.tab == 5 {
+                self.sim_env_tab(&p, busy, cx)
+            } else if self.tab == 4 {
                 self.compatibility(&p)
             } else if self.tab == 3 {
                 self.quick_form(&p, cx).into_any_element()
@@ -2498,141 +2802,10 @@ impl Render for Inspector {
                 let show_world = self.simulated_scene() || has_rules || self.world_inputs.is_some()
                     || self.shared_world.lock().unwrap().is_object();
                 let editing_rules = self.rules_editor.clone();
-                let pack_status = if let Some(pack) = &self.external_pack {
-                    tf("swf.live.simPackLoaded", &[pack.scenes.len().to_string()])
-                } else {
-                    t("swf.live.simPackEmpty")
-                };
-                let mod_cfg_badge = self
-                    .movie
-                    .tmod_base
-                    .as_ref()
-                    .filter(|_| !self.mod_cfg_entries.is_empty())
-                    .map(|base| {
-                        tf(
-                            "swf.live.simPackModCfg",
-                            &[base.clone(), self.mod_cfg_entries.len().to_string()],
-                        )
-                    });
-                let has_pack = self.external_pack.is_some();
-                let pack_busy = busy || self.sim_pack_busy;
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .gap_1()
-                    .child(
-                        v_flex()
-                            .flex_none()
-                            .gap_1()
-                            .p_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.line)
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(div().text_color(p.ink2).child(pack_status))
-                                    .when_some(mod_cfg_badge, |el, badge| {
-                                        el.child(div().text_color(p.accent_text).child(badge))
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        button("import-sim-pack")
-                                            .small()
-                                            .disabled(pack_busy)
-                                            .label(t("swf.live.simPackImport"))
-                                            .render(&p)
-                                            .on_click(cx.listener(|v, _, w, cx| {
-                                                v.import_sim_pack_dialog(w, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(rems(8.))
-                                            .child(Input::new(&self.sim_pack_url).small()),
-                                    )
-                                    .child(
-                                        button("download-sim-pack")
-                                            .small()
-                                            .disabled(pack_busy)
-                                            .label(t(if self.sim_pack_busy {
-                                                "swf.live.simPackDownloading"
-                                            } else {
-                                                "swf.live.simPackDownload"
-                                            }))
-                                            .render(&p)
-                                            .on_click(cx.listener(|v, _, w, cx| {
-                                                v.download_sim_pack(w, cx);
-                                            })),
-                                    )
-                                    .when(has_pack, |el| {
-                                        el.child(
-                                            button("clear-sim-pack")
-                                                .small()
-                                                .disabled(pack_busy)
-                                                .label(t("swf.live.simPackClear"))
-                                                .render(&p)
-                                                .on_click(cx.listener(|v, _, w, cx| {
-                                                    match trovepal_core::sim_pack::remove_installed() {
-                                                        Ok(()) => {
-                                                            v.external_pack = None;
-                                                            v.reload_with(ReloadMode::Current, w, cx);
-                                                            v.status = t("swf.live.simPackCleared");
-                                                        }
-                                                        Err(e) => v.fail(e),
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        button("build-recorder-mod")
-                                            .small()
-                                            .disabled(pack_busy)
-                                            .label(t(if self.sim_pack_busy {
-                                                "swf.live.genRecorderBusy"
-                                            } else {
-                                                "swf.live.genRecorderMod"
-                                            }))
-                                            .render(&p)
-                                            .on_click(cx.listener(|v, _, w, cx| {
-                                                v.build_recorder_dialog(w, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(rems(8.))
-                                            .child(Input::new(&self.sim_pack_anon).small()),
-                                    )
-                                    .when(has_pack, |el| {
-                                        el.child(
-                                            button("export-sim-pack")
-                                                .small()
-                                                .disabled(pack_busy)
-                                                .label(t("swf.live.simPackExport"))
-                                                .render(&p)
-                                                .on_click(cx.listener(|v, _, _, cx| {
-                                                    v.export_sim_pack_dialog(cx);
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
+                    .gap_2()
                     .child(div().text_color(p.ink3).child(self.replay_help()))
                     .child(
                         div()
@@ -2876,25 +3049,15 @@ impl Render for Inspector {
             };
             root = root.child(
                 v_flex()
-                    .w(relative(0.48))
+                    .w(px(410.))
                     .min_w(px(350.))
-                    .gap_2()
+                    .max_w(relative(0.46))
+                    .min_h_0()
                     .bg(p.panel)
-                    .rounded(p.radius())
-                    .p_2()
-                    .child(runtime_bar)
+                    .border_l_1()
+                    .border_color(p.line)
                     .child(tabs)
-                    .child(right)
-                    .child(crate::widgets::with_tip(
-                        div()
-                            .id("live-status")
-                            .w_full()
-                            .truncate()
-                            .py_1()
-                            .text_color(if self.error { p.bad } else { p.accent_text })
-                            .child(display_status.clone()),
-                        display_status,
-                    ))
+                    .child(div().flex_1().min_h_0().w_full().p_3().flex().flex_col().child(right))
                     .child(self.log(&p, cx)),
             );
         }
