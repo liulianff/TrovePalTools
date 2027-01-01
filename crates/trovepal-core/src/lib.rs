@@ -31,7 +31,7 @@ pub use network::{captcha_proxy, client, endpoints, hosts, speedtest};
 #[cfg(windows)]
 pub use platform::tray;
 pub use platform::{appdata, config, diag, dialog, i18n, native, nav, util};
-pub use update::{legacy_migrate, selfmigrate, selfupdate, update_helper, updater};
+pub use update::{changelog, legacy_migrate, selfmigrate, selfupdate, update_helper, updater};
 
 /// 应用图标（多尺寸 ico，托盘/窗口/任务栏共用；对应 mygo 的 assets）。
 pub const APP_ICON: &[u8] = include_bytes!("../assets/app.ico");

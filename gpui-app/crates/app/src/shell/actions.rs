@@ -256,8 +256,21 @@ impl AppShell {
             .trim_idle_caches(self.page == Page::Catalog, self.preview.is_some());
     }
 
+    pub(crate) fn open_swf_coming_soon(&mut self, cx: &mut Context<Self>) {
+        self.info_ask = Some(InfoAsk {
+            title: i18n::t("swf.comingSoonTitle"),
+            text: i18n::t("swf.comingSoonText"),
+            ok: i18n::t("swf.comingSoonOk"),
+        });
+        cx.notify();
+    }
+
     #[cfg(feature = "swf")]
     pub(crate) fn open_mod_swf(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::shell::SWF_TOOL_LOCKED {
+            self.open_swf_coming_soon(cx);
+            return;
+        }
         match self.service.mod_preview_path(&self.mods_effective_target(), name) {
             Ok(path) => {
                 self.switch_page(Page::Swf, cx);
@@ -330,6 +343,10 @@ impl AppShell {
     }
 
     pub(crate) fn switch_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Swf && crate::shell::SWF_TOOL_LOCKED {
+            self.open_swf_coming_soon(cx);
+            return;
+        }
         if self.page == page {
             return;
         }

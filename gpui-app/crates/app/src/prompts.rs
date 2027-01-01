@@ -58,11 +58,17 @@ pub(crate) struct ConfirmAsk {
     pub on_ok: Action,
 }
 
+/// 单按钮提示弹窗（如「敬请期待」）。
+pub(crate) struct InfoAsk {
+    pub title: String,
+    pub text: String,
+    pub ok: String,
+}
+
 /// 应用更新提示。
 pub(crate) struct UpdateAsk {
     pub version: String,
     pub notes: String,
-    pub expand: bool,
     /// 强制更新:弹窗不可关闭(Enter/点外都不生效),只留「立即更新/退出应用」
     pub forced: bool,
 }
@@ -672,89 +678,272 @@ impl AppShell {
         })
     }
 
-    pub(crate) fn overlay_update(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn overlay_info(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let Some(ask) = self.update_ask.as_ref() else {
+        let Some(ask) = self.info_ask.as_ref() else {
             return div().into_any_element();
         };
-        let version = ask.version.clone();
-        let notes = ask.notes.clone();
-        let expand = ask.expand;
-        let forced = ask.forced;
-        let installing = matches!(self.app_update_state, AppUpdateState::Installing);
-        let total = notes.lines().count();
-        let shown: Vec<String> = if expand {
-            notes.lines().map(|s| s.to_string()).collect()
-        } else {
-            notes.lines().take(6).map(|s| s.to_string()).collect()
-        };
-        let mut body = v_flex().gap_1();
-        for l in shown.iter() {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if l.is_empty() {
-                        " ".to_string()
-                    } else {
-                        l.clone()
-                    }),
-            );
-        }
-
-        let mut panel = overlay::panel(&theme, 460.)
+        let p = crate::theme::palette(
+            crate::theme::active_skin(),
+            theme.mode == gpui_kit::component::ThemeMode::Dark,
+        );
+        let panel = overlay::panel(&theme, 400.)
             .child(
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(overlay::head(
-                        &theme,
-                        if forced { IconName::TriangleAlert } else { IconName::ArrowDown },
-                        if forced { Tone::Danger } else { Tone::Accent },
-                    ))
-                    .child(overlay::title(
-                        &theme,
-                        if forced {
-                            i18n::t("appupdate.forcedTitle")
-                        } else {
-                            i18n::tf("upmodal.title", std::slice::from_ref(&version))
-                        },
-                    )),
-            );
-        // 原来这里把 `UpdateAsk.title`（"软件更新"）再渲染一行 semibold 小标题，
-        // 与弹窗标题「发现新版本 vX」语义重复，去掉。
-        if !notes.is_empty() {
-            panel = panel.child(
-                div()
-                    .max_h(px(if expand { 300. } else { 150. }))
-                    .overflow_hidden()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
-                    .p_2()
-                    .child(body),
-            );
-            if total > 6 {
-                let more = if expand {
-                    i18n::t("upmodal.less")
-                } else {
-                    i18n::t("upmodal.more")
-                };
-                panel = panel.child(
-                    Button::new("upd-more")
-                        .ghost()
-                        .xsmall()
-                        .label(more)
+                    .child(overlay::head(&theme, IconName::Info, Tone::Accent))
+                    .child(overlay::title(&theme, ask.title.clone())),
+            )
+            .child(overlay::line(&theme, ask.text.clone()))
+            .child(
+                overlay::footer().child(
+                    crate::widgets::button("info-ok")
+                        .primary()
+                        .label(ask.ok.clone())
+                        .render(&p)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(a) = this.update_ask.as_mut() {
-                                a.expand = !a.expand;
-                            }
+                            this.info_ask = None;
                             cx.notify();
                         })),
-                );
+                ),
+            );
+        overlay::mount_closable("info-ask", &theme, panel, cx, |this, cx| {
+            this.info_ask = None;
+            cx.notify();
+        })
+    }
+
+    pub(crate) fn overlay_update(&self, cx: &mut Context<Self>) -> AnyElement {
+        use trovepal_core::changelog::{self, SectionKind};
+
+        let theme = cx.theme().clone();
+        let Some(ask) = self.update_ask.as_ref() else {
+            return div().into_any_element();
+        };
+        let is_dark = theme.mode == gpui_kit::component::ThemeMode::Dark;
+        let p = crate::theme::palette(crate::theme::active_skin(), is_dark);
+        let version = ask.version.clone();
+        let notes = ask.notes.clone();
+        let forced = ask.forced;
+        let installing = matches!(self.app_update_state, AppUpdateState::Installing);
+        let doc = changelog::parse(&notes);
+
+        let purple = if is_dark {
+            gpui_kit::hsla(265. / 360., 0.72, 0.68, 1.0)
+        } else {
+            gpui_kit::hsla(265. / 360., 0.58, 0.45, 1.0)
+        };
+
+        let section_color = |kind: SectionKind| match kind {
+            SectionKind::Feature => p.good,
+            SectionKind::Fix => p.sky,
+            SectionKind::Notice => purple,
+            SectionKind::Compat => p.ink2,
+            SectionKind::Other => p.ink3,
+        };
+
+        let mut panel = overlay::panel(&theme, 660.).child(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(overlay::head(
+                    &theme,
+                    if forced {
+                        IconName::TriangleAlert
+                    } else {
+                        IconName::ArrowDown
+                    },
+                    if forced { Tone::Danger } else { Tone::Accent },
+                ))
+                .child(overlay::title(
+                    &theme,
+                    if forced {
+                        i18n::t("appupdate.forcedTitle")
+                    } else {
+                        i18n::tf("upmodal.title", std::slice::from_ref(&version))
+                    },
+                )),
+        );
+
+        if !doc.is_empty() {
+            let mut content = v_flex().w_full().gap(px(14.));
+
+            // 顶部导语段落
+            if !doc.intro.is_empty() {
+                let mut intro_box = v_flex().w_full().gap(px(6.));
+                for para in &doc.intro {
+                    intro_box = intro_box.child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.5))
+                            .line_height(px(20.))
+                            .text_color(p.ink2)
+                            .child(para.clone()),
+                    );
+                }
+                content = content.child(intro_box);
             }
+
+            // 分类分组
+            for section in &doc.sections {
+                let accent = section_color(section.kind);
+                let mut sec_col = v_flex().w_full().gap(px(8.));
+
+                if !section.heading.is_empty() {
+                    let count = section.items.len().to_string();
+                    sec_col = sec_col.child(
+                        h_flex().w_full().child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded_full()
+                                .bg(accent.opacity(0.12))
+                                .border_1()
+                                .border_color(accent.opacity(0.28))
+                                .child(
+                                    div()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(accent)
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(crate::widgets::W600)
+                                        .text_color(accent)
+                                        .child(section.heading.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(accent.opacity(0.8))
+                                        .child(count),
+                                ),
+                        ),
+                    );
+                }
+
+                if section.kind == SectionKind::Feature {
+                    // 新功能：双列卡片网格
+                    let mut grid = v_flex().w_full().gap(px(8.));
+                    for chunk in section.items.chunks(2) {
+                        let mut row = h_flex().w_full().items_stretch().gap(px(8.));
+                        for item in chunk {
+                            let mut card = v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .p(px(12.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(p.line)
+                                .bg(p.panel2);
+                            if let Some(title) = item.title.as_deref() {
+                                card = card.child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(crate::widgets::W600)
+                                        .text_color(p.ink)
+                                        .child(title.to_string()),
+                                );
+                            }
+                            if !item.body.is_empty() {
+                                card = card.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .line_height(px(18.5))
+                                        .text_color(p.ink3)
+                                        .child(item.body.clone()),
+                                );
+                            }
+                            row = row.child(card);
+                        }
+                        if section.items.len() > 1 && chunk.len() == 1 {
+                            row = row.child(div().flex_1().min_w_0());
+                        }
+                        grid = grid.child(row);
+                    }
+                    sec_col = sec_col.child(grid);
+                } else {
+                    // 修复 / 适配 / 升级提示 / 其他：圆点 + 行内加粗短标题 + 正文
+                    let mut list = v_flex().w_full().gap(px(7.));
+                    for item in &section.items {
+                        let text_el: AnyElement = match item.title.as_deref() {
+                            Some(title) if !item.body.is_empty() => {
+                                let full = format!("{title} {}", item.body);
+                                let style = gpui_kit::HighlightStyle {
+                                    color: Some(p.ink),
+                                    font_weight: Some(crate::widgets::W600),
+                                    ..Default::default()
+                                };
+                                gpui_kit::StyledText::new(full)
+                                    .with_highlights(vec![(0..title.len(), style)])
+                                    .into_any_element()
+                            }
+                            Some(title) => div()
+                                .font_weight(crate::widgets::W600)
+                                .text_color(p.ink)
+                                .child(title.to_string())
+                                .into_any_element(),
+                            None => div().child(item.body.clone()).into_any_element(),
+                        };
+                        list = list.child(
+                            h_flex()
+                                .w_full()
+                                .items_start()
+                                .gap(px(8.))
+                                .pl(px(2.))
+                                .child(
+                                    div()
+                                        .mt(px(7.))
+                                        .size(px(5.))
+                                        .rounded_full()
+                                        .bg(accent)
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .line_height(px(19.))
+                                        .text_color(p.ink2)
+                                        .child(text_el),
+                                ),
+                        );
+                    }
+                    sec_col = sec_col.child(list);
+                }
+
+                content = content.child(sec_col);
+            }
+
+            let scroll = div()
+                .id("update-notes-scroll")
+                .w_full()
+                .max_h(px(430.))
+                .pr(px(12.))
+                .overflow_y_scroll()
+                .track_scroll(&self.update_notes_scroll)
+                .child(content);
+
+            panel = panel.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .pt(px(2.))
+                    .child(scroll)
+                    .child(crate::pages::page_scrollbar(
+                        &self.update_notes_scroll,
+                        "update-notes-sb",
+                    )),
+            );
         }
+
         panel = panel
             .child(
                 h_flex()
@@ -762,11 +951,8 @@ impl AppShell {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(Icon::new(IconName::Info).xsmall())
-                    // 说明 ≤6 条时不出现「查看完整说明」按钮，文案也不能提"可展开"
                     .child(if forced {
                         i18n::tf("appupdate.forcedText", std::slice::from_ref(&version))
-                    } else if total > 6 {
-                        i18n::t("upmodal.hint")
                     } else {
                         i18n::t("upmodal.hintShort")
                     }),
@@ -797,7 +983,14 @@ impl AppShell {
                 },
                 |this, cx| this.accept_app_update(cx),
             ));
-        overlay::mount("update", &theme, panel)
+        if forced {
+            overlay::mount("update", &theme, panel)
+        } else {
+            overlay::mount_closable("update", &theme, panel, cx, |this, cx| {
+                this.update_ask = None;
+                cx.notify();
+            })
+        }
     }
 
     pub(crate) fn overlay_gate(

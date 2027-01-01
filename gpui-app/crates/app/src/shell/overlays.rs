@@ -41,6 +41,9 @@ impl AppShell {
         if self.confirm.is_some() {
             out.push(self.overlay_confirm(cx).into_any_element());
         }
+        if self.info_ask.is_some() {
+            out.push(self.overlay_info(cx));
+        }
         if self.update_ask.is_some() {
             out.push(self.overlay_update(cx).into_any_element());
         }
@@ -102,6 +105,7 @@ impl AppShell {
             || self.mod_delete_ask.take().is_some()
             || self.preview.take().is_some()
             || self.confirm.take().is_some()
+            || self.info_ask.take().is_some()
             || {
                 // 强制更新弹窗不允许 Esc 关闭(不更新不能用)
                 let forced = matches!(self.update_ask.as_ref(), Some(a) if a.forced);

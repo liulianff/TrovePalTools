@@ -223,7 +223,7 @@ fn canonicalize_whitelist(names: &[String]) -> Result<Vec<String>, String> {
         let Some(spec) = canonical_conflict_driver(raw) else {
             return Err(crate::i18n::tf(
                 "launch.diag.driver.errNotWhitelisted",
-                &[raw.to_string()],
+                std::slice::from_ref(raw),
             ));
         };
         if !out.iter().any(|n| n.eq_ignore_ascii_case(spec.name)) {

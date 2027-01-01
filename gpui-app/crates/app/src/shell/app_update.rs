@@ -162,7 +162,6 @@ impl AppShell {
                 self.update_ask = Some(UpdateAsk {
                     version: upd.version.clone(),
                     notes: upd.notes.clone(),
-                    expand: false,
                     forced: true,
                 });
             }
@@ -170,7 +169,6 @@ impl AppShell {
                 self.update_ask = Some(UpdateAsk {
                     version: upd.version.clone(),
                     notes: upd.notes.clone(),
-                    expand: false,
                     forced: false,
                 });
             }

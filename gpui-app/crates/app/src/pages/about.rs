@@ -246,6 +246,35 @@ impl AppShell {
                     .render(p)
                     .on_click(cx.listener(|this, _, _, cx| this.check_app_update(cx))),
             )
+            .when(
+                self.app_update
+                    .as_ref()
+                    .is_some_and(|u| !u.notes.trim().is_empty()),
+                |el| {
+                    el.child(
+                        widgets::button("su-notes")
+                            .small()
+                            .quiet()
+                            .icon("infoCircle")
+                            .label(i18n::t("about.suViewNotes"))
+                            .render(p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(u) = this.app_update.as_ref() {
+                                    let forced = matches!(
+                                        u.mode,
+                                        trovepal_core::selfupdate::UpdateMode::Forced
+                                    );
+                                    this.update_ask = Some(crate::prompts::UpdateAsk {
+                                        version: u.version.clone(),
+                                        notes: u.notes.clone(),
+                                        forced,
+                                    });
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                },
+            )
             .when(ready, |el| {
                 el.child(
                     widgets::button("su-install")

@@ -22,7 +22,10 @@ use gpui_kit::{
     Render, SharedString, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _,
     px,
 };
-use crate::prompts::{ConfirmAsk, GameAsk, GameRunAsk, GateState, Toast, UpdateAsk};
+use crate::prompts::{ConfirmAsk, GameAsk, GameRunAsk, GateState, InfoAsk, Toast, UpdateAsk};
+
+/// 暂未开放 SWF 工具入口：点击时弹「敬请期待」提示窗。
+pub(crate) const SWF_TOOL_LOCKED: bool = true;
 use trovepal_core::gamedir::ModTarget;
 use trovepal_core::service::{Event, FontSnapshot, Service};
 use trovepal_core::updater::{RunMode, State};
@@ -382,8 +385,12 @@ pub struct AppShell {
     pub(crate) game_run: Option<GameRunAsk>,
     /// 危险操作确认
     pub(crate) confirm: Option<ConfirmAsk>,
+    /// 单按钮提示弹窗（如「敬请期待」）
+    pub(crate) info_ask: Option<InfoAsk>,
     /// 应用更新提示
     pub(crate) update_ask: Option<UpdateAsk>,
+    /// 更新日志滚动句柄
+    pub(crate) update_notes_scroll: gpui_kit::ScrollHandle,
     /// 首启门（未检测到游戏目录）
     pub(crate) gate: GateState,
     /// 首启门里手填游戏路径的输入框（校验通过直接落成自定义目标）
@@ -769,7 +776,9 @@ impl AppShell {
             game_ask: None,
             game_run: None,
             confirm: None,
+            info_ask: None,
             update_ask: None,
+            update_notes_scroll: gpui_kit::ScrollHandle::default(),
             gate: GateState::default(),
             gate_path,
             choose_open,
@@ -892,10 +901,14 @@ impl AppShell {
             }
             #[cfg(feature = "swf")]
             "swf" => {
-                this.page = Page::Swf;
-                let workspace = this.ensure_swf(window, cx);
-                if let Some(path) = std::env::args_os().skip_while(|s| s != "--swf-file").nth(1) {
-                    workspace.update(cx, |view, cx| view.open(path.into(), window, cx));
+                if SWF_TOOL_LOCKED {
+                    this.open_swf_coming_soon(cx);
+                } else {
+                    this.page = Page::Swf;
+                    let workspace = this.ensure_swf(window, cx);
+                    if let Some(path) = std::env::args_os().skip_while(|s| s != "--swf-file").nth(1) {
+                        workspace.update(cx, |view, cx| view.open(path.into(), window, cx));
+                    }
                 }
             }
             "about" => this.page = Page::About,
@@ -932,9 +945,24 @@ impl AppShell {
                 on_ok: Box::new(|_, _| {}),
             }),
             "update" => this.update_ask = Some(UpdateAsk {
-                version: "1.0.3".to_string(),
-                notes: "1. 修复模组列表滚动时的帧抖动\n2. 新增字体预览\n3. 更新说明支持展开".to_string(),
-                expand: false,
+                version: "1.2.2".to_string(),
+                notes: "\
+本版本重点修复了 XIGNCODE 启动自检漏报，新增冲突驱动一键备份禁用，并全面补齐启动诊断模块的双语支持。
+
+## 新功能
+- **冲突驱动一键禁用** 检测到可能与反作弊冲突的后台驱动时，可先自动导出 `.reg` 备份再停用禁用，随时支持一键恢复。
+- **全量双语与语言透传** 启动自检、ETW 抓拍时间线、验证结果以及提权辅助进程均已接入中英文切换。
+- **待重启生效持久提示** 当驱动不支持热停或恢复启动类型后，界面会常驻显示重启提醒，避免漏看气泡提示。
+
+## 修复
+- **驱动自检漏报** 修复 `sc query` 传入无效参数 `state= active`（退出码 87）导致始终提示“未检测到冲突驱动”的问题。
+- **7023 事件日志解析** 将 `wevtutil` 输出切换为 XML 并优先读取 `param2`，彻底免疫多语言模板差异与字段误匹配。
+- **抓拍结论准确性** 补全进程父子关系与退出码分析，避免仅因服务退出就误判启动失败原因。
+
+## 升级提示
+- **SWF 工具暂未开放** 1.2.2 版本暂将 SWF 工具入口锁定为“敬请期待”，将在完善后的后续版本正式开放。
+"
+                .to_string(),
                 forced: false,
             }),
             "game" => this.game_run = Some(GameRunAsk {

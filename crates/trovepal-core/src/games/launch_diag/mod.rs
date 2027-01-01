@@ -523,7 +523,7 @@ fn extract_xldr_7023_codes(text: &str) -> Vec<String> {
                 continue;
             }
             let code = extract_xml_data_value(block, "param2")
-                .and_then(|v| extract_error_code(v))
+                .and_then(extract_error_code)
                 .or_else(|| extract_error_code(block));
             codes.push(code.unwrap_or_else(|| crate::i18n::t("launch.diag.unknownErrorCode")));
         }
