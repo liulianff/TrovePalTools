@@ -822,17 +822,15 @@ pub(super) fn load_or_init_sim_state(dir: &Path) -> SimDriverState {
 
 #[cfg(debug_assertions)]
 fn save_sim_state(dir: &Path, state: &SimDriverState) -> Result<(), String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| crate::i18n::tf("launch.diag.driver.simErrCreateDir", &[e.to_string()]))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建模拟驱动目录：{e}"))?;
     let json = serde_json::to_string_pretty(state)
-        .map_err(|e| crate::i18n::tf("launch.diag.driver.simErrSerialize", &[e.to_string()]))?;
+        .map_err(|e| format!("序列化模拟驱动状态失败：{e}"))?;
     let dst = dir.join(SIM_STATE_FILE);
     let tmp = dir.join(format!("{SIM_STATE_FILE}.tmp"));
-    std::fs::write(&tmp, json.as_bytes())
-        .map_err(|e| crate::i18n::tf("launch.diag.driver.simErrWrite", &[e.to_string()]))?;
+    std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入模拟驱动状态失败：{e}"))?;
     std::fs::rename(&tmp, &dst).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        crate::i18n::tf("launch.diag.driver.simErrSave", &[e.to_string()])
+        format!("保存模拟驱动状态失败：{e}")
     })
 }
 
@@ -865,10 +863,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
             action: "disable".into(),
             ok: false,
             needs_reboot: false,
-            error: Some(crate::i18n::tf(
-                "launch.diag.driver.simErrCreateBackupDir",
-                &[e.to_string()],
-            )),
+            error: Some(format!("无法创建模拟驱动备份目录：{e}")),
             items: Vec::new(),
         };
     }
@@ -893,7 +888,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
                 ok: false,
                 stopped: false,
                 needs_reboot: false,
-                message: crate::i18n::t("launch.diag.driver.simMsgNotFound"),
+                message: "[模拟] 当前模拟状态中未找到该驱动".into(),
             });
             continue;
         };
@@ -931,7 +926,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
                     ok: false,
                     stopped: false,
                     needs_reboot: false,
-                    message: crate::i18n::tf("launch.diag.driver.simMsgBackupAbort", &[e]),
+                    message: format!("[模拟] 保存备份失败，已中止：{e}"),
                 });
                 continue;
             }
@@ -944,7 +939,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
             ok: true,
             stopped: true,
             needs_reboot: false,
-            message: crate::i18n::t("launch.diag.driver.simMsgDisabledImmediate"),
+            message: "[模拟] 已停止并禁用（无需重启，可直接验证启动）".into(),
         });
     }
 
@@ -965,7 +960,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
         error: if all_ok {
             None
         } else {
-            Some(crate::i18n::t("launch.diag.driver.simErrDisablePartial"))
+            Some("[模拟] 部分或全部驱动停用失败".into())
         },
         items,
     }
@@ -1022,9 +1017,9 @@ pub(super) fn sim_restore_drivers(names: &[String], dir: &Path) -> DriverOpResul
             ok: true,
             stopped: false,
             needs_reboot: true,
-            message: crate::i18n::tf(
-                "launch.diag.driver.simMsgRestored",
-                &[start_type_label(entry.original_start)],
+            message: format!(
+                "[模拟] 已恢复启动类型为 {}（重启电脑后生效）",
+                start_type_label(entry.original_start)
             ),
         });
     }

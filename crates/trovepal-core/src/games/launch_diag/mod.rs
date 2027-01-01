@@ -694,7 +694,7 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
                     id: "conflict_drivers".into(),
                     title: crate::i18n::t("launch.diag.conflict.title"),
                     status: LaunchCheckStatus::Ok,
-                    detail: crate::i18n::t("launch.diag.conflict.simOk"),
+                    detail: "[模拟] 未检测到可能与反作弊冲突的后台驱动".into(),
                     hint: None,
                 },
                 matched,
@@ -705,14 +705,11 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
                 id: "conflict_drivers".into(),
                 title: crate::i18n::t("launch.diag.conflict.title"),
                 status: LaunchCheckStatus::Warn,
-                detail: crate::i18n::tf(
-                    "launch.diag.conflict.simFound",
-                    &[
-                        matched.len().to_string(),
-                        labels.join(&crate::i18n::t("launch.diag.listSep")),
-                    ],
+                detail: format!("[模拟] 正在运行 {} 个：{}", matched.len(), labels.join("、")),
+                hint: Some(
+                    "开发模拟模式：操作仅读写隔离目录的模拟文件，不会修改真实注册表或内核驱动。"
+                        .into(),
                 ),
-                hint: Some(crate::i18n::t("launch.diag.conflict.simHint")),
             },
             matched,
         );
