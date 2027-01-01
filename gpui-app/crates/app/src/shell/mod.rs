@@ -958,32 +958,49 @@ impl AppShell {
         // UI 预览用：TROVEPAL_DEMO_LAUNCH_DIAG=1 切到启动页并填入模拟的 0xE0191020 失败结论
         if std::env::var("TROVEPAL_DEMO_LAUNCH_DIAG").as_deref() == Ok("1") {
             this.page = Page::Launch;
+            let action_start = i18n::t("launch.diag.timeline.actionStart");
+            let action_exit = i18n::t("launch.diag.timeline.actionExit");
+            let role_service = i18n::t("launch.diag.timeline.roleService");
             this.launch_etw_result = Some(trovepal_core::launch_diag::EtwCaptureResult {
                 captured_at: "2026-12-27 22:55:00".to_string(),
                 duration_secs: 10,
-                stop_reason: "检测到加载器/反作弊服务已退出，自动停止".to_string(),
-                conclusion: "反作弊服务非零退出，退出码 0xE0191020。未记录到游戏启动，请结合时间线排查。".to_string(),
+                stop_reason: i18n::t("launch.diag.etw.reasonQuietStop"),
+                conclusion: i18n::tf(
+                    "launch.diag.timeline.nonzeroExit",
+                    &[
+                        role_service.clone(),
+                        "0xE0191020".to_string(),
+                        i18n::t("launch.diag.timeline.gameNotStarted"),
+                    ],
+                ),
                 status: trovepal_core::launch_diag::CaptureStatus::Abnormal,
                 total_events: 1842,
                 matched_events: 4,
                 error: None,
                 lines: vec![
-                    "[22:54:51.120] 启动 xldr_Trove_GL_loader_x64.exe".to_string(),
-                    "[22:54:53.405] 启动 xldr_trove_gl.exe（系统服务）".to_string(),
-                    "[22:54:56.812] 退出 xldr_trove_gl.exe（系统服务）".to_string(),
-                    "[22:55:00.198] 退出 xldr_Trove_GL_loader_x64.exe".to_string(),
+                    format!("[22:54:51.120] {action_start} xldr_Trove_GL_loader_x64.exe"),
+                    format!("[22:54:53.405] {action_start} xldr_trove_gl.exe ({role_service})"),
+                    format!("[22:54:56.812] {action_exit} xldr_trove_gl.exe ({role_service})"),
+                    format!("[22:55:00.198] {action_exit} xldr_Trove_GL_loader_x64.exe"),
                 ],
             });
+            let code_x6 = i18n::tf(
+                "launch.diag.codeCount",
+                &["0xE0191020 (3759738912)".to_string(), "6".to_string()],
+            );
             this.launch_verify_result = Some(trovepal_core::launch_diag::VerifyConclusionResult {
                 checked_at: "2026-12-27 22:55:12".to_string(),
                 trove_can_start: true,
-                trove_exit_info: "成功存活超过 5 秒（已自动关闭测试进程）".to_string(),
+                trove_exit_info: i18n::t("launch.diag.verify.survived5s"),
                 xldr_svc_exists: true,
                 service_log_available: true,
                 app_log_available: true,
                 service_errors: vec!["0xE0191020 (3759738912)".to_string(); 6],
                 app_crashes: Vec::new(),
-                summary: "直接测试中游戏存活 5 秒。近 24 小时系统日志出现 6 次 xldr_trove_gl 服务报错（0xE0191020 (3759738912) ×6）。需对照本轮时间，不能据此确定原因。".to_string(),
+                summary: i18n::tf(
+                    "launch.diag.verify.summarySurvivedWithErrors",
+                    &["6".to_string(), code_x6],
+                ),
             });
             this.launch_etw_expanded = true;
             this.ensure_launch_etw_ta(window, cx);

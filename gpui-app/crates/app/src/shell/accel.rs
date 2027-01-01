@@ -86,13 +86,13 @@ impl AppShell {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.launch_diag_busy = false;
-                let msg = if report.has_fail() {
-                    "启动自检发现异常项，请查看下方提示"
+                let msg = i18n::t(if report.has_fail() {
+                    "launch.diag.toast.hasFail"
                 } else if report.has_warn() {
-                    "启动自检完成，存在可疑警告项"
+                    "launch.diag.toast.hasWarn"
                 } else {
-                    "启动自检完成，未发现明显异常"
-                };
+                    "launch.diag.toast.allOk"
+                });
                 let tone = if report.has_fail() {
                     crate::overlay::Tone::Danger
                 } else if report.has_warn() {
@@ -120,7 +120,12 @@ impl AppShell {
         let details = names
             .iter()
             .filter_map(|n| trovepal_core::launch_diag::canonical_conflict_driver(n))
-            .map(|s| format!("• {}（{}）：{}", s.name, s.label, s.side_effect))
+            .map(|s| {
+                i18n::tf(
+                    "launch.diag.driver.disableLine",
+                    &[s.name.to_string(), s.label(), s.side_effect()],
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let count = names.len().to_string();
@@ -208,11 +213,16 @@ impl AppShell {
         let details = targets
             .iter()
             .map(|b| {
-                format!(
-                    "• {}（{}）→ {}",
-                    b.name,
-                    b.label,
-                    trovepal_core::launch_diag::start_type_label(b.original_start)
+                let label = trovepal_core::launch_diag::canonical_conflict_driver(&b.name)
+                    .map(|s| s.label())
+                    .unwrap_or_else(|| b.label.clone());
+                i18n::tf(
+                    "launch.diag.driver.restoreLine",
+                    &[
+                        b.name.clone(),
+                        label,
+                        trovepal_core::launch_diag::start_type_label(b.original_start),
+                    ],
                 )
             })
             .collect::<Vec<_>>()
@@ -295,7 +305,11 @@ impl AppShell {
         self.launch_etw_expanded = false;
         self.launch_verify_result = None;
         self.launch_driver_reboot_notice = None;
-        self.push_toast("已清空自检与抓拍记录", crate::overlay::Tone::Info, cx);
+        self.push_toast(
+            i18n::t("launch.diag.toast.cleared"),
+            crate::overlay::Tone::Info,
+            cx,
+        );
         cx.notify();
     }
 
@@ -328,7 +342,7 @@ impl AppShell {
         }
         self.launch_verify_busy = true;
         self.push_toast(
-            "正在验证结论：尝试直接启动 Trove_x64.exe（观察 5 秒后自动关闭）",
+            i18n::t("launch.diag.toast.verifying"),
             crate::overlay::Tone::Info,
             cx,
         );
@@ -360,7 +374,11 @@ impl AppShell {
     pub(crate) fn launch_etw_stop(&mut self, cx: &mut Context<Self>) {
         if let Some(sf) = &self.launch_etw_stop_file {
             let _ = std::fs::write(sf, b"stop");
-            self.push_toast("正在停止抓拍并整理结果...", crate::overlay::Tone::Info, cx);
+            self.push_toast(
+                i18n::t("launch.diag.toast.stoppingCapture"),
+                crate::overlay::Tone::Info,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -384,7 +402,7 @@ impl AppShell {
         self.launch_etw_result = None;
         self.launch_etw_ta = None;
         self.push_toast(
-            "正在准备抓拍：允许管理员授权后，请立刻切回 Glyph 点「游玩」（最长 60s）",
+            i18n::t("launch.diag.toast.preparingCapture"),
             crate::overlay::Tone::Info,
             cx,
         );
@@ -403,9 +421,12 @@ impl AppShell {
                     this.push_toast(err.to_string(), crate::overlay::Tone::Warn, cx);
                 } else {
                     this.push_toast(
-                        format!(
-                            "抓拍完成（{}s）：记录到 {} 条相关事件",
-                            res.duration_secs, res.matched_events
+                        i18n::tf(
+                            "launch.diag.toast.captureDone",
+                            &[
+                                res.duration_secs.to_string(),
+                                res.matched_events.to_string(),
+                            ],
                         ),
                         crate::overlay::Tone::Success,
                         cx,

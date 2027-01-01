@@ -310,6 +310,10 @@ impl AppShell {
 
             for (idx, entry) in self.launch_driver_backups.iter().enumerate() {
                 let name = entry.name.clone();
+                let label = trovepal_core::launch_diag::canonical_conflict_driver(&entry.name)
+                    .map(|s| s.label())
+                    .unwrap_or_else(|| entry.label.clone());
+                let name_label = i18n::tf("launch.diag.driver.nameLabel", &[name.clone(), label]);
                 let start_label =
                     trovepal_core::launch_diag::start_type_label(entry.original_start);
                 banner = banner.child(
@@ -325,13 +329,8 @@ impl AppShell {
                                 .text_size(px(11.))
                                 .text_color(p.ink2)
                                 .child(format!(
-                                    "{}（{}）· {}",
-                                    entry.name,
-                                    entry.label,
-                                    i18n::tf(
-                                        "launch.diag.driver.origStart",
-                                        &[start_label.to_string()],
-                                    )
+                                    "{name_label} · {}",
+                                    i18n::tf("launch.diag.driver.origStart", &[start_label])
                                 )),
                         )
                         .child(
@@ -441,12 +440,15 @@ impl AppShell {
                                                     "launch.diag.driver.curStart",
                                                     &[trovepal_core::launch_diag::start_type_label(
                                                         s
-                                                    )
-                                                    .to_string()],
+                                                    )],
                                                 )
                                             )
                                         })
                                         .unwrap_or_default();
+                                    let name_label = i18n::tf(
+                                        "launch.diag.driver.nameLabel",
+                                        &[drv.name.clone(), drv.label.clone()],
+                                    );
                                     panel = panel.child(
                                         h_flex()
                                             .w_full()
@@ -459,10 +461,7 @@ impl AppShell {
                                                     .min_w_0()
                                                     .text_size(px(11.))
                                                     .text_color(p.ink2)
-                                                    .child(format!(
-                                                        "{}（{}）{start_text}",
-                                                        drv.name, drv.label
-                                                    )),
+                                                    .child(format!("{name_label}{start_text}")),
                                             )
                                             .child(
                                                 widgets::button(("launch-driver-disable-one", idx))

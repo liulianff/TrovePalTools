@@ -87,8 +87,8 @@ fn main() {
         trovepal_core::captcha_proxy::run_helper(mode);
     }
     // ETW 启动抓拍辅助进程：UAC 拉起后动态抓拍事件写入临时 JSON 即退出，不进入 GUI
-    if let Some((secs, out, stop)) = trovepal_core::launch_diag::parse_etw_helper_args() {
-        trovepal_core::launch_diag::run_etw_helper(secs, &out, stop.as_deref());
+    if let Some(args) = trovepal_core::launch_diag::parse_etw_helper_args() {
+        trovepal_core::launch_diag::run_etw_helper(&args);
     }
     // 冲突驱动停用/恢复辅助进程：UAC 拉起后仅操作白名单驱动并写回结果 JSON，不进入 GUI
     if let Some(args) = trovepal_core::launch_diag::parse_driver_helper_args() {

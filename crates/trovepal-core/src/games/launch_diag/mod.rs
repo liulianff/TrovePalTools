@@ -68,14 +68,15 @@ impl LaunchDiagReport {
 
     pub fn to_report_text(&self) -> String {
         let mut out = String::with_capacity(2048);
-        out.push_str(&format!(
-            "=== TrovePal 无法启动游戏自检 ({}) ===\n",
-            self.generated_at
+        out.push_str(&crate::i18n::tf(
+            "launch.diag.report.header",
+            std::slice::from_ref(&self.generated_at),
         ));
         out.push_str(&format!("game_dir: {}\n", self.game_dir));
+        let not_found = crate::i18n::t("launch.diag.report.notFound");
         out.push_str(&format!(
             "glyph_root: {}\n\n",
-            self.glyph_root.as_deref().unwrap_or("(未找到)")
+            self.glyph_root.as_deref().unwrap_or(&not_found)
         ));
         for item in &self.items {
             out.push_str(&format!(
@@ -85,7 +86,10 @@ impl LaunchDiagReport {
                 item.detail
             ));
             if let Some(hint) = item.hint.as_deref().filter(|s| !s.is_empty()) {
-                out.push_str(&format!("       建议：{hint}\n"));
+                out.push_str(&crate::i18n::tf(
+                    "launch.diag.report.suggestion",
+                    &[hint.to_string()],
+                ));
             }
         }
         out
@@ -96,8 +100,18 @@ impl LaunchDiagReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConflictDriverSpec {
     pub name: &'static str,
-    pub label: &'static str,
-    pub side_effect: &'static str,
+    pub label_key: &'static str,
+    pub side_effect_key: &'static str,
+}
+
+impl ConflictDriverSpec {
+    pub fn label(&self) -> String {
+        crate::i18n::t(self.label_key)
+    }
+
+    pub fn side_effect(&self) -> String {
+        crate::i18n::t(self.side_effect_key)
+    }
 }
 
 /// 运行中的高嫌疑冲突驱动详情（供 UI 展示停用/恢复操作）。
@@ -115,53 +129,53 @@ pub struct ConflictDriverInfo {
 pub const CONFLICT_DRIVERS: &[ConflictDriverSpec] = &[
     ConflictDriverSpec {
         name: "ACE-BOOT",
-        label: "腾讯 ACE 反作弊",
-        side_effect: "禁用后依赖腾讯 ACE 的游戏可能无法通过反作弊初始化",
+        label_key: "launch.diag.driver.spec.ace_boot.label",
+        side_effect_key: "launch.diag.driver.spec.ace_boot.sideEffect",
     },
     ConflictDriverSpec {
         name: "RTCore64",
-        label: "MSI Afterburner（微星小飞机）",
-        side_effect: "禁用后微星小飞机硬件监控与超频驱动功能可能无法使用",
+        label_key: "launch.diag.driver.spec.rtcore64.label",
+        side_effect_key: "launch.diag.driver.spec.rtcore64.sideEffect",
     },
     ConflictDriverSpec {
         name: "MessageTransfer",
-        label: "完美世界竞技平台",
-        side_effect: "禁用后完美世界竞技平台将无法启动反作弊保护",
+        label_key: "launch.diag.driver.spec.messagetransfer.label",
+        side_effect_key: "launch.diag.driver.spec.messagetransfer.sideEffect",
     },
     ConflictDriverSpec {
         name: "wxrjsqxyz",
-        label: "加速器/网络驱动",
-        side_effect: "禁用后对应加速器网络转发功能可能受限",
+        label_key: "launch.diag.driver.spec.wxrjsqxyz.label",
+        side_effect_key: "launch.diag.driver.spec.wxrjsqxyz.sideEffect",
     },
     ConflictDriverSpec {
         name: "kodriversys",
-        label: "旧版 Win 7 DDK 驱动",
-        side_effect: "禁用后依赖该旧版内核驱动的软件可能功能受限",
+        label_key: "launch.diag.driver.spec.kodriversys.label",
+        side_effect_key: "launch.diag.driver.spec.kodriversys.sideEffect",
     },
     ConflictDriverSpec {
         name: "mxnetfilter",
-        label: "第三方 WFP 网络过滤驱动（NetFilter SDK）",
-        side_effect: "禁用后依赖 mxnetfilter 的网络过滤/加速软件功能可能受限",
+        label_key: "launch.diag.driver.spec.mxnetfilter.label",
+        side_effect_key: "launch.diag.driver.spec.mxnetfilter.sideEffect",
     },
     ConflictDriverSpec {
         name: "nftchopix",
-        label: "旧版 Win 7 DDK 过滤驱动",
-        side_effect: "禁用后依赖 nftchopix 的网络过滤/加速软件功能可能受限",
+        label_key: "launch.diag.driver.spec.nftchopix.label",
+        side_effect_key: "launch.diag.driver.spec.nftchopix.sideEffect",
     },
     ConflictDriverSpec {
         name: "tmnetfilter",
-        label: "旧版 Win 7 DDK 过滤驱动",
-        side_effect: "禁用后依赖 tmnetfilter 的网络过滤/加速软件功能可能受限",
+        label_key: "launch.diag.driver.spec.tmnetfilter.label",
+        side_effect_key: "launch.diag.driver.spec.tmnetfilter.sideEffect",
     },
     ConflictDriverSpec {
         name: "Ld9BoxSup",
-        label: "雷电模拟器 9",
-        side_effect: "禁用后雷电模拟器 9 可能无法正常启动",
+        label_key: "launch.diag.driver.spec.ld9boxsup.label",
+        side_effect_key: "launch.diag.driver.spec.ld9boxsup.sideEffect",
     },
     ConflictDriverSpec {
         name: "RvNetMP60",
-        label: "Radmin VPN 虚拟网卡",
-        side_effect: "禁用后 Radmin VPN 虚拟局域网连接将无法使用",
+        label_key: "launch.diag.driver.spec.rvnetmp60.label",
+        side_effect_key: "launch.diag.driver.spec.rvnetmp60.sideEffect",
     },
 ];
 
@@ -227,9 +241,9 @@ fn check_executables(game_dir: &str, glyph_root: Option<&Path>) -> LaunchCheckIt
         let sz = std::fs::metadata(&xldr_exe).map(|m| m.len()).unwrap_or(0);
         if sz > 0 && sz < 1024 * 1024 {
             custom_loader = true;
-            parts.push(format!(
-                "xldr_Trove_GL_loader_x64.exe ({}，非官方大体积加载器)",
-                fmt_size(&xldr_exe)
+            parts.push(crate::i18n::tf(
+                "launch.diag.exes.smallLoaderTag",
+                &[fmt_size(&xldr_exe)],
             ));
         } else {
             parts.push(format!("xldr_Trove_GL_loader_x64.exe ({})", fmt_size(&xldr_exe)));
@@ -246,10 +260,13 @@ fn check_executables(game_dir: &str, glyph_root: Option<&Path>) -> LaunchCheckIt
     if !missing.is_empty() {
         return LaunchCheckItem {
             id: "exes".into(),
-            title: "核心启动文件".into(),
+            title: crate::i18n::t("launch.diag.exes.title"),
             status: LaunchCheckStatus::Fail,
-            detail: format!("缺失：{}", missing.join("、")),
-            hint: Some("请在 Steam 或 Glyph 中校验游戏文件完整性。".into()),
+            detail: crate::i18n::tf(
+                "launch.diag.exes.missing",
+                &[missing.join(&crate::i18n::t("launch.diag.listSep"))],
+            ),
+            hint: Some(crate::i18n::t("launch.diag.exes.missingHint")),
         };
     }
 
@@ -258,12 +275,10 @@ fn check_executables(game_dir: &str, glyph_root: Option<&Path>) -> LaunchCheckIt
     } else {
         LaunchCheckStatus::Ok
     };
-    let hint = custom_loader.then(|| {
-        "检测到小体积加载器（可能是自定义转发器）；若校验或更新后失效，请重点排查下方的 0xE0191020 或冲突驱动。".into()
-    });
+    let hint = custom_loader.then(|| crate::i18n::t("launch.diag.exes.customLoaderHint"));
     LaunchCheckItem {
         id: "exes".into(),
-        title: "核心启动文件".into(),
+        title: crate::i18n::t("launch.diag.exes.title"),
         status,
         detail: parts.join(" | "),
         hint,
@@ -301,28 +316,31 @@ fn check_runasadmin() -> LaunchCheckItem {
     if !trove_admin.is_empty() {
         return LaunchCheckItem {
             id: "runasadmin".into(),
-            title: "管理员兼容标记".into(),
+            title: crate::i18n::t("launch.diag.runasadmin.title"),
             status: LaunchCheckStatus::Warn,
-            detail: format!("Trove_x64.exe 勾选了 RUNASADMIN（{}）", trove_admin.join(", ")),
-            hint: Some("仅建议保留 GlyphClientApp.exe 以管理员运行，取消 Trove_x64.exe 的管理员兼容勾选。".into()),
+            detail: crate::i18n::tf(
+                "launch.diag.runasadmin.troveAdmin",
+                &[trove_admin.join(", ")],
+            ),
+            hint: Some(crate::i18n::t("launch.diag.runasadmin.troveAdminHint")),
         };
     }
 
     if glyph_admin.is_empty() {
         return LaunchCheckItem {
             id: "runasadmin".into(),
-            title: "管理员兼容标记".into(),
+            title: crate::i18n::t("launch.diag.runasadmin.title"),
             status: LaunchCheckStatus::Warn,
-            detail: "GlyphClientApp.exe 未配置 RUNASADMIN".into(),
-            hint: Some("如从 Glyph 启动无反应，可在 GlyphClientApp.exe 属性→兼容性中勾选「以管理员身份运行」。".into()),
+            detail: crate::i18n::t("launch.diag.runasadmin.glyphMissing"),
+            hint: Some(crate::i18n::t("launch.diag.runasadmin.glyphMissingHint")),
         };
     }
 
     LaunchCheckItem {
         id: "runasadmin".into(),
-        title: "管理员兼容标记".into(),
+        title: crate::i18n::t("launch.diag.runasadmin.title"),
         status: LaunchCheckStatus::Ok,
-        detail: "GlyphClientApp.exe 已设为管理员，Trove_x64.exe 未多余勾选".into(),
+        detail: crate::i18n::t("launch.diag.runasadmin.ok"),
         hint: None,
     }
 }
@@ -334,9 +352,9 @@ fn check_xldr_service() -> LaunchCheckItem {
 
     let svc_exe = Path::new(r"C:\Program Files\Common Files\Wellbia.com\xldr_trove_gl.exe");
     let exe_info = if svc_exe.is_file() {
-        format!("存在（{}）", fmt_size(svc_exe))
+        crate::i18n::tf("launch.diag.xldr.exeExists", &[fmt_size(svc_exe)])
     } else {
-        "缺失".to_string()
+        crate::i18n::t("launch.diag.xldr.exeMissing")
     };
 
     let reg = RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -344,42 +362,37 @@ fn check_xldr_service() -> LaunchCheckItem {
     let (status, detail, hint) = match reg {
         Ok(k) => {
             let start: u32 = k.get_value("Start").unwrap_or(99);
-            let start_label = match start {
-                2 => "自动",
-                3 => "手动",
-                4 => "禁用",
-                _ => "未知",
-            };
+            let start_label = drivers::start_type_label(start);
             if start == 4 {
                 (
                     LaunchCheckStatus::Warn,
-                    format!("服务已注册但被禁用；xldr_trove_gl.exe {exe_info}"),
-                    Some("将服务启动类型改回「手动」后重试。".to_string()),
+                    crate::i18n::tf("launch.diag.xldr.disabled", &[exe_info]),
+                    Some(crate::i18n::t("launch.diag.xldr.disabledHint")),
                 )
             } else if !svc_exe.is_file() {
                 (
                     LaunchCheckStatus::Warn,
-                    format!("服务已注册（{start_label}），但 xldr_trove_gl.exe 缺失"),
-                    Some("通过官方启动流程重装反作弊组件，或检查杀软隔离区。".to_string()),
+                    crate::i18n::tf("launch.diag.xldr.registeredMissingExe", &[start_label]),
+                    Some(crate::i18n::t("launch.diag.xldr.registeredMissingExeHint")),
                 )
             } else {
                 (
                     LaunchCheckStatus::Ok,
-                    format!("服务已注册（{start_label}），xldr_trove_gl.exe {exe_info}"),
+                    crate::i18n::tf("launch.diag.xldr.registeredOk", &[start_label, exe_info]),
                     None,
                 )
             }
         }
         Err(_) => (
             LaunchCheckStatus::Info,
-            format!("xldr_trove_gl 服务尚未注册；xldr_trove_gl.exe {exe_info}"),
-            Some("首次由官方加载器启动时会自动注册该服务。".to_string()),
+            crate::i18n::tf("launch.diag.xldr.notRegistered", &[exe_info]),
+            Some(crate::i18n::t("launch.diag.xldr.notRegisteredHint")),
         ),
     };
 
     LaunchCheckItem {
         id: "xldr_service".into(),
-        title: "XIGNCODE3 服务组件".into(),
+        title: crate::i18n::t("launch.diag.xldr.title"),
         status,
         detail,
         hint,
@@ -391,9 +404,9 @@ fn check_xigncode_event_errors() -> LaunchCheckItem {
     let Some(errors) = query_xldr_7023_errors(86_400) else {
         return LaunchCheckItem {
             id: "xigncode_event".into(),
-            title: "系统日志服务报错".into(),
+            title: crate::i18n::t("launch.diag.event7023.title"),
             status: LaunchCheckStatus::Warn,
-            detail: "Windows 事件日志读取失败，次数未知".into(),
+            detail: crate::i18n::t("launch.diag.event7023.readFailed"),
             hint: None,
         };
     };
@@ -401,24 +414,21 @@ fn check_xigncode_event_errors() -> LaunchCheckItem {
         let code_summary = format_code_counts(&errors);
         return LaunchCheckItem {
             id: "xigncode_event".into(),
-            title: "系统日志服务报错".into(),
+            title: crate::i18n::t("launch.diag.event7023.title"),
             status: LaunchCheckStatus::Fail,
-            detail: format!(
-                "近 24 小时捕获 {} 次 xldr_trove_gl 停止报错：{}",
-                errors.len(),
-                code_summary
+            detail: crate::i18n::tf(
+                "launch.diag.event7023.found",
+                &[errors.len().to_string(), code_summary],
             ),
-            hint: Some(
-                "请与本次抓拍时间和服务退出码对照，历史报错无法单独确定原因。".into(),
-            ),
+            hint: Some(crate::i18n::t("launch.diag.event7023.foundHint")),
         };
     }
 
     LaunchCheckItem {
         id: "xigncode_event".into(),
-        title: "系统日志服务报错".into(),
+        title: crate::i18n::t("launch.diag.event7023.title"),
         status: LaunchCheckStatus::Ok,
-        detail: "近 24 小时未发现 xldr_trove_gl 服务 7023 报错".into(),
+        detail: crate::i18n::t("launch.diag.event7023.ok"),
         hint: None,
     }
 }
@@ -428,28 +438,36 @@ fn check_app_crash_events() -> LaunchCheckItem {
     let Some(crashes) = query_app_crash_events(86_400) else {
         return LaunchCheckItem {
             id: "app_crash".into(),
-            title: "应用程序崩溃日志".into(),
+            title: crate::i18n::t("launch.diag.appCrash.title"),
             status: LaunchCheckStatus::Warn,
-            detail: "Windows 事件日志读取失败，次数未知".into(),
+            detail: crate::i18n::t("launch.diag.appCrash.readFailed"),
             hint: None,
         };
     };
     if crashes.is_empty() {
         return LaunchCheckItem {
             id: "app_crash".into(),
-            title: "应用程序崩溃日志".into(),
+            title: crate::i18n::t("launch.diag.appCrash.title"),
             status: LaunchCheckStatus::Ok,
-            detail: "近 24 小时未发现 Trove/Glyph/加载器崩溃（Event ID 1000）".into(),
+            detail: crate::i18n::t("launch.diag.appCrash.ok"),
             hint: None,
         };
     }
-    let preview = crashes.iter().take(3).cloned().collect::<Vec<_>>().join("；");
+    let preview = crashes
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(&crate::i18n::t("launch.diag.semiSep"));
     LaunchCheckItem {
         id: "app_crash".into(),
-        title: "应用程序崩溃日志".into(),
+        title: crate::i18n::t("launch.diag.appCrash.title"),
         status: LaunchCheckStatus::Fail,
-        detail: format!("近 24 小时捕获 {} 次崩溃：{preview}", crashes.len()),
-        hint: Some("常见异常码：0xc000007b/0xc0000135 多为运行库缺失，0xc0000005 多为注入/覆盖层/Mod 冲突。".into()),
+        detail: crate::i18n::tf(
+            "launch.diag.appCrash.found",
+            &[crashes.len().to_string(), preview],
+        ),
+        hint: Some(crate::i18n::t("launch.diag.appCrash.foundHint")),
     }
 }
 
@@ -507,7 +525,7 @@ fn extract_xldr_7023_codes(text: &str) -> Vec<String> {
             let code = extract_xml_data_value(block, "param2")
                 .and_then(|v| extract_error_code(v))
                 .or_else(|| extract_error_code(block));
-            codes.push(code.unwrap_or_else(|| "未知错误码".to_string()));
+            codes.push(code.unwrap_or_else(|| crate::i18n::t("launch.diag.unknownErrorCode")));
         }
         return codes;
     }
@@ -520,7 +538,7 @@ fn extract_xldr_7023_codes(text: &str) -> Vec<String> {
         if let Some(code) = extract_error_code(block) {
             codes.push(code);
         } else {
-            codes.push("未知错误码".to_string());
+            codes.push(crate::i18n::t("launch.diag.unknownErrorCode"));
         }
     }
     codes
@@ -580,9 +598,15 @@ fn format_code_counts(codes: &[String]) -> String {
     }
     counts
         .into_iter()
-        .map(|(k, n)| if n > 1 { format!("{k} ×{n}") } else { k })
+        .map(|(k, n)| {
+            if n > 1 {
+                crate::i18n::tf("launch.diag.codeCount", &[k, n.to_string()])
+            } else {
+                k
+            }
+        })
         .collect::<Vec<_>>()
-        .join("、")
+        .join(&crate::i18n::t("launch.diag.listSep"))
 }
 
 /// 动态提取 `Application Error` Event ID 1000 中与 Trove/Glyph/xldr 相关的崩溃摘要。
@@ -598,15 +622,15 @@ fn extract_app_1000_crashes(text: &str) -> Vec<String> {
             continue;
         }
         let app = extract_kv_value(block, &["错误应用程序名称:", "Faulting application name:"])
-            .unwrap_or_else(|| "未知程序".into());
+            .unwrap_or_else(|| crate::i18n::t("launch.diag.unknownApp"));
         let module = extract_kv_value(block, &["错误模块名称:", "Faulting module name:"]);
         let code = extract_kv_value(block, &["异常代码:", "Exception code:"]);
         let mut parts = vec![app];
         if let Some(m) = module {
-            parts.push(format!("模块 {m}"));
+            parts.push(crate::i18n::tf("launch.diag.module", &[m]));
         }
         if let Some(c) = code {
-            parts.push(format!("异常码 {c}"));
+            parts.push(crate::i18n::tf("launch.diag.exceptionCode", &[c]));
         }
         out.push(parts.join(" "));
     }
@@ -649,11 +673,16 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
                 .iter()
                 .find(|b| b.name.eq_ignore_ascii_case(spec.name))
                 .map(|b| b.original_start);
-            labels.push(format!("{}（{}）", spec.name, spec.label));
+            let label = spec.label();
+            let side_effect = spec.side_effect();
+            labels.push(crate::i18n::tf(
+                "launch.diag.driver.nameLabel",
+                &[spec.name.to_string(), label.clone()],
+            ));
             matched.push(ConflictDriverInfo {
                 name: spec.name.to_string(),
-                label: spec.label.to_string(),
-                side_effect: spec.side_effect.to_string(),
+                label,
+                side_effect,
                 running: true,
                 start_type: Some(sim.start),
                 backup_start,
@@ -663,9 +692,9 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
             return (
                 LaunchCheckItem {
                     id: "conflict_drivers".into(),
-                    title: "高嫌疑冲突内核驱动".into(),
+                    title: crate::i18n::t("launch.diag.conflict.title"),
                     status: LaunchCheckStatus::Ok,
-                    detail: "[模拟] 未检测到已知高嫌疑冲突驱动".into(),
+                    detail: crate::i18n::t("launch.diag.conflict.simOk"),
                     hint: None,
                 },
                 matched,
@@ -674,13 +703,16 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
         return (
             LaunchCheckItem {
                 id: "conflict_drivers".into(),
-                title: "高嫌疑冲突内核驱动".into(),
+                title: crate::i18n::t("launch.diag.conflict.title"),
                 status: LaunchCheckStatus::Warn,
-                detail: format!("[模拟] 正在运行 {} 个：{}", matched.len(), labels.join("、")),
-                hint: Some(
-                    "开发模拟模式：操作仅读写隔离目录的模拟文件，不会修改真实注册表或内核驱动。"
-                        .into(),
+                detail: crate::i18n::tf(
+                    "launch.diag.conflict.simFound",
+                    &[
+                        matched.len().to_string(),
+                        labels.join(&crate::i18n::t("launch.diag.listSep")),
+                    ],
                 ),
+                hint: Some(crate::i18n::t("launch.diag.conflict.simHint")),
             },
             matched,
         );
@@ -698,9 +730,9 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
         return (
             LaunchCheckItem {
                 id: "conflict_drivers".into(),
-                title: "高嫌疑冲突内核驱动".into(),
+                title: crate::i18n::t("launch.diag.conflict.title"),
                 status: LaunchCheckStatus::Warn,
-                detail: "无法枚举活动驱动（sc query 失败）".into(),
+                detail: crate::i18n::t("launch.diag.conflict.scFailed"),
                 hint: None,
             },
             Vec::new(),
@@ -711,11 +743,11 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
         return (
             LaunchCheckItem {
                 id: "conflict_drivers".into(),
-                title: "高嫌疑冲突内核驱动".into(),
+                title: crate::i18n::t("launch.diag.conflict.title"),
                 status: LaunchCheckStatus::Warn,
-                detail: format!(
-                    "无法枚举活动驱动（sc query 退出码 {}）",
-                    out.status.code().unwrap_or(-1)
+                detail: crate::i18n::tf(
+                    "launch.diag.conflict.scExitCode",
+                    &[out.status.code().unwrap_or(-1).to_string()],
                 ),
                 hint: None,
             },
@@ -743,11 +775,16 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
             .find(|b| b.name.eq_ignore_ascii_case(spec.name))
             .map(|b| b.original_start);
 
-        labels.push(format!("{}（{}）", spec.name, spec.label));
+        let label = spec.label();
+        let side_effect = spec.side_effect();
+        labels.push(crate::i18n::tf(
+            "launch.diag.driver.nameLabel",
+            &[spec.name.to_string(), label.clone()],
+        ));
         matched.push(ConflictDriverInfo {
             name: spec.name.to_string(),
-            label: spec.label.to_string(),
-            side_effect: spec.side_effect.to_string(),
+            label,
+            side_effect,
             running: true,
             start_type,
             backup_start,
@@ -758,9 +795,9 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
         return (
             LaunchCheckItem {
                 id: "conflict_drivers".into(),
-                title: "高嫌疑冲突内核驱动".into(),
+                title: crate::i18n::t("launch.diag.conflict.title"),
                 status: LaunchCheckStatus::Ok,
-                detail: "未检测到已知高嫌疑冲突驱动".into(),
+                detail: crate::i18n::t("launch.diag.conflict.ok"),
                 hint: None,
             },
             matched,
@@ -770,12 +807,16 @@ fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
     (
         LaunchCheckItem {
             id: "conflict_drivers".into(),
-            title: "高嫌疑冲突内核驱动".into(),
+            title: crate::i18n::t("launch.diag.conflict.title"),
             status: LaunchCheckStatus::Warn,
-            detail: format!("正在运行 {} 个：{}", matched.len(), labels.join("、")),
-            hint: Some(
-                "若遇到 0xE0191020，可在下方逐项或一键备份并禁用冲突驱动（可随时一键恢复）；也可先退出对应软件并重启电脑。".into(),
+            detail: crate::i18n::tf(
+                "launch.diag.conflict.found",
+                &[
+                    matched.len().to_string(),
+                    labels.join(&crate::i18n::t("launch.diag.listSep")),
+                ],
             ),
+            hint: Some(crate::i18n::t("launch.diag.conflict.foundHint")),
         },
         matched,
     )
@@ -799,7 +840,12 @@ fn match_conflict_drivers(sc_output: &str) -> Vec<String> {
     CONFLICT_DRIVERS
         .iter()
         .filter(|spec| active.iter().any(|a| a == &spec.name.to_ascii_lowercase()))
-        .map(|spec| format!("{}（{}）", spec.name, spec.label))
+        .map(|spec| {
+            crate::i18n::tf(
+                "launch.diag.driver.nameLabel",
+                &[spec.name.to_string(), spec.label()],
+            )
+        })
         .collect()
 }
 
@@ -817,21 +863,21 @@ fn check_hvci() -> LaunchCheckItem {
         .ok()
         .and_then(|k| k.get_value("VulnerableDriverBlocklistEnable").ok());
 
-    let hvci_s = match hvci {
-        Some(1) => "开启",
-        Some(0) => "关闭",
-        _ => "未设置",
-    };
-    let vul_s = match vul {
-        Some(1) => "开启",
-        Some(0) => "关闭",
-        _ => "未设置",
-    };
+    let hvci_s = crate::i18n::t(match hvci {
+        Some(1) => "launch.diag.hvci.on",
+        Some(0) => "launch.diag.hvci.off",
+        _ => "launch.diag.hvci.unset",
+    });
+    let vul_s = crate::i18n::t(match vul {
+        Some(1) => "launch.diag.hvci.on",
+        Some(0) => "launch.diag.hvci.off",
+        _ => "launch.diag.hvci.unset",
+    });
     LaunchCheckItem {
         id: "hvci".into(),
-        title: "内存完整性 (HVCI)".into(),
+        title: crate::i18n::t("launch.diag.hvci.title"),
         status: LaunchCheckStatus::Info,
-        detail: format!("内存完整性：{hvci_s} | 易受攻击驱动阻止列表：{vul_s}"),
+        detail: crate::i18n::tf("launch.diag.hvci.detail", &[hvci_s, vul_s]),
         hint: None,
     }
 }
@@ -840,18 +886,18 @@ fn check_glyph_cfg(glyph_root: Option<&Path>) -> LaunchCheckItem {
     let Some(cfg_path) = glyph_root.map(|r| r.join("GlyphClient.cfg")) else {
         return LaunchCheckItem {
             id: "glyph_cfg".into(),
-            title: "Glyph 配置与 Steam".into(),
+            title: crate::i18n::t("launch.diag.glyphCfg.title"),
             status: LaunchCheckStatus::Info,
-            detail: "未找到 Glyph 目录，跳过配置读取".into(),
+            detail: crate::i18n::t("launch.diag.glyphCfg.noDir"),
             hint: None,
         };
     };
     let Ok(content) = std::fs::read_to_string(&cfg_path) else {
         return LaunchCheckItem {
             id: "glyph_cfg".into(),
-            title: "Glyph 配置与 Steam".into(),
+            title: crate::i18n::t("launch.diag.glyphCfg.title"),
             status: LaunchCheckStatus::Info,
-            detail: "未找到 GlyphClient.cfg".into(),
+            detail: crate::i18n::t("launch.diag.glyphCfg.noCfg"),
             hint: None,
         };
     };
@@ -863,19 +909,26 @@ fn check_glyph_cfg(glyph_root: Option<&Path>) -> LaunchCheckItem {
     if use_steam == "1" && !steam_running {
         return LaunchCheckItem {
             id: "glyph_cfg".into(),
-            title: "Glyph 配置与 Steam".into(),
+            title: crate::i18n::t("launch.diag.glyphCfg.title"),
             status: LaunchCheckStatus::Warn,
-            detail: "UseSteam=1，但 Steam 未在运行".into(),
-            hint: Some("若用 Steam 登录请先启动 Steam；若用邮箱登录可改为 UseSteam=0。".into()),
+            detail: crate::i18n::t("launch.diag.glyphCfg.steamNotRunning"),
+            hint: Some(crate::i18n::t("launch.diag.glyphCfg.steamNotRunningHint")),
         };
     }
     LaunchCheckItem {
         id: "glyph_cfg".into(),
-        title: "Glyph 配置与 Steam".into(),
+        title: crate::i18n::t("launch.diag.glyphCfg.title"),
         status: LaunchCheckStatus::Ok,
-        detail: format!(
-            "UseSteam={use_steam} | Steam 运行中：{}",
-            if steam_running { "是" } else { "否" }
+        detail: crate::i18n::tf(
+            "launch.diag.glyphCfg.ok",
+            &[
+                use_steam.to_string(),
+                crate::i18n::t(if steam_running {
+                    "launch.diag.yes"
+                } else {
+                    "launch.diag.no"
+                }),
+            ],
         ),
         hint: None,
     }
@@ -892,21 +945,24 @@ fn check_xigncode_log(game_dir: &str) -> LaunchCheckItem {
             let modified = meta
                 .modified()
                 .map(fmt_system_time)
-                .unwrap_or_else(|_| "未知".into());
+                .unwrap_or_else(|_| crate::i18n::t("launch.diag.unknown"));
             LaunchCheckItem {
                 id: "xigncode_log".into(),
-                title: "XIGNCODE3 日志".into(),
+                title: crate::i18n::t("launch.diag.xigncodeLog.title"),
                 status: LaunchCheckStatus::Ok,
-                detail: format!("最后写入：{modified}（{} 字节）", meta.len()),
+                detail: crate::i18n::tf(
+                    "launch.diag.xigncodeLog.lastWrite",
+                    &[modified, meta.len().to_string()],
+                ),
                 hint: None,
             }
         }
         Err(_) => LaunchCheckItem {
             id: "xigncode_log".into(),
-            title: "XIGNCODE3 日志".into(),
+            title: crate::i18n::t("launch.diag.xigncodeLog.title"),
             status: LaunchCheckStatus::Warn,
-            detail: "未找到 XIGNCODE\\Client\\1__live\\xigncode.log".into(),
-            hint: Some("若反复点启动仍不生成此文件，说明反作弊在写日志前就已退出。".into()),
+            detail: crate::i18n::t("launch.diag.xigncodeLog.notFound"),
+            hint: Some(crate::i18n::t("launch.diag.xigncodeLog.notFoundHint")),
         },
     }
 }
@@ -915,9 +971,9 @@ fn check_glyph_log(glyph_root: Option<&Path>) -> LaunchCheckItem {
     let Some(logs_dir) = glyph_root.map(|r| r.join("Logs")) else {
         return LaunchCheckItem {
             id: "glyph_log".into(),
-            title: "近期 Glyph 启动记录".into(),
+            title: crate::i18n::t("launch.diag.glyphLog.title"),
             status: LaunchCheckStatus::Info,
-            detail: "未找到 Glyph Logs 目录".into(),
+            detail: crate::i18n::t("launch.diag.glyphLog.noDir"),
             hint: None,
         };
     };
@@ -934,9 +990,9 @@ fn check_glyph_log(glyph_root: Option<&Path>) -> LaunchCheckItem {
     let Some(entry) = latest else {
         return LaunchCheckItem {
             id: "glyph_log".into(),
-            title: "近期 Glyph 启动记录".into(),
+            title: crate::i18n::t("launch.diag.glyphLog.title"),
             status: LaunchCheckStatus::Info,
-            detail: "Logs 目录下暂无 GlyphClient.*.log".into(),
+            detail: crate::i18n::t("launch.diag.glyphLog.noFiles"),
             hint: None,
         };
     };
@@ -950,16 +1006,19 @@ fn check_glyph_log(glyph_root: Option<&Path>) -> LaunchCheckItem {
     match last_launch {
         Some(line) => LaunchCheckItem {
             id: "glyph_log".into(),
-            title: "近期 Glyph 启动记录".into(),
+            title: crate::i18n::t("launch.diag.glyphLog.title"),
             status: LaunchCheckStatus::Ok,
             detail: format!("{} | {line}", entry.file_name().to_string_lossy()),
-            hint: Some("提示：日志中常见的 win32.exe 权限报错为历史残留，不影响 x64 启动。".into()),
+            hint: Some(crate::i18n::t("launch.diag.glyphLog.okHint")),
         },
         None => LaunchCheckItem {
             id: "glyph_log".into(),
-            title: "近期 Glyph 启动记录".into(),
+            title: crate::i18n::t("launch.diag.glyphLog.title"),
             status: LaunchCheckStatus::Info,
-            detail: format!("{} 中暂无 launch game 记录", entry.file_name().to_string_lossy()),
+            detail: crate::i18n::tf(
+                "launch.diag.glyphLog.noLaunch",
+                &[entry.file_name().to_string_lossy().to_string()],
+            ),
             hint: None,
         },
     }

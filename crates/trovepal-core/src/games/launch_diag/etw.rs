@@ -28,22 +28,31 @@ pub struct EtwCaptureResult {
 impl EtwCaptureResult {
     pub fn to_report_text(&self) -> String {
         let mut out = String::with_capacity(2048);
-        out.push_str(&format!(
-            "=== TrovePal 启动过程抓拍 ({}, {}s) ===\n",
-            self.captured_at, self.duration_secs
+        out.push_str(&crate::i18n::tf(
+            "launch.diag.etw.reportHeader",
+            &[self.captured_at.clone(), self.duration_secs.to_string()],
         ));
         if !self.stop_reason.is_empty() {
-            out.push_str(&format!("结束原因: {}\n", self.stop_reason));
+            out.push_str(&crate::i18n::tf(
+                "launch.diag.etw.stopReason",
+                std::slice::from_ref(&self.stop_reason),
+            ));
         }
         if !self.conclusion.is_empty() {
-            out.push_str(&format!("结论: {}\n", self.conclusion));
+            out.push_str(&crate::i18n::tf(
+                "launch.diag.etw.conclusionLine",
+                std::slice::from_ref(&self.conclusion),
+            ));
         }
-        out.push_str(&format!(
-            "总事件: {} | 命中反作弊/游戏相关: {}\n",
-            self.total_events, self.matched_events
+        out.push_str(&crate::i18n::tf(
+            "launch.diag.etw.eventCounts",
+            &[self.total_events.to_string(), self.matched_events.to_string()],
         ));
         if let Some(err) = self.error.as_deref() {
-            out.push_str(&format!("错误: {err}\n"));
+            out.push_str(&crate::i18n::tf(
+                "launch.diag.etw.errorLine",
+                &[err.to_string()],
+            ));
         }
         out.push('\n');
         for line in &self.lines {
@@ -73,28 +82,55 @@ impl Drop for EtwSessionGuard {
     }
 }
 
-/// 解析提权 ETW helper 命令行参数：`--etw-helper <max_secs> <out_json_path> [stop_flag_path]`。
-pub fn parse_etw_helper_args() -> Option<(u64, PathBuf, Option<PathBuf>)> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if (args.len() == 3 || args.len() == 4) && args[0] == "--etw-helper" {
-        let secs = args[1].parse::<u64>().ok()?.clamp(5, 180);
-        let out = PathBuf::from(&args[2]);
-        let stop = args.get(3).map(PathBuf::from);
-        return Some((secs, out, stop));
-    }
-    None
+/// 提权 ETW helper 命令行参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EtwHelperArgs {
+    pub secs: u64,
+    pub out: PathBuf,
+    pub stop: Option<PathBuf>,
+    pub lang: String,
 }
 
-/// 提权 ETW helper 入口：抓拍完成后把 JSON 写入 `out_path` 并直接退出，不拉起 GUI。
+/// 解析提权 ETW helper 命令行参数：`--etw-helper <max_secs> <out_json_path> [stop_flag_path] [--lang <code>]`。
+pub fn parse_etw_helper_args() -> Option<EtwHelperArgs> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() < 3 || args[0] != "--etw-helper" {
+        return None;
+    }
+    let secs = args[1].parse::<u64>().ok()?.clamp(5, 180);
+    let out = PathBuf::from(&args[2]);
+    let mut stop = None;
+    let mut lang = crate::i18n::BASE_LANG.to_string();
+    let mut idx = 3;
+    if idx < args.len() && args[idx] != "--lang" {
+        stop = Some(PathBuf::from(&args[idx]));
+        idx += 1;
+    }
+    if idx < args.len() {
+        if args[idx] != "--lang" || idx + 2 != args.len() {
+            return None;
+        }
+        lang = args[idx + 1].clone();
+    }
+    Some(EtwHelperArgs {
+        secs,
+        out,
+        stop,
+        lang,
+    })
+}
+
+/// 提权 ETW helper 入口：抓拍完成后把 JSON 写入 `args.out` 并直接退出，不拉起 GUI。
 #[cfg(windows)]
-pub fn run_etw_helper(max_secs: u64, out_path: &Path, stop_flag: Option<&Path>) -> ! {
-    let res = capture_xigncode_etw_local(max_secs, stop_flag);
+pub fn run_etw_helper(args: &EtwHelperArgs) -> ! {
+    crate::i18n::set_language(&args.lang);
+    let res = capture_xigncode_etw_local(args.secs, args.stop.as_deref());
     let ok = match serde_json::to_string(&res) {
         Ok(json) => {
-            if let Some(parent) = out_path.parent() {
+            if let Some(parent) = args.out.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            std::fs::write(out_path, json).is_ok()
+            std::fs::write(&args.out, json).is_ok()
         }
         Err(_) => false,
     };
@@ -102,7 +138,7 @@ pub fn run_etw_helper(max_secs: u64, out_path: &Path, stop_flag: Option<&Path>) 
 }
 
 #[cfg(not(windows))]
-pub fn run_etw_helper(_max_secs: u64, _out_path: &Path, _stop_flag: Option<&Path>) -> ! {
+pub fn run_etw_helper(_args: &EtwHelperArgs) -> ! {
     std::process::exit(1);
 }
 
@@ -123,12 +159,12 @@ pub fn capture_xigncode_etw(max_secs: u64, stop_flag: Option<&Path>) -> EtwCaptu
         return EtwCaptureResult {
             captured_at,
             duration_secs: 0,
-            stop_reason: "未能启动".into(),
+            stop_reason: crate::i18n::t("launch.diag.etw.reasonFailedToStart"),
             conclusion: String::new(),
             status: CaptureStatus::Uncertain,
             total_events: 0,
             matched_events: 0,
-            error: Some("无法定位当前程序路径以拉起提权抓拍 helper。".into()),
+            error: Some(crate::i18n::t("launch.diag.etw.errLocateExe")),
             lines: Vec::new(),
         };
     };
@@ -139,14 +175,21 @@ pub fn capture_xigncode_etw(max_secs: u64, stop_flag: Option<&Path>) -> EtwCaptu
         chrono::Local::now().timestamp_millis()
     ));
     let _ = std::fs::remove_file(&out_path);
+    let lang = crate::i18n::current();
     let params = match stop_flag {
         Some(sf) => format!(
-            "--etw-helper {} \"{}\" \"{}\"",
+            "--etw-helper {} \"{}\" \"{}\" --lang \"{}\"",
             secs,
             out_path.display(),
-            sf.display()
+            sf.display(),
+            lang
         ),
-        None => format!("--etw-helper {} \"{}\"", secs, out_path.display()),
+        None => format!(
+            "--etw-helper {} \"{}\" --lang \"{}\"",
+            secs,
+            out_path.display(),
+            lang
+        ),
     };
 
     match crate::native::runas_wait(&exe, &params) {
@@ -157,12 +200,12 @@ pub fn capture_xigncode_etw(max_secs: u64, stop_flag: Option<&Path>) -> EtwCaptu
                 .unwrap_or_else(|| EtwCaptureResult {
                     captured_at,
                     duration_secs: 0,
-                    stop_reason: "helper 异常退出".into(),
+                    stop_reason: crate::i18n::t("launch.diag.etw.reasonHelperAbnormal"),
                     conclusion: String::new(),
                     status: CaptureStatus::Uncertain,
                     total_events: 0,
                     matched_events: 0,
-                    error: Some("提权抓拍 helper 未返回有效结果。".into()),
+                    error: Some(crate::i18n::t("launch.diag.etw.errHelperInvalid")),
                     lines: Vec::new(),
                 });
             let _ = std::fs::remove_file(&out_path);
@@ -173,12 +216,12 @@ pub fn capture_xigncode_etw(max_secs: u64, stop_flag: Option<&Path>) -> EtwCaptu
             EtwCaptureResult {
                 captured_at,
                 duration_secs: 0,
-                stop_reason: "已取消".into(),
+                stop_reason: crate::i18n::t("launch.diag.etw.reasonCancelled"),
                 conclusion: String::new(),
                 status: CaptureStatus::Uncertain,
                 total_events: 0,
                 matched_events: 0,
-                error: Some("已取消管理员授权，未启动 ETW 抓拍。".into()),
+                error: Some(crate::i18n::t("launch.diag.etw.errCancelled")),
                 lines: Vec::new(),
             }
         }
@@ -187,12 +230,15 @@ pub fn capture_xigncode_etw(max_secs: u64, stop_flag: Option<&Path>) -> EtwCaptu
             EtwCaptureResult {
                 captured_at,
                 duration_secs: 0,
-                stop_reason: "启动失败".into(),
+                stop_reason: crate::i18n::t("launch.diag.etw.reasonStartFailed"),
                 conclusion: String::new(),
                 status: CaptureStatus::Uncertain,
                 total_events: 0,
                 matched_events: 0,
-                error: Some(format!("拉起提权抓拍 helper 失败：{msg}")),
+                error: Some(crate::i18n::tf(
+                    "launch.diag.etw.errLaunchHelper",
+                    &[msg],
+                )),
                 lines: Vec::new(),
             }
         }
@@ -209,12 +255,12 @@ fn capture_xigncode_etw_local(max_secs: u64, stop_flag: Option<&Path>) -> EtwCap
         return EtwCaptureResult {
             captured_at,
             duration_secs: 0,
-            stop_reason: "权限不足".into(),
+            stop_reason: crate::i18n::t("launch.diag.etw.reasonNoAdmin"),
             conclusion: String::new(),
             status: CaptureStatus::Uncertain,
             total_events: 0,
             matched_events: 0,
-            error: Some("需要管理员权限才能开启 ETW 会话，请以管理员身份运行本工具后重试。".into()),
+            error: Some(crate::i18n::t("launch.diag.etw.errNoAdmin")),
             lines: Vec::new(),
         };
     }
@@ -226,12 +272,15 @@ fn capture_xigncode_etw_local(max_secs: u64, stop_flag: Option<&Path>) -> EtwCap
         return EtwCaptureResult {
             captured_at,
             duration_secs: 0,
-            stop_reason: "启动失败".into(),
+            stop_reason: crate::i18n::t("launch.diag.etw.reasonStartFailed"),
             conclusion: String::new(),
             status: CaptureStatus::Uncertain,
             total_events: 0,
             matched_events: 0,
-            error: Some(format!("无法创建抓拍目录：{e}")),
+            error: Some(crate::i18n::tf(
+                "launch.diag.etw.errCreateDir",
+                &[e.to_string()],
+            )),
             lines: Vec::new(),
         };
     }
@@ -268,12 +317,15 @@ fn capture_xigncode_etw_local(max_secs: u64, stop_flag: Option<&Path>) -> EtwCap
             return EtwCaptureResult {
                 captured_at,
                 duration_secs: 0,
-                stop_reason: "启动失败".into(),
+                stop_reason: crate::i18n::t("launch.diag.etw.reasonStartFailed"),
                 conclusion: String::new(),
                 status: CaptureStatus::Uncertain,
                 total_events: 0,
                 matched_events: 0,
-                error: Some(format!("启动 ETW 会话失败：{}", detail.trim())),
+                error: Some(crate::i18n::tf(
+                    "launch.diag.etw.errStartSession",
+                    &[detail.trim().to_string()],
+                )),
                 lines: Vec::new(),
             };
         }
@@ -282,12 +334,15 @@ fn capture_xigncode_etw_local(max_secs: u64, stop_flag: Option<&Path>) -> EtwCap
             return EtwCaptureResult {
                 captured_at,
                 duration_secs: 0,
-                stop_reason: "启动失败".into(),
+                stop_reason: crate::i18n::t("launch.diag.etw.reasonStartFailed"),
                 conclusion: String::new(),
                 status: CaptureStatus::Uncertain,
                 total_events: 0,
                 matched_events: 0,
-                error: Some(format!("调用 logman 失败：{e}")),
+                error: Some(crate::i18n::tf(
+                    "launch.diag.etw.errCallLogman",
+                    &[e.to_string()],
+                )),
                 lines: Vec::new(),
             };
         }
@@ -302,13 +357,13 @@ fn capture_xigncode_etw_local(max_secs: u64, stop_flag: Option<&Path>) -> EtwCap
     let stop_reason = loop {
         let quiet = window.poll();
         if stop_flag.is_some_and(Path::exists) {
-            break "已手动停止抓拍".into();
+            break crate::i18n::t("launch.diag.etw.reasonManualStop");
         }
         if quiet {
-            break "加载器和服务已结束，已继续观察 10 秒".into();
+            break crate::i18n::t("launch.diag.etw.reasonQuietStop");
         }
         if started.elapsed().as_secs() >= secs {
-            break format!("已达到抓拍上限（{secs}s）");
+            break crate::i18n::tf("launch.diag.etw.reasonMaxSecs", &[secs.to_string()]);
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     };
@@ -332,11 +387,13 @@ fn capture_xigncode_etw_local(max_secs: u64, stop_flag: Option<&Path>) -> EtwCap
     drop(guard);
     window.finish(&mut result, &etl_path, stopped);
     match query_xldr_7023_errors(started.elapsed().as_secs()) {
-        Some(codes) if !codes.is_empty() => result.lines.push(format!(
-            "[辅助信息] 近期服务日志 7023（未按 PID 关联）：{}",
-            format_code_counts(&codes)
+        Some(codes) if !codes.is_empty() => result.lines.push(crate::i18n::tf(
+            "launch.diag.etw.aux7023",
+            &[format_code_counts(&codes)],
         )),
-        None => result.lines.push("[辅助信息] 无法读取系统服务日志".into()),
+        None => result
+            .lines
+            .push(crate::i18n::t("launch.diag.etw.aux7023Fail")),
         _ => {}
     }
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -348,12 +405,12 @@ pub fn capture_xigncode_etw(max_secs: u64, _stop_flag: Option<&Path>) -> EtwCapt
     EtwCaptureResult {
         captured_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         duration_secs: max_secs,
-        stop_reason: "不支持的平台".into(),
+        stop_reason: crate::i18n::t("launch.diag.etw.reasonUnsupported"),
         conclusion: String::new(),
         status: CaptureStatus::Uncertain,
         total_events: 0,
         matched_events: 0,
-        error: Some("ETW 抓拍仅支持 Windows。".into()),
+        error: Some(crate::i18n::t("launch.diag.etw.errWindowsOnly")),
         lines: Vec::new(),
     }
 }
@@ -375,32 +432,38 @@ pub struct VerifyConclusionResult {
 impl VerifyConclusionResult {
     pub fn to_report_text(&self) -> String {
         let svc_text = if !self.service_log_available {
-            "读取失败".to_string()
+            crate::i18n::t("launch.diag.verify.readFail")
         } else if self.service_errors.is_empty() {
-            "无".to_string()
+            crate::i18n::t("launch.diag.verify.none")
         } else {
             format_code_counts(&self.service_errors)
         };
         let app_text = if !self.app_log_available {
-            "读取失败".to_string()
+            crate::i18n::t("launch.diag.verify.readFail")
         } else if self.app_crashes.is_empty() {
-            "无".to_string()
+            crate::i18n::t("launch.diag.verify.none")
         } else {
             self.app_crashes
                 .iter()
                 .take(3)
                 .cloned()
                 .collect::<Vec<_>>()
-                .join("；")
+                .join(&crate::i18n::t("launch.diag.semiSep"))
         };
-        format!(
-            "=== TrovePal 结论验证 ({}) ===\nTrove_x64.exe 直接启动: {}\nxldr_trove_gl.exe 存在: {}\n近 24h 服务 7023 报错: {}\n近 24h 应用崩溃 1000: {}\n验证结论: {}\n",
-            self.checked_at,
-            self.trove_exit_info,
-            if self.xldr_svc_exists { "是" } else { "否" },
-            svc_text,
-            app_text,
-            self.summary
+        crate::i18n::tf(
+            "launch.diag.verify.reportHeader",
+            &[
+                self.checked_at.clone(),
+                self.trove_exit_info.clone(),
+                crate::i18n::t(if self.xldr_svc_exists {
+                    "launch.diag.yes"
+                } else {
+                    "launch.diag.no"
+                }),
+                svc_text,
+                app_text,
+                self.summary.clone(),
+            ],
         )
     }
 }
@@ -424,15 +487,15 @@ pub fn verify_conclusion(game_dir: &str) -> VerifyConclusionResult {
         return VerifyConclusionResult {
             checked_at,
             trove_can_start: false,
-            trove_exit_info: "文件不存在".into(),
+            trove_exit_info: crate::i18n::t("launch.diag.verify.fileMissing"),
             xldr_svc_exists,
             service_log_available,
             app_log_available,
             service_errors,
             app_crashes,
-            summary: format!(
-                "未找到 {}，请先在 Steam/Glyph 校验游戏文件完整性。",
-                trove_exe.display()
+            summary: crate::i18n::tf(
+                "launch.diag.verify.fileMissingSummary",
+                &[trove_exe.display().to_string()],
             ),
         };
     }
@@ -449,9 +512,9 @@ pub fn verify_conclusion(game_dir: &str) -> VerifyConclusionResult {
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         let code = status.code().unwrap_or(-1);
-                        exited_info = Some(format!(
-                            "5 秒内退出（退出码 {code} / 0x{:08X}）",
-                            code as u32
+                        exited_info = Some(crate::i18n::tf(
+                            "launch.diag.verify.exitedWithin5s",
+                            &[code.to_string(), format!("{:08X}", code as u32)],
                         ));
                         break;
                     }
@@ -464,35 +527,44 @@ pub fn verify_conclusion(game_dir: &str) -> VerifyConclusionResult {
                         std::thread::sleep(std::time::Duration::from_millis(200));
                     }
                     Err(e) => {
-                        exited_info = Some(format!("等待状态失败：{e}"));
+                        exited_info = Some(crate::i18n::tf(
+                            "launch.diag.verify.waitFail",
+                            &[e.to_string()],
+                        ));
                         break;
                     }
                 }
             }
             match exited_info {
                 Some(info) => (false, info),
-                None => (true, "成功存活超过 5 秒（已自动关闭测试进程）".into()),
+                None => (true, crate::i18n::t("launch.diag.verify.survived5s")),
             }
         }
-        Err(e) => (false, format!("启动失败：{e}")),
+        Err(e) => (
+            false,
+            crate::i18n::tf("launch.diag.verify.spawnFail", &[e.to_string()]),
+        ),
     };
 
     let summary = if trove_can_start && !service_errors.is_empty() {
-        format!(
-            "直接测试中游戏存活 5 秒。近 24 小时系统日志出现 {} 次 xldr_trove_gl 服务报错（{}）。需对照本轮时间，不能据此确定原因。",
-            service_errors.len(),
-            format_code_counts(&service_errors)
+        crate::i18n::tf(
+            "launch.diag.verify.summarySurvivedWithErrors",
+            &[
+                service_errors.len().to_string(),
+                format_code_counts(&service_errors),
+            ],
         )
     } else if trove_can_start {
-        "直接测试中游戏存活 5 秒，未验证 Glyph 启动流程。若仍无法从 Glyph 进入，建议在 Steam/Glyph 校验完整性后重试。".into()
+        crate::i18n::t("launch.diag.verify.summarySurvived")
     } else if !app_crashes.is_empty() {
-        format!(
-            "直接启动 Trove_x64.exe 失败（{trove_exit_info}），且捕获到应用崩溃：{}。",
-            app_crashes[0]
+        crate::i18n::tf(
+            "launch.diag.verify.summaryFailedWithCrash",
+            &[trove_exit_info.clone(), app_crashes[0].clone()],
         )
     } else {
-        format!(
-            "直接启动 Trove_x64.exe 失败（{trove_exit_info}），问题可能涉及游戏本体、运行库或权限，建议校验游戏完整性并检查 Windows 应用程序崩溃日志。"
+        crate::i18n::tf(
+            "launch.diag.verify.summaryFailed",
+            std::slice::from_ref(&trove_exit_info),
         )
     };
 
@@ -514,12 +586,12 @@ pub fn verify_conclusion(_game_dir: &str) -> VerifyConclusionResult {
     VerifyConclusionResult {
         checked_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         trove_can_start: false,
-        trove_exit_info: "不支持的平台".into(),
+        trove_exit_info: crate::i18n::t("launch.diag.etw.reasonUnsupported"),
         xldr_svc_exists: false,
         service_log_available: false,
         app_log_available: false,
         service_errors: Vec::new(),
         app_crashes: Vec::new(),
-        summary: "验证功能仅支持 Windows。".into(),
+        summary: crate::i18n::t("launch.diag.verify.windowsOnly"),
     }
 }

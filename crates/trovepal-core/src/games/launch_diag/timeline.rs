@@ -51,7 +51,10 @@ impl Event {
 }
 
 fn code(value: Option<u32>) -> String {
-    value.map_or_else(|| "未知".into(), |v| format!("0x{v:08X} ({v})"))
+    value.map_or_else(
+        || crate::i18n::t("launch.diag.unknown"),
+        |v| format!("0x{v:08X} ({v})"),
+    )
 }
 
 fn number(value: Option<u32>) -> String {
@@ -98,10 +101,12 @@ impl Window {
         for p in &current {
             if !self.last.iter().any(|old| old.pid == p.pid) {
                 self.observed.push((p.pid, true));
-                self.changes.push(format!(
-                    "[{}] 快照出现 {}",
-                    chrono::Local::now().format("%T%.3f"),
-                    describe(p)
+                self.changes.push(crate::i18n::tf(
+                    "launch.diag.timeline.snapAppear",
+                    &[
+                        chrono::Local::now().format("%T%.3f").to_string(),
+                        describe(p),
+                    ],
                 ));
             }
             if self.initial.iter().any(|old| old.pid == p.pid) {
@@ -115,10 +120,12 @@ impl Window {
         for p in &self.last {
             if !current.iter().any(|new| new.pid == p.pid) {
                 self.observed.push((p.pid, false));
-                self.changes.push(format!(
-                    "[{}] 快照消失 {} 退出码未知",
-                    chrono::Local::now().format("%T%.3f"),
-                    describe(p)
+                self.changes.push(crate::i18n::tf(
+                    "launch.diag.timeline.snapDisappear",
+                    &[
+                        chrono::Local::now().format("%T%.3f").to_string(),
+                        describe(p),
+                    ],
                 ));
             }
         }
@@ -133,12 +140,15 @@ impl Window {
 
     pub fn finish(self, result: &mut EtwCaptureResult, path: &Path, stopped: bool) {
         for p in &self.initial {
-            result.lines.push(format!("[抓拍前] {}", describe(p)));
+            result.lines.push(crate::i18n::tf(
+                "launch.diag.timeline.beforeCapture",
+                &[describe(p)],
+            ));
         }
         let trace = if stopped {
             read_trace(path, NAMES)
         } else {
-            Err("ETW 会话未正常结束".into())
+            Err(crate::i18n::t("launch.diag.timeline.etwNotStopped"))
         };
         match trace {
             Ok(mut trace) => {
@@ -165,15 +175,22 @@ impl Window {
                         result.error = Some(
                             other
                                 .err()
-                                .unwrap_or_else(|| "ETW 事件不完整，已附加快照供对照".into()),
+                                .unwrap_or_else(|| {
+                                    crate::i18n::t("launch.diag.timeline.etwIncomplete")
+                                }),
                         );
-                        result.lines.push("--- 补充快照（不计入事件数） ---".into());
+                        result
+                            .lines
+                            .push(crate::i18n::t("launch.diag.timeline.extraSnapshotHeader"));
                         result.lines.extend(self.changes);
                     }
                 }
             }
             Err(err) => {
-                result.error = Some(format!("{err}，仅展示快照，无法确定退出码。"));
+                result.error = Some(crate::i18n::tf(
+                    "launch.diag.timeline.snapshotOnlyErr",
+                    &[err],
+                ));
                 result.lines.extend(self.changes);
             }
         }
@@ -182,17 +199,21 @@ impl Window {
                 .iter()
                 .any(|n| p.exe_file.eq_ignore_ascii_case(n))
         }) {
-            result
-                .lines
-                .push(format!("[结束时仍在运行] {}", describe(p)));
+            result.lines.push(crate::i18n::tf(
+                "launch.diag.timeline.stillRunning",
+                &[describe(p)],
+            ));
         }
     }
 }
 
 fn read_trace(path: &Path, names: &[&str]) -> Result<Trace, String> {
     let output = path.with_extension("json");
-    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("缺少系统目录")?)
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let shell = PathBuf::from(
+        std::env::var_os("SystemRoot")
+            .ok_or_else(|| crate::i18n::t("launch.diag.timeline.noSystemRoot"))?,
+    )
+    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut child = std::process::Command::new(shell)
         .args([
             "-NoProfile",
@@ -205,24 +226,28 @@ fn read_trace(path: &Path, names: &[&str]) -> Result<Trace, String> {
         .env("TROVEPAL_TRACE_OUTPUT", &output)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("无法启动 ETL 解析器：{e}"))?;
+        .map_err(|e| crate::i18n::tf("launch.diag.timeline.etlSpawnFail", &[e.to_string()]))?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             if !status.success() {
-                return Err(format!("读取 ETL 失败（{status}）"));
+                return Err(crate::i18n::tf(
+                    "launch.diag.timeline.etlReadFail",
+                    &[status.to_string()],
+                ));
             }
             break;
         }
         if start.elapsed() > Duration::from_secs(25) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("解析 ETL 超时".into());
+            return Err(crate::i18n::t("launch.diag.timeline.etlTimeout"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     let bytes = std::fs::read(output).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("ETL 事件字段异常：{e}"))
+    serde_json::from_slice(&bytes)
+        .map_err(|e| crate::i18n::tf("launch.diag.timeline.etlParseFail", &[e.to_string()]))
 }
 
 fn analyze(
@@ -249,6 +274,7 @@ fn analyze(
         let parent = context
             .and_then(|s| s.parent)
             .or_else(|| prior.map(|p| p.parent));
+        let unknown = crate::i18n::t("launch.diag.unknown");
         let parent_name = events[..index]
             .iter()
             .rev()
@@ -260,14 +286,23 @@ fn analyze(
                     .find(|p| Some(p.pid) == parent)
                     .map(|p| p.exe_file.as_str())
             })
-            .unwrap_or("未知");
-        let action = if e.start { "启动" } else { "退出" };
+            .unwrap_or(&unknown);
+        let action = crate::i18n::t(if e.start {
+            "launch.diag.timeline.actionStart"
+        } else {
+            "launch.diag.timeline.actionExit"
+        });
         let exit = if e.start {
             String::new()
         } else {
             let duration = context
                 .and_then(|p| parse(p).ok())
-                .map(|start| format!(" 存活 {}ms", (t - start).num_milliseconds()))
+                .map(|start| {
+                    crate::i18n::tf(
+                        "launch.diag.timeline.aliveMs",
+                        &[(t - start).num_milliseconds().to_string()],
+                    )
+                })
                 .unwrap_or_default();
             format!(" ExitCode={}{}", code(e.code), duration)
         };
@@ -298,7 +333,7 @@ fn diagnose(events: &[Event], last: &[ProcInfo]) -> (CaptureStatus, String) {
     if games.len() > 1 || loaders.len() > 1 || services.len() > 1 {
         return (
             Uncertain,
-            "记录到多次启动，请按 PID 分别对照，建议每次只抓拍一次游玩。".into(),
+            crate::i18n::t("launch.diag.timeline.multiLaunch"),
         );
     }
     let exit = |p: &Event| events.iter().find(|e| !e.start && e.same_process(p));
@@ -311,26 +346,26 @@ fn diagnose(events: &[Event], last: &[ProcInfo]) -> (CaptureStatus, String) {
             };
             return (
                 status,
-                format!(
-                    "游戏进程已创建，随后在抓拍期间退出，退出码 {}。",
-                    code(end.code)
-                ),
+                crate::i18n::tf("launch.diag.timeline.gameExited", &[code(end.code)]),
             );
         }
     }
-    for (group, label) in [(&loaders, "加载器"), (&services, "反作弊服务")] {
+    for (group, role_key) in [
+        (&loaders, "launch.diag.timeline.roleLoader"),
+        (&services, "launch.diag.timeline.roleService"),
+    ] {
         if let Some(end) = group.first().and_then(|p| exit(p)) {
             if end.code.is_some_and(|c| c != 0) {
-                let game = if games.is_empty() {
-                    "未记录到游戏启动"
+                let game = crate::i18n::t(if games.is_empty() {
+                    "launch.diag.timeline.gameNotStarted"
                 } else {
-                    "已记录到游戏启动"
-                };
+                    "launch.diag.timeline.gameStarted"
+                });
                 return (
                     Abnormal,
-                    format!(
-                        "{label}非零退出，退出码 {}。{game}，请结合时间线排查。",
-                        code(end.code)
+                    crate::i18n::tf(
+                        "launch.diag.timeline.nonzeroExit",
+                        &[crate::i18n::t(role_key), code(end.code), game],
                     ),
                 );
             }
@@ -343,13 +378,13 @@ fn diagnose(events: &[Event], last: &[ProcInfo]) -> (CaptureStatus, String) {
         {
             return (
                 Uncertain,
-                "记录到游戏启动，但结束时未确认进程存活，缺少退出事件。".into(),
+                crate::i18n::t("launch.diag.timeline.gameMissingEnd"),
             );
         }
         if !loaders.first().is_some_and(|p| Some(p.pid) == game.parent) {
             return (
                 Uncertain,
-                "游戏正在运行，未确认其父进程为本轮加载器。".into(),
+                crate::i18n::t("launch.diag.timeline.gameParentUnknown"),
             );
         }
         if loaders
@@ -360,40 +395,27 @@ fn diagnose(events: &[Event], last: &[ProcInfo]) -> (CaptureStatus, String) {
         {
             return (
                 Uncertain,
-                "加载器已创建游戏，结束时游戏仍在运行，服务或加载器的启动和退出记录尚不完整。"
-                    .into(),
+                crate::i18n::t("launch.diag.timeline.incompleteRecords"),
             );
         }
-        return (
-            Running,
-            "游戏由加载器启动，抓拍结束时仍在运行。加载器与反作弊服务均以 0 退出。".into(),
-        );
+        return (Running, crate::i18n::t("launch.diag.timeline.runningOk"));
     }
     if let Some(loader) = loaders.first() {
         if let Some(end) = exit(loader) {
             return (
                 Uncertain,
-                format!(
-                    "加载器已退出（{}），未记录到游戏启动。仅凭服务退出无法确定原因。",
-                    code(end.code)
-                ),
+                crate::i18n::tf("launch.diag.timeline.loaderExitedNoGame", &[code(end.code)]),
             );
         }
-        return (
-            Uncertain,
-            "已记录加载器启动，未记录到加载器退出或游戏启动，请检查是否提前停止。".into(),
-        );
+        return (Uncertain, crate::i18n::t("launch.diag.timeline.loaderOnly"));
     }
     if !services.is_empty() {
         return (
             Uncertain,
-            "仅观察到反作弊服务启动，缺少本轮加载器和游戏启动记录。".into(),
+            crate::i18n::t("launch.diag.timeline.serviceOnly"),
         );
     }
-    (
-        Uncertain,
-        "未记录到新的加载器或游戏启动，请在点击游玩之前开始抓拍。".into(),
-    )
+    (Uncertain, crate::i18n::t("launch.diag.timeline.noLaunch"))
 }
 
 #[cfg(test)]
@@ -433,6 +455,7 @@ mod tests {
 
     #[test]
     fn service_exits_before_game_and_loader_exits_later() {
+        crate::i18n::set_language(crate::i18n::BASE_LANG);
         let mut events = normal();
         events.reverse();
         let mut lines = vec![];
@@ -457,6 +480,7 @@ mod tests {
 
     #[test]
     fn no_game_is_not_proof_of_service_failure() {
+        crate::i18n::set_language(crate::i18n::BASE_LANG);
         let mut events = normal();
         events.remove(3);
         assert_eq!(diagnose(&events, &[]).0, CaptureStatus::Uncertain);
@@ -471,6 +495,7 @@ mod tests {
 
     #[test]
     fn transient_game_and_pid_reuse() {
+        crate::i18n::set_language(crate::i18n::BASE_LANG);
         let mut events = normal();
         events.insert(4, event("08:31:05.752", GAME, 43240, 0, Some(0xc0000005)));
         let (status, msg) = diagnose(&events, &[]);

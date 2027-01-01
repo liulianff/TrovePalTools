@@ -25,15 +25,15 @@ pub fn canonical_conflict_driver(name: &str) -> Option<&'static ConflictDriverSp
 }
 
 /// 服务/驱动启动类型的可读标签。
-pub fn start_type_label(start: u32) -> &'static str {
-    match start {
-        0 => "引导(0)",
-        1 => "开机(1)",
-        2 => "自动(2)",
-        3 => "手动(3)",
-        4 => "禁用(4)",
-        _ => "未知",
-    }
+pub fn start_type_label(start: u32) -> String {
+    crate::i18n::t(match start {
+        0 => "launch.diag.driver.start.0",
+        1 => "launch.diag.driver.start.1",
+        2 => "launch.diag.driver.start.2",
+        3 => "launch.diag.driver.start.3",
+        4 => "launch.diag.driver.start.4",
+        _ => "launch.diag.driver.start.unknown",
+    })
 }
 
 /// 驱动备份目录（`%LOCALAPPDATA%\TrovePalTools\driver-backups`）。
@@ -74,15 +74,17 @@ pub fn load_backup_store(dir: &Path) -> DriverBackupStore {
 }
 
 pub fn save_backup_store(dir: &Path, store: &DriverBackupStore) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建驱动备份目录：{e}"))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| crate::i18n::tf("launch.diag.driver.errCreateBackupDir", &[e.to_string()]))?;
     let json = serde_json::to_string_pretty(store)
-        .map_err(|e| format!("序列化驱动备份清单失败：{e}"))?;
+        .map_err(|e| crate::i18n::tf("launch.diag.driver.errSerializeBackup", &[e.to_string()]))?;
     let dst = dir.join(BACKUP_FILE);
     let tmp = dir.join(format!("{BACKUP_FILE}.tmp"));
-    std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入驱动备份清单失败：{e}"))?;
+    std::fs::write(&tmp, json.as_bytes())
+        .map_err(|e| crate::i18n::tf("launch.diag.driver.errWriteBackup", &[e.to_string()]))?;
     std::fs::rename(&tmp, &dst).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("保存驱动备份清单失败：{e}")
+        crate::i18n::tf("launch.diag.driver.errSaveBackup", &[e.to_string()])
     })
 }
 
@@ -140,9 +142,10 @@ pub struct DriverHelperArgs {
     pub backup_dir: PathBuf,
     pub out_path: PathBuf,
     pub names: Vec<String>,
+    pub lang: String,
 }
 
-/// 从当前命令行解析 `--driver-helper <disable|restore> <backup_dir> <out_json_path> <csv_names_or_star>`。
+/// 从当前命令行解析 `--driver-helper <disable|restore> <backup_dir> <out_json_path> <csv_names_or_star> [lang]`。
 pub fn parse_driver_helper_args() -> Option<DriverHelperArgs> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     parse_driver_helper_args_from(&args)
@@ -150,7 +153,7 @@ pub fn parse_driver_helper_args() -> Option<DriverHelperArgs> {
 
 /// 纯函数：解析并严格校验白名单驱动 helper 参数。
 pub fn parse_driver_helper_args_from(args: &[String]) -> Option<DriverHelperArgs> {
-    if args.len() != 5 || args[0] != "--driver-helper" {
+    if (args.len() != 5 && args.len() != 6) || args[0] != "--driver-helper" {
         return None;
     }
     let action = match args[1].as_str() {
@@ -164,6 +167,11 @@ pub fn parse_driver_helper_args_from(args: &[String]) -> Option<DriverHelperArgs
     if raw_names.is_empty() {
         return None;
     }
+    let lang = args
+        .get(5)
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| crate::i18n::BASE_LANG.to_string());
 
     let names = match (action, raw_names) {
         (DriverHelperAction::Disable, "*") => return None,
@@ -186,11 +194,13 @@ pub fn parse_driver_helper_args_from(args: &[String]) -> Option<DriverHelperArgs
         backup_dir,
         out_path,
         names,
+        lang,
     })
 }
 
 /// 提权 helper 入口：执行白名单驱动停用/恢复并写入 JSON 后直接退出。
 pub fn run_driver_helper(args: &DriverHelperArgs) -> ! {
+    crate::i18n::set_language(&args.lang);
     let res = match args.action {
         DriverHelperAction::Disable => disable_conflict_drivers_local(&args.names, &args.backup_dir),
         DriverHelperAction::Restore => restore_conflict_drivers_local(&args.names, &args.backup_dir),
@@ -211,7 +221,10 @@ fn canonicalize_whitelist(names: &[String]) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for raw in names {
         let Some(spec) = canonical_conflict_driver(raw) else {
-            return Err(format!("驱动 {raw} 不在允许的白名单内，已拒绝操作"));
+            return Err(crate::i18n::tf(
+                "launch.diag.driver.errNotWhitelisted",
+                &[raw.to_string()],
+            ));
         };
         if !out.iter().any(|n| n.eq_ignore_ascii_case(spec.name)) {
             out.push(spec.name.to_string());
@@ -229,7 +242,7 @@ pub fn disable_conflict_drivers(names: &[String]) -> DriverOpResult {
                 action: "disable".into(),
                 ok: false,
                 needs_reboot: false,
-                error: Some("未指定需要停用的驱动".into()),
+                error: Some(crate::i18n::t("launch.diag.driver.errNoneSpecified")),
                 items: Vec::new(),
             };
         }
@@ -298,7 +311,7 @@ fn run_driver_helper_elevated(
             action: action_str.into(),
             ok: false,
             needs_reboot: false,
-            error: Some("无法定位当前程序路径以拉起提权 helper".into()),
+            error: Some(crate::i18n::t("launch.diag.driver.errLocateExe")),
             items: Vec::new(),
         };
     };
@@ -314,8 +327,9 @@ fn run_driver_helper_elevated(
     } else {
         names.join(",")
     };
+    let lang = crate::i18n::current();
     let params = format!(
-        "--driver-helper {action_str} \"{}\" \"{}\" \"{list_arg}\"",
+        "--driver-helper {action_str} \"{}\" \"{}\" \"{list_arg}\" \"{lang}\"",
         dir.display(),
         out_path.display()
     );
@@ -329,7 +343,7 @@ fn run_driver_helper_elevated(
                     action: action_str.into(),
                     ok: false,
                     needs_reboot: false,
-                    error: Some("提权驱动 helper 未返回有效结果".into()),
+                    error: Some(crate::i18n::t("launch.diag.driver.errHelperInvalid")),
                     items: Vec::new(),
                 });
             let _ = std::fs::remove_file(&out_path);
@@ -341,7 +355,7 @@ fn run_driver_helper_elevated(
                 action: action_str.into(),
                 ok: false,
                 needs_reboot: false,
-                error: Some("已取消管理员授权，未修改任何驱动".into()),
+                error: Some(crate::i18n::t("launch.diag.driver.errCancelled")),
                 items: Vec::new(),
             }
         }
@@ -351,7 +365,10 @@ fn run_driver_helper_elevated(
                 action: action_str.into(),
                 ok: false,
                 needs_reboot: false,
-                error: Some(format!("拉起提权驱动 helper 失败：{msg}")),
+                error: Some(crate::i18n::tf(
+                    "launch.diag.driver.errLaunchHelper",
+                    &[msg],
+                )),
                 items: Vec::new(),
             }
         }
@@ -372,7 +389,7 @@ fn run_driver_helper_elevated(
         .into(),
         ok: false,
         needs_reboot: false,
-        error: Some("驱动管理功能仅支持 Windows".into()),
+        error: Some(crate::i18n::t("launch.diag.driver.errWindowsOnly")),
         items: Vec::new(),
     }
 }
@@ -387,7 +404,7 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
             action: "disable".into(),
             ok: false,
             needs_reboot: false,
-            error: Some("需要管理员权限才能停用和禁用冲突驱动".into()),
+            error: Some(crate::i18n::t("launch.diag.driver.errNeedAdminDisable")),
             items: Vec::new(),
         };
     }
@@ -399,7 +416,7 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                 action: "disable".into(),
                 ok: false,
                 needs_reboot: false,
-                error: Some("未指定需要停用的驱动".into()),
+                error: Some(crate::i18n::t("launch.diag.driver.errNoneSpecified")),
                 items: Vec::new(),
             };
         }
@@ -419,7 +436,10 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
             action: "disable".into(),
             ok: false,
             needs_reboot: false,
-            error: Some(format!("无法创建驱动备份目录：{e}")),
+            error: Some(crate::i18n::tf(
+                "launch.diag.driver.errCreateBackupDir",
+                &[e.to_string()],
+            )),
             items: Vec::new(),
         };
     }
@@ -445,7 +465,7 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                     ok: false,
                     stopped: false,
                     needs_reboot: false,
-                    message: format!("无法打开驱动注册表项：{e}"),
+                    message: crate::i18n::tf("launch.diag.driver.errOpenReg", &[e.to_string()]),
                 });
                 continue;
             }
@@ -460,7 +480,7 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                     ok: false,
                     stopped: false,
                     needs_reboot: false,
-                    message: format!("读取原始 Start 启动类型失败：{e}"),
+                    message: crate::i18n::tf("launch.diag.driver.errReadStart", &[e.to_string()]),
                 });
                 continue;
             }
@@ -485,8 +505,8 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                 &mut store,
                 DriverBackupEntry {
                     name: spec.name.to_string(),
-                    label: spec.label.to_string(),
-                    side_effect: spec.side_effect.to_string(),
+                    label: spec.label(),
+                    side_effect: spec.side_effect(),
                     original_start: current_start,
                     disabled_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                     reg_backup,
@@ -500,7 +520,7 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                     ok: false,
                     stopped: false,
                     needs_reboot: false,
-                    message: format!("保存备份失败，已中止修改：{e}"),
+                    message: crate::i18n::tf("launch.diag.driver.errBackupAbort", &[e]),
                 });
                 continue;
             }
@@ -513,7 +533,10 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                 ok: false,
                 stopped: false,
                 needs_reboot: false,
-                message: format!("写入 Start=4（禁用）失败：{e}"),
+                message: crate::i18n::tf(
+                    "launch.diag.driver.errWriteDisabled",
+                    &[e.to_string()],
+                ),
             });
             continue;
         }
@@ -525,7 +548,7 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                 ok: false,
                 stopped: false,
                 needs_reboot: false,
-                message: "写入 Start=4 后读回校验失败".into(),
+                message: crate::i18n::t("launch.diag.driver.errVerifyDisabled"),
             });
             continue;
         }
@@ -551,11 +574,11 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
             ok: true,
             stopped,
             needs_reboot,
-            message: if stopped {
-                "已停止并禁用（无需重启，可直接验证启动）".into()
+            message: crate::i18n::t(if stopped {
+                "launch.diag.driver.msgDisabledImmediate"
             } else {
-                "已设为禁用（驱动不支持热停，重启电脑后生效）".into()
-            },
+                "launch.diag.driver.msgDisabledReboot"
+            }),
         });
     }
 
@@ -566,7 +589,7 @@ pub fn disable_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
         error: if all_ok {
             None
         } else {
-            Some("部分或全部驱动停用失败，请查看明细".into())
+            Some(crate::i18n::t("launch.diag.driver.errDisablePartial"))
         },
         items,
     }
@@ -582,7 +605,7 @@ pub fn restore_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
             action: "restore".into(),
             ok: false,
             needs_reboot: false,
-            error: Some("需要管理员权限才能恢复冲突驱动".into()),
+            error: Some(crate::i18n::t("launch.diag.driver.errNeedAdminRestore")),
             items: Vec::new(),
         };
     }
@@ -596,7 +619,7 @@ pub fn restore_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                 action: "restore".into(),
                 ok: false,
                 needs_reboot: false,
-                error: Some("存在不在白名单内的驱动名，已拒绝恢复".into()),
+                error: Some(crate::i18n::t("launch.diag.driver.errRestoreWhitelist")),
                 items: Vec::new(),
             };
         };
@@ -613,7 +636,7 @@ pub fn restore_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
             action: "restore".into(),
             ok: false,
             needs_reboot: false,
-            error: Some("未找到可恢复的驱动备份记录".into()),
+            error: Some(crate::i18n::t("launch.diag.driver.errNoBackup")),
             items: Vec::new(),
         };
     }
@@ -633,7 +656,7 @@ pub fn restore_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                     ok: false,
                     stopped: false,
                     needs_reboot: false,
-                    message: format!("无法打开驱动注册表项：{e}"),
+                    message: crate::i18n::tf("launch.diag.driver.errOpenReg", &[e.to_string()]),
                 });
                 continue;
             }
@@ -646,7 +669,10 @@ pub fn restore_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                 ok: false,
                 stopped: false,
                 needs_reboot: false,
-                message: format!("恢复启动类型失败：{e}"),
+                message: crate::i18n::tf(
+                    "launch.diag.driver.errRestoreWrite",
+                    &[e.to_string()],
+                ),
             });
             continue;
         }
@@ -658,7 +684,7 @@ pub fn restore_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
                 ok: false,
                 stopped: false,
                 needs_reboot: false,
-                message: "恢复启动类型后读回校验失败".into(),
+                message: crate::i18n::t("launch.diag.driver.errRestoreVerify"),
             });
             continue;
         }
@@ -670,9 +696,9 @@ pub fn restore_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
             ok: true,
             stopped: false,
             needs_reboot: true,
-            message: format!(
-                "已恢复启动类型为 {}（重启电脑后生效）",
-                start_type_label(entry.original_start)
+            message: crate::i18n::tf(
+                "launch.diag.driver.msgRestored",
+                &[start_type_label(entry.original_start)],
             ),
         });
     }
@@ -684,7 +710,7 @@ pub fn restore_conflict_drivers_local(names: &[String], dir: &Path) -> DriverOpR
         error: if all_ok {
             None
         } else {
-            Some("部分或全部驱动恢复失败，请查看明细".into())
+            Some(crate::i18n::t("launch.diag.driver.errRestorePartial"))
         },
         items,
     }
@@ -715,7 +741,7 @@ pub fn disable_conflict_drivers_local(_names: &[String], _dir: &Path) -> DriverO
         action: "disable".into(),
         ok: false,
         needs_reboot: false,
-        error: Some("驱动管理功能仅支持 Windows".into()),
+        error: Some(crate::i18n::t("launch.diag.driver.errWindowsOnly")),
         items: Vec::new(),
     }
 }
@@ -726,7 +752,7 @@ pub fn restore_conflict_drivers_local(_names: &[String], _dir: &Path) -> DriverO
         action: "restore".into(),
         ok: false,
         needs_reboot: false,
-        error: Some("驱动管理功能仅支持 Windows".into()),
+        error: Some(crate::i18n::t("launch.diag.driver.errWindowsOnly")),
         items: Vec::new(),
     }
 }
@@ -796,15 +822,17 @@ pub(super) fn load_or_init_sim_state(dir: &Path) -> SimDriverState {
 
 #[cfg(debug_assertions)]
 fn save_sim_state(dir: &Path, state: &SimDriverState) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建模拟驱动目录：{e}"))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| crate::i18n::tf("launch.diag.driver.simErrCreateDir", &[e.to_string()]))?;
     let json = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("序列化模拟驱动状态失败：{e}"))?;
+        .map_err(|e| crate::i18n::tf("launch.diag.driver.simErrSerialize", &[e.to_string()]))?;
     let dst = dir.join(SIM_STATE_FILE);
     let tmp = dir.join(format!("{SIM_STATE_FILE}.tmp"));
-    std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入模拟驱动状态失败：{e}"))?;
+    std::fs::write(&tmp, json.as_bytes())
+        .map_err(|e| crate::i18n::tf("launch.diag.driver.simErrWrite", &[e.to_string()]))?;
     std::fs::rename(&tmp, &dst).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("保存模拟驱动状态失败：{e}")
+        crate::i18n::tf("launch.diag.driver.simErrSave", &[e.to_string()])
     })
 }
 
@@ -817,7 +845,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
                 action: "disable".into(),
                 ok: false,
                 needs_reboot: false,
-                error: Some("未指定需要停用的驱动".into()),
+                error: Some(crate::i18n::t("launch.diag.driver.errNoneSpecified")),
                 items: Vec::new(),
             };
         }
@@ -837,7 +865,10 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
             action: "disable".into(),
             ok: false,
             needs_reboot: false,
-            error: Some(format!("无法创建模拟驱动备份目录：{e}")),
+            error: Some(crate::i18n::tf(
+                "launch.diag.driver.simErrCreateBackupDir",
+                &[e.to_string()],
+            )),
             items: Vec::new(),
         };
     }
@@ -862,7 +893,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
                 ok: false,
                 stopped: false,
                 needs_reboot: false,
-                message: "[模拟] 当前模拟状态中未找到该驱动".into(),
+                message: crate::i18n::t("launch.diag.driver.simMsgNotFound"),
             });
             continue;
         };
@@ -886,8 +917,8 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
                 &mut store,
                 DriverBackupEntry {
                     name: spec.name.to_string(),
-                    label: spec.label.to_string(),
-                    side_effect: spec.side_effect.to_string(),
+                    label: spec.label(),
+                    side_effect: spec.side_effect(),
                     original_start: current_start,
                     disabled_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                     reg_backup,
@@ -900,7 +931,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
                     ok: false,
                     stopped: false,
                     needs_reboot: false,
-                    message: format!("[模拟] 保存备份失败，已中止：{e}"),
+                    message: crate::i18n::tf("launch.diag.driver.simMsgBackupAbort", &[e]),
                 });
                 continue;
             }
@@ -913,7 +944,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
             ok: true,
             stopped: true,
             needs_reboot: false,
-            message: "[模拟] 已停止并禁用（无需重启，可直接验证启动）".into(),
+            message: crate::i18n::t("launch.diag.driver.simMsgDisabledImmediate"),
         });
     }
 
@@ -934,7 +965,7 @@ pub(super) fn sim_disable_drivers(names: &[String], dir: &Path) -> DriverOpResul
         error: if all_ok {
             None
         } else {
-            Some("[模拟] 部分或全部驱动停用失败".into())
+            Some(crate::i18n::t("launch.diag.driver.simErrDisablePartial"))
         },
         items,
     }
@@ -952,7 +983,7 @@ pub(super) fn sim_restore_drivers(names: &[String], dir: &Path) -> DriverOpResul
                 action: "restore".into(),
                 ok: false,
                 needs_reboot: false,
-                error: Some("存在不在白名单内的驱动名，已拒绝恢复".into()),
+                error: Some(crate::i18n::t("launch.diag.driver.errRestoreWhitelist")),
                 items: Vec::new(),
             };
         };
@@ -969,7 +1000,7 @@ pub(super) fn sim_restore_drivers(names: &[String], dir: &Path) -> DriverOpResul
             action: "restore".into(),
             ok: false,
             needs_reboot: false,
-            error: Some("未找到可恢复的驱动备份记录".into()),
+            error: Some(crate::i18n::t("launch.diag.driver.errNoBackup")),
             items: Vec::new(),
         };
     }
@@ -991,9 +1022,9 @@ pub(super) fn sim_restore_drivers(names: &[String], dir: &Path) -> DriverOpResul
             ok: true,
             stopped: false,
             needs_reboot: true,
-            message: format!(
-                "[模拟] 已恢复启动类型为 {}（重启电脑后生效）",
-                start_type_label(entry.original_start)
+            message: crate::i18n::tf(
+                "launch.diag.driver.simMsgRestored",
+                &[start_type_label(entry.original_start)],
             ),
         });
     }

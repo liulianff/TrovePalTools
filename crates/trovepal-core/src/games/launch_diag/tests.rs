@@ -2,6 +2,7 @@
 
     #[test]
     fn parses_dynamic_7023_error_codes() {
+        crate::i18n::set_language(crate::i18n::BASE_LANG);
         let sample = "\
 Event[0]:
   Event ID: 7023
@@ -29,6 +30,7 @@ Event[3]:
 
     #[test]
     fn parses_app_1000_crash_events() {
+        crate::i18n::set_language(crate::i18n::BASE_LANG);
         let sample = "\
 Event[0]:
   Event ID: 1000
@@ -50,6 +52,7 @@ Exception code: 0xc0000005
 
     #[test]
     fn matches_known_conflict_drivers_case_insensitive() {
+        crate::i18n::set_language(crate::i18n::BASE_LANG);
         let sc = "\
 SERVICE_NAME: ace-boot
         TYPE               : 1  KERNEL_DRIVER
@@ -66,6 +69,7 @@ SERVICE_NAME: SomeBenignDriver
 
     #[test]
     fn formats_report_text() {
+        crate::i18n::set_language(crate::i18n::BASE_LANG);
         let r = LaunchDiagReport {
             generated_at: "2026-12-27 17:50:00".into(),
             game_dir: r"D:\Game\Trove\Live".into(),
@@ -269,5 +273,50 @@ SERVICE_NAME: SomeBenignDriver
             LaunchCheckStatus::Warn,
             "unexpected warn on real host: {}",
             item.detail
+        );
+    }
+
+    #[test]
+    fn parses_driver_helper_args_with_lang() {
+        let s = |vals: &[&str]| vals.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let parsed = parse_driver_helper_args_from(&s(&[
+            "--driver-helper",
+            "disable",
+            r"C:\backups",
+            r"C:\out.json",
+            "ACE-BOOT",
+            "en",
+        ]))
+        .expect("valid 6-arg helper args");
+        assert_eq!(parsed.lang, "en");
+        assert_eq!(parsed.names, vec!["ACE-BOOT"]);
+
+        let legacy = parse_driver_helper_args_from(&s(&[
+            "--driver-helper",
+            "restore",
+            r"C:\backups",
+            r"C:\out.json",
+            "*",
+        ]))
+        .expect("valid 5-arg legacy helper args");
+        assert_eq!(legacy.lang, crate::i18n::BASE_LANG);
+    }
+
+    #[test]
+    fn launch_diag_en_locale_has_no_cjk() {
+        let raw = include_str!("../../../locales/en.json");
+        let map: std::collections::HashMap<String, String> =
+            serde_json::from_str(raw).expect("valid en.json");
+        let offenders: Vec<&str> = map
+            .iter()
+            .filter(|(k, v)| {
+                k.starts_with("launch.diag.")
+                    && v.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            })
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "en.json launch.diag.* keys contain CJK: {offenders:?}"
         );
     }
