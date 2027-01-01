@@ -485,6 +485,12 @@ pub struct AppShell {
     pub(crate) launch_verify_busy: bool,
     /// 最近一次验证结论结果
     pub(crate) launch_verify_result: Option<trovepal_core::launch_diag::VerifyConclusionResult>,
+    /// 冲突驱动停用/恢复在途
+    pub(crate) launch_driver_busy: bool,
+    /// 已备份（曾被 TrovePal 停用）的冲突驱动清单
+    pub(crate) launch_driver_backups: Vec<trovepal_core::launch_diag::DriverBackupEntry>,
+    /// 驱动禁用未能热停或恢复后需要重启电脑的持久提示
+    pub(crate) launch_driver_reboot_notice: Option<String>,
     /// 网站验证码反代：界面状态
     pub(crate) captcha_ui: CaptchaUi,
     /// 用户期望开启（UAC 等待期间保持“启动中”）
@@ -818,6 +824,9 @@ impl AppShell {
             launch_etw_ta: None,
             launch_verify_busy: false,
             launch_verify_result: None,
+            launch_driver_busy: false,
+            launch_driver_backups: trovepal_core::launch_diag::list_backed_up_drivers(),
+            launch_driver_reboot_notice: None,
             captcha_ui: CaptchaUi::Stopped,
             captcha_want_on: false,
             captcha_busy: false,
@@ -978,6 +987,10 @@ impl AppShell {
             });
             this.launch_etw_expanded = true;
             this.ensure_launch_etw_ta(window, cx);
+            this.launch_diag_report = Some(trovepal_core::launch_diag::run(
+                &this.service.game_dir().unwrap_or_default(),
+            ));
+            this.launch_driver_backups = trovepal_core::launch_diag::list_backed_up_drivers();
         }
 
         let new_t0 = std::time::Instant::now();

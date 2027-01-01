@@ -54,6 +54,7 @@ pub struct LaunchDiagReport {
     pub game_dir: String,
     pub glyph_root: Option<String>,
     pub items: Vec<LaunchCheckItem>,
+    pub conflict_drivers: Vec<ConflictDriverInfo>,
 }
 
 impl LaunchDiagReport {
@@ -91,18 +92,77 @@ impl LaunchDiagReport {
     }
 }
 
-/// 高嫌疑冲突内核驱动列表（名称大小写不敏感）。
-const CONFLICT_DRIVERS: &[(&str, &str)] = &[
-    ("ACE-BOOT", "腾讯 ACE 反作弊"),
-    ("RTCore64", "MSI Afterburner（微星小飞机）"),
-    ("MessageTransfer", "完美世界竞技平台"),
-    ("wxrjsqxyz", "加速器/网络驱动"),
-    ("kodriversys", "旧版 Win 7 DDK 驱动"),
-    ("mxnetfilter", "旧版 Win 7 DDK 过滤驱动"),
-    ("nftchopix", "旧版 Win 7 DDK 过滤驱动"),
-    ("tmnetfilter", "旧版 Win 7 DDK 过滤驱动"),
-    ("Ld9BoxSup", "雷电模拟器 9"),
-    ("RvNetMP60", "Radmin VPN 虚拟网卡"),
+/// 白名单高嫌疑冲突内核驱动定义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictDriverSpec {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub side_effect: &'static str,
+}
+
+/// 运行中的高嫌疑冲突驱动详情（供 UI 展示停用/恢复操作）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictDriverInfo {
+    pub name: String,
+    pub label: String,
+    pub side_effect: String,
+    pub running: bool,
+    pub start_type: Option<u32>,
+    pub backup_start: Option<u32>,
+}
+
+/// 高嫌疑冲突内核驱动列表（名称大小写不敏感；也是停用/恢复 helper 的严格白名单）。
+pub const CONFLICT_DRIVERS: &[ConflictDriverSpec] = &[
+    ConflictDriverSpec {
+        name: "ACE-BOOT",
+        label: "腾讯 ACE 反作弊",
+        side_effect: "禁用后依赖腾讯 ACE 的游戏可能无法通过反作弊初始化",
+    },
+    ConflictDriverSpec {
+        name: "RTCore64",
+        label: "MSI Afterburner（微星小飞机）",
+        side_effect: "禁用后微星小飞机硬件监控与超频驱动功能可能无法使用",
+    },
+    ConflictDriverSpec {
+        name: "MessageTransfer",
+        label: "完美世界竞技平台",
+        side_effect: "禁用后完美世界竞技平台将无法启动反作弊保护",
+    },
+    ConflictDriverSpec {
+        name: "wxrjsqxyz",
+        label: "加速器/网络驱动",
+        side_effect: "禁用后对应加速器网络转发功能可能受限",
+    },
+    ConflictDriverSpec {
+        name: "kodriversys",
+        label: "旧版 Win 7 DDK 驱动",
+        side_effect: "禁用后依赖该旧版内核驱动的软件可能功能受限",
+    },
+    ConflictDriverSpec {
+        name: "mxnetfilter",
+        label: "第三方 WFP 网络过滤驱动（NetFilter SDK）",
+        side_effect: "禁用后依赖 mxnetfilter 的网络过滤/加速软件功能可能受限",
+    },
+    ConflictDriverSpec {
+        name: "nftchopix",
+        label: "旧版 Win 7 DDK 过滤驱动",
+        side_effect: "禁用后依赖 nftchopix 的网络过滤/加速软件功能可能受限",
+    },
+    ConflictDriverSpec {
+        name: "tmnetfilter",
+        label: "旧版 Win 7 DDK 过滤驱动",
+        side_effect: "禁用后依赖 tmnetfilter 的网络过滤/加速软件功能可能受限",
+    },
+    ConflictDriverSpec {
+        name: "Ld9BoxSup",
+        label: "雷电模拟器 9",
+        side_effect: "禁用后雷电模拟器 9 可能无法正常启动",
+    },
+    ConflictDriverSpec {
+        name: "RvNetMP60",
+        label: "Radmin VPN 虚拟网卡",
+        side_effect: "禁用后 Radmin VPN 虚拟局域网连接将无法使用",
+    },
 ];
 
 /// 执行一次只读的启动与反作弊自检。
@@ -113,14 +173,18 @@ pub fn run(game_dir: &str) -> LaunchDiagReport {
 
     items.push(check_executables(game_dir, glyph_root.as_deref()));
     #[cfg(windows)]
-    {
+    let conflict_drivers = {
         items.push(check_runasadmin());
         items.push(check_xldr_service());
         items.push(check_xigncode_event_errors());
         items.push(check_app_crash_events());
-        items.push(check_conflict_drivers());
+        let (driver_item, found_drivers) = check_conflict_drivers();
+        items.push(driver_item);
         items.push(check_hvci());
-    }
+        found_drivers
+    };
+    #[cfg(not(windows))]
+    let conflict_drivers = Vec::new();
     items.push(check_glyph_cfg(glyph_root.as_deref()));
     items.push(check_xigncode_log(game_dir));
     items.push(check_glyph_log(glyph_root.as_deref()));
@@ -130,6 +194,7 @@ pub fn run(game_dir: &str) -> LaunchDiagReport {
         game_dir: game_dir.to_string(),
         glyph_root: glyph_root.map(|p| p.to_string_lossy().to_string()),
         items,
+        conflict_drivers,
     }
 }
 
@@ -395,7 +460,7 @@ fn query_xldr_7023_errors(window_secs: u64) -> Option<Vec<String>> {
         "*[System[Provider[@Name='Service Control Manager'] and EventID=7023 and TimeCreated[timediff(@SystemTime) <= {ms}]]]"
     );
     let Ok(out) = std::process::Command::new("wevtutil")
-        .args(["qe", "System", &format!("/q:{query}"), "/f:text", "/rd:true", "/c:25"])
+        .args(["qe", "System", &format!("/q:{query}"), "/f:xml", "/rd:true", "/c:25"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
@@ -429,8 +494,24 @@ fn query_app_crash_events(window_secs: u64) -> Option<Vec<String>> {
 }
 
 /// 动态提取 `Service Control Manager` Event ID 7023 中与 `xldr_trove_gl` 相关的错误码。
+///
+/// 优先支持 `/f:xml`（免疫多语言模板与编码差异），同时兼容 `/f:text` 输出。
 fn extract_xldr_7023_codes(text: &str) -> Vec<String> {
     let mut codes = Vec::new();
+    if text.contains("<Event") {
+        for block in text.split("<Event").skip(1) {
+            let lower = block.to_ascii_lowercase();
+            if !lower.contains("xigncode3 for trove_gl") && !lower.contains("xldr_trove_gl") {
+                continue;
+            }
+            let code = extract_xml_data_value(block, "param2")
+                .and_then(|v| extract_error_code(v))
+                .or_else(|| extract_error_code(block));
+            codes.push(code.unwrap_or_else(|| "未知错误码".to_string()));
+        }
+        return codes;
+    }
+
     for block in text.split("Event[") {
         let lower = block.to_ascii_lowercase();
         if !lower.contains("xigncode3 for trove_gl") && !lower.contains("xldr_trove_gl") {
@@ -443,6 +524,22 @@ fn extract_xldr_7023_codes(text: &str) -> Vec<String> {
         }
     }
     codes
+}
+
+fn extract_xml_data_value<'a>(block: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['\'', '"'] {
+        let marker = format!("Name={quote}{name}{quote}>");
+        if let Some(idx) = block.find(&marker) {
+            let rest = &block[idx + marker.len()..];
+            if let Some(end) = rest.find("</Data>") {
+                let val = rest[..end].trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_error_code(block: &str) -> Option<String> {
@@ -532,45 +629,160 @@ fn extract_kv_value(block: &str, labels: &[&str]) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn check_conflict_drivers() -> LaunchCheckItem {
+fn check_conflict_drivers() -> (LaunchCheckItem, Vec<ConflictDriverInfo>) {
+    #[cfg(debug_assertions)]
+    if drivers::sim_drivers_enabled() {
+        let dir = drivers::backup_dir();
+        let state = drivers::load_or_init_sim_state(&dir);
+        let backups = drivers::list_backed_up_drivers();
+        let mut matched = Vec::new();
+        let mut labels = Vec::new();
+        for spec in CONFLICT_DRIVERS {
+            let Some(sim) = state
+                .entries
+                .iter()
+                .find(|e| e.running && e.name.eq_ignore_ascii_case(spec.name))
+            else {
+                continue;
+            };
+            let backup_start = backups
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(spec.name))
+                .map(|b| b.original_start);
+            labels.push(format!("{}（{}）", spec.name, spec.label));
+            matched.push(ConflictDriverInfo {
+                name: spec.name.to_string(),
+                label: spec.label.to_string(),
+                side_effect: spec.side_effect.to_string(),
+                running: true,
+                start_type: Some(sim.start),
+                backup_start,
+            });
+        }
+        if matched.is_empty() {
+            return (
+                LaunchCheckItem {
+                    id: "conflict_drivers".into(),
+                    title: "高嫌疑冲突内核驱动".into(),
+                    status: LaunchCheckStatus::Ok,
+                    detail: "[模拟] 未检测到已知高嫌疑冲突驱动".into(),
+                    hint: None,
+                },
+                matched,
+            );
+        }
+        return (
+            LaunchCheckItem {
+                id: "conflict_drivers".into(),
+                title: "高嫌疑冲突内核驱动".into(),
+                status: LaunchCheckStatus::Warn,
+                detail: format!("[模拟] 正在运行 {} 个：{}", matched.len(), labels.join("、")),
+                hint: Some(
+                    "开发模拟模式：操作仅读写隔离目录的模拟文件，不会修改真实注册表或内核驱动。"
+                        .into(),
+                ),
+            },
+            matched,
+        );
+    }
+
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
     let output = std::process::Command::new("sc")
-        .args(["query", "type=", "driver", "state=", "active"])
+        .args(["query", "type=", "driver"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     let Ok(out) = output else {
-        return LaunchCheckItem {
-            id: "conflict_drivers".into(),
-            title: "高嫌疑冲突内核驱动".into(),
-            status: LaunchCheckStatus::Info,
-            detail: "无法枚举活动驱动（sc query 失败）".into(),
-            hint: None,
-        };
+        return (
+            LaunchCheckItem {
+                id: "conflict_drivers".into(),
+                title: "高嫌疑冲突内核驱动".into(),
+                status: LaunchCheckStatus::Warn,
+                detail: "无法枚举活动驱动（sc query 失败）".into(),
+                hint: None,
+            },
+            Vec::new(),
+        );
     };
 
+    if !out.status.success() {
+        return (
+            LaunchCheckItem {
+                id: "conflict_drivers".into(),
+                title: "高嫌疑冲突内核驱动".into(),
+                status: LaunchCheckStatus::Warn,
+                detail: format!(
+                    "无法枚举活动驱动（sc query 退出码 {}）",
+                    out.status.code().unwrap_or(-1)
+                ),
+                hint: None,
+            },
+            Vec::new(),
+        );
+    }
+
     let text = decode_cmd_output(&out.stdout);
-    let found = match_conflict_drivers(&text);
-    if found.is_empty() {
-        return LaunchCheckItem {
+    let active = parse_active_service_names(&text);
+    let backups = drivers::list_backed_up_drivers();
+    let mut matched = Vec::new();
+    let mut labels = Vec::new();
+
+    for spec in CONFLICT_DRIVERS {
+        if !active.iter().any(|a| a.eq_ignore_ascii_case(spec.name)) {
+            continue;
+        }
+        let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{}", spec.name);
+        let start_type = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(&subkey)
+            .ok()
+            .and_then(|k| k.get_value::<u32, _>("Start").ok());
+        let backup_start = backups
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(spec.name))
+            .map(|b| b.original_start);
+
+        labels.push(format!("{}（{}）", spec.name, spec.label));
+        matched.push(ConflictDriverInfo {
+            name: spec.name.to_string(),
+            label: spec.label.to_string(),
+            side_effect: spec.side_effect.to_string(),
+            running: true,
+            start_type,
+            backup_start,
+        });
+    }
+
+    if matched.is_empty() {
+        return (
+            LaunchCheckItem {
+                id: "conflict_drivers".into(),
+                title: "高嫌疑冲突内核驱动".into(),
+                status: LaunchCheckStatus::Ok,
+                detail: "未检测到已知高嫌疑冲突驱动".into(),
+                hint: None,
+            },
+            matched,
+        );
+    }
+
+    (
+        LaunchCheckItem {
             id: "conflict_drivers".into(),
             title: "高嫌疑冲突内核驱动".into(),
-            status: LaunchCheckStatus::Ok,
-            detail: "未检测到已知高嫌疑冲突驱动".into(),
-            hint: None,
-        };
-    }
-
-    LaunchCheckItem {
-        id: "conflict_drivers".into(),
-        title: "高嫌疑冲突内核驱动".into(),
-        status: LaunchCheckStatus::Warn,
-        detail: format!("正在运行 {} 个：{}", found.len(), found.join("、")),
-        hint: Some("若遇到 0xE0191020，请先退出对应软件或禁用自启并重启电脑（内核驱动只关软件不会卸载）。".into()),
-    }
+            status: LaunchCheckStatus::Warn,
+            detail: format!("正在运行 {} 个：{}", matched.len(), labels.join("、")),
+            hint: Some(
+                "若遇到 0xE0191020，可在下方逐项或一键备份并禁用冲突驱动（可随时一键恢复）；也可先退出对应软件并重启电脑。".into(),
+            ),
+        },
+        matched,
+    )
 }
 
-fn match_conflict_drivers(sc_output: &str) -> Vec<String> {
-    let active: Vec<String> = sc_output
+fn parse_active_service_names(sc_output: &str) -> Vec<String> {
+    sc_output
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
@@ -578,11 +790,16 @@ fn match_conflict_drivers(sc_output: &str) -> Vec<String> {
                 .strip_prefix("SERVICE_NAME:")
                 .map(|s| s.trim().to_ascii_lowercase())
         })
-        .collect();
+        .collect()
+}
+
+#[cfg(test)]
+fn match_conflict_drivers(sc_output: &str) -> Vec<String> {
+    let active = parse_active_service_names(sc_output);
     CONFLICT_DRIVERS
         .iter()
-        .filter(|(name, _)| active.iter().any(|a| a == &name.to_ascii_lowercase()))
-        .map(|(name, label)| format!("{name}（{label}）"))
+        .filter(|spec| active.iter().any(|a| a == &spec.name.to_ascii_lowercase()))
+        .map(|spec| format!("{}（{}）", spec.name, spec.label))
         .collect()
 }
 
@@ -773,6 +990,8 @@ fn decode_cmd_output(bytes: &[u8]) -> String {
 }
 
 
+mod drivers;
+pub use drivers::*;
 mod etw;
 pub use etw::*;
 #[cfg(windows)]

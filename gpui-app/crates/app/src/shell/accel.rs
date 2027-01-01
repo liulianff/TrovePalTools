@@ -101,11 +101,191 @@ impl AppShell {
                     crate::overlay::Tone::Success
                 };
                 this.launch_diag_report = Some(report);
+                this.launch_driver_backups = trovepal_core::launch_diag::list_backed_up_drivers();
                 this.push_toast(msg, tone, cx);
                 cx.notify();
             });
         });
         task.detach();
+    }
+
+    pub(crate) fn ask_disable_conflict_drivers(
+        &mut self,
+        names: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.launch_driver_busy || names.is_empty() {
+            return;
+        }
+        let details = names
+            .iter()
+            .filter_map(|n| trovepal_core::launch_diag::canonical_conflict_driver(n))
+            .map(|s| format!("• {}（{}）：{}", s.name, s.label, s.side_effect))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let count = names.len().to_string();
+        let title = i18n::t("launch.diag.driver.confirmDisableTitle");
+        let text = i18n::tf("launch.diag.driver.confirmDisableBody", &[count, details]);
+        let ok = i18n::t("launch.diag.driver.confirmDisableOk");
+        self.ask_confirm(
+            title,
+            text,
+            ok,
+            true,
+            Box::new(move |this, cx| this.launch_disable_drivers_bg(names, cx)),
+            cx,
+        );
+    }
+
+    fn launch_disable_drivers_bg(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if self.launch_driver_busy || names.is_empty() {
+            return;
+        }
+        self.launch_driver_busy = true;
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { trovepal_core::launch_diag::disable_conflict_drivers(&names) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.launch_driver_busy = false;
+                this.launch_driver_backups = trovepal_core::launch_diag::list_backed_up_drivers();
+                let ok_count = res.items.iter().filter(|i| i.ok).count();
+                if let Some(err) = res.error.as_deref() {
+                    this.push_toast(err.to_string(), crate::overlay::Tone::Warn, cx);
+                } else if res.needs_reboot {
+                    this.launch_driver_reboot_notice =
+                        Some(i18n::t("launch.diag.driver.rebootNoticeDisable"));
+                    this.push_toast(
+                        i18n::tf(
+                            "launch.diag.driver.disabledReboot",
+                            &[ok_count.to_string()],
+                        ),
+                        crate::overlay::Tone::Warn,
+                        cx,
+                    );
+                } else {
+                    this.push_toast(
+                        i18n::tf(
+                            "launch.diag.driver.disabledImmediate",
+                            &[ok_count.to_string()],
+                        ),
+                        crate::overlay::Tone::Success,
+                        cx,
+                    );
+                }
+                if this.launch_diag_report.is_some() {
+                    this.launch_diag_run_bg(cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        });
+        task.detach();
+    }
+
+    pub(crate) fn ask_restore_conflict_drivers(
+        &mut self,
+        names: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.launch_driver_busy {
+            return;
+        }
+        let targets: Vec<_> = if names.is_empty() {
+            self.launch_driver_backups.clone()
+        } else {
+            self.launch_driver_backups
+                .iter()
+                .filter(|b| names.iter().any(|n| n.eq_ignore_ascii_case(&b.name)))
+                .cloned()
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let details = targets
+            .iter()
+            .map(|b| {
+                format!(
+                    "• {}（{}）→ {}",
+                    b.name,
+                    b.label,
+                    trovepal_core::launch_diag::start_type_label(b.original_start)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let count = targets.len().to_string();
+        let title = i18n::t("launch.diag.driver.confirmRestoreTitle");
+        let text = i18n::tf("launch.diag.driver.confirmRestoreBody", &[count, details]);
+        let ok = i18n::t("launch.diag.driver.confirmRestoreOk");
+        self.ask_confirm(
+            title,
+            text,
+            ok,
+            false,
+            Box::new(move |this, cx| this.launch_restore_drivers_bg(names, cx)),
+            cx,
+        );
+    }
+
+    fn launch_restore_drivers_bg(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if self.launch_driver_busy {
+            return;
+        }
+        self.launch_driver_busy = true;
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { trovepal_core::launch_diag::restore_conflict_drivers(&names) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.launch_driver_busy = false;
+                this.launch_driver_backups = trovepal_core::launch_diag::list_backed_up_drivers();
+                let ok_count = res.items.iter().filter(|i| i.ok).count();
+                if let Some(err) = res.error.as_deref() {
+                    this.push_toast(err.to_string(), crate::overlay::Tone::Warn, cx);
+                } else {
+                    if res.needs_reboot {
+                        this.launch_driver_reboot_notice =
+                            Some(i18n::t("launch.diag.driver.rebootNoticeRestore"));
+                    }
+                    this.push_toast(
+                        i18n::tf("launch.diag.driver.restoredOk", &[ok_count.to_string()]),
+                        crate::overlay::Tone::Success,
+                        cx,
+                    );
+                }
+                if this.launch_diag_report.is_some() {
+                    this.launch_diag_run_bg(cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        });
+        task.detach();
+    }
+
+    pub(crate) fn open_driver_backup_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = trovepal_core::launch_diag::backup_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.push_toast(
+                i18n::tf("launch.diag.driver.openBackupFailed", &[e.to_string()]),
+                crate::overlay::Tone::Danger,
+                cx,
+            );
+            return;
+        }
+        if let Err(e) = trovepal_core::native::open_with_default(&dir) {
+            self.push_toast(
+                i18n::tf("launch.diag.driver.openBackupFailed", &[e.to_string()]),
+                crate::overlay::Tone::Danger,
+                cx,
+            );
+        }
     }
 
     pub(crate) fn launch_diag_clear(&mut self, cx: &mut Context<Self>) {
@@ -114,6 +294,7 @@ impl AppShell {
         self.launch_etw_ta = None;
         self.launch_etw_expanded = false;
         self.launch_verify_result = None;
+        self.launch_driver_reboot_notice = None;
         self.push_toast("已清空自检与抓拍记录", crate::overlay::Tone::Info, cx);
         cx.notify();
     }

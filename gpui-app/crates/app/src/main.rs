@@ -90,6 +90,10 @@ fn main() {
     if let Some((secs, out, stop)) = trovepal_core::launch_diag::parse_etw_helper_args() {
         trovepal_core::launch_diag::run_etw_helper(secs, &out, stop.as_deref());
     }
+    // 冲突驱动停用/恢复辅助进程：UAC 拉起后仅操作白名单驱动并写回结果 JSON，不进入 GUI
+    if let Some(args) = trovepal_core::launch_diag::parse_driver_helper_args() {
+        trovepal_core::launch_diag::run_driver_helper(&args);
+    }
     // 自更新辅助进程：不带 GUI，等父进程退出后替换 exe 并重启
     if let Some(args) = trovepal_core::update_helper::parse_args() {
         trovepal_core::update_helper::run(&args);

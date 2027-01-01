@@ -211,6 +211,145 @@ impl AppShell {
                     })),
             );
 
+        if let Some(msg) = self.launch_driver_reboot_notice.clone() {
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(p.warn.opacity(0.45))
+                    .bg(p.warn.opacity(0.10))
+                    .child(widgets::icon("warn", false, 13.).text_color(p.warn))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .font_weight(widgets::W600)
+                            .text_color(p.warn)
+                            .child(msg),
+                    )
+                    .child(
+                        widgets::button("launch-driver-reboot-dismiss")
+                            .small()
+                            .quiet()
+                            .label(i18n::t("launch.diag.driver.rebootDismiss"))
+                            .render(p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.launch_driver_reboot_notice = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if !self.launch_driver_backups.is_empty() {
+            let backup_count = self.launch_driver_backups.len();
+            let driver_busy = self.launch_driver_busy;
+            let mut banner = v_flex()
+                .w_full()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(p.warn.opacity(0.4))
+                .bg(p.warn.opacity(0.08))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(widgets::icon("warn", false, 13.).text_color(p.warn))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_weight(widgets::W600)
+                                .text_color(p.warn)
+                                .child(i18n::tf(
+                                    "launch.diag.driver.backupTitle",
+                                    &[backup_count.to_string()],
+                                )),
+                        )
+                        .child(
+                            widgets::button("launch-driver-open-backup")
+                                .small()
+                                .quiet()
+                                .icon("folder")
+                                .label(i18n::t("launch.diag.driver.openBackup"))
+                                .render(p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_driver_backup_dir(cx)
+                                })),
+                        )
+                        .when(backup_count > 1, |row| {
+                            row.child(
+                                widgets::button("launch-driver-restore-all")
+                                    .small()
+                                    .icon("refresh")
+                                    .label(i18n::t(if driver_busy {
+                                        "launch.diag.driver.restoring"
+                                    } else {
+                                        "launch.diag.driver.restoreAll"
+                                    }))
+                                    .busy(driver_busy)
+                                    .disabled(driver_busy)
+                                    .render(p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ask_restore_conflict_drivers(Vec::new(), cx)
+                                    })),
+                            )
+                        }),
+                );
+
+            for (idx, entry) in self.launch_driver_backups.iter().enumerate() {
+                let name = entry.name.clone();
+                let start_label =
+                    trovepal_core::launch_diag::start_type_label(entry.original_start);
+                banner = banner.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .pl(px(20.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.))
+                                .text_color(p.ink2)
+                                .child(format!(
+                                    "{}（{}）· {}",
+                                    entry.name,
+                                    entry.label,
+                                    i18n::tf(
+                                        "launch.diag.driver.origStart",
+                                        &[start_label.to_string()],
+                                    )
+                                )),
+                        )
+                        .child(
+                            widgets::button(("launch-driver-restore-one", idx))
+                                .small()
+                                .icon("refresh")
+                                .label(i18n::t("launch.diag.driver.restoreOne"))
+                                .disabled(driver_busy)
+                                .render(p)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ask_restore_conflict_drivers(vec![name.clone()], cx)
+                                })),
+                        ),
+                );
+            }
+            body = body.child(banner);
+        }
+
         if let Some(rep) = report {
             let mut list = v_flex().w_full().gap(px(6.));
             for item in &rep.items {
@@ -274,7 +413,103 @@ impl AppShell {
                                     })
                                     .child(i18n::tf("launch.diag.hint", &[hint])),
                             )
-                        }),
+                        })
+                        .when(
+                            item.id == "conflict_drivers" && !rep.conflict_drivers.is_empty(),
+                            |el| {
+                                let driver_busy = self.launch_driver_busy;
+                                let all_names: Vec<String> = rep
+                                    .conflict_drivers
+                                    .iter()
+                                    .map(|d| d.name.clone())
+                                    .collect();
+                                let mut panel = v_flex()
+                                    .w_full()
+                                    .mt(px(4.))
+                                    .pt(px(6.))
+                                    .gap(px(5.))
+                                    .border_t_1()
+                                    .border_color(p.line);
+                                for (idx, drv) in rep.conflict_drivers.iter().enumerate() {
+                                    let name = drv.name.clone();
+                                    let start_text = drv
+                                        .start_type
+                                        .map(|s| {
+                                            format!(
+                                                " · {}",
+                                                i18n::tf(
+                                                    "launch.diag.driver.curStart",
+                                                    &[trovepal_core::launch_diag::start_type_label(
+                                                        s
+                                                    )
+                                                    .to_string()],
+                                                )
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    panel = panel.child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .pl(px(4.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.ink2)
+                                                    .child(format!(
+                                                        "{}（{}）{start_text}",
+                                                        drv.name, drv.label
+                                                    )),
+                                            )
+                                            .child(
+                                                widgets::button(("launch-driver-disable-one", idx))
+                                                    .small()
+                                                    .danger()
+                                                    .icon("power")
+                                                    .label(i18n::t(if driver_busy {
+                                                        "launch.diag.driver.disabling"
+                                                    } else {
+                                                        "launch.diag.driver.disableOne"
+                                                    }))
+                                                    .disabled(driver_busy)
+                                                    .render(p)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.ask_disable_conflict_drivers(
+                                                            vec![name.clone()],
+                                                            cx,
+                                                        )
+                                                    })),
+                                            ),
+                                    );
+                                }
+                                panel = panel.child(
+                                    h_flex().w_full().justify_end().pt(px(2.)).child(
+                                        widgets::button("launch-driver-disable-all")
+                                            .small()
+                                            .danger()
+                                            .icon("power")
+                                            .label(i18n::t(if driver_busy {
+                                                "launch.diag.driver.disabling"
+                                            } else {
+                                                "launch.diag.driver.disableAll"
+                                            }))
+                                            .busy(driver_busy)
+                                            .disabled(driver_busy)
+                                            .render(p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.ask_disable_conflict_drivers(
+                                                    all_names.clone(),
+                                                    cx,
+                                                )
+                                            })),
+                                    ),
+                                );
+                                el.child(panel)
+                            },
+                        ),
                 );
             }
             body = body.child(list);
