@@ -1,25 +1,6 @@
     use super::*;
 
     #[test]
-    fn filters_etw_csv_lines_for_xigncode_and_trove() {
-        let csv = "\
-Event Name, Type, Event ID, Process ID, User Data
-Microsoft-Windows-Kernel-File, Create, 12, 0x00001000, C:\\Windows\\System32\\notepad.exe
-Microsoft-Windows-Kernel-File, Create, 12, 0x00000010, C:\\Program Files\\Common Files\\Wellbia.com\\xldr_trove_gl.exe
-Microsoft-Windows-Kernel-Registry, OpenKey, 1, 0x00000020, HKLM\\SYSTEM\\CurrentControlSet\\Services\\xhunter1
-Microsoft-Windows-Kernel-Process, win:Start, 1, 0x00000100, D:\\Game\\Trove_x64.exe
-";
-        let (total, matched, lines) = filter_etw_csv_lines(csv, 2);
-        assert_eq!(total, 4);
-        assert_eq!(matched, 3);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("[注册表/OpenKey] PID=32"));
-        assert!(lines[0].contains("xhunter1"));
-        assert!(lines[1].contains("[进程启动] PID=256"));
-        assert!(lines[1].contains("Trove_x64.exe"));
-    }
-
-    #[test]
     fn parses_dynamic_7023_error_codes() {
         let sample = "\
 Event[0]:

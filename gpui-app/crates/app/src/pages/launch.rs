@@ -364,7 +364,13 @@ impl AppShell {
                         )),
                 )
                 .when(!etw.conclusion.is_empty(), |el| {
-                    let is_ok = etw.conclusion.contains("成功启动");
+                    use trovepal_core::launch_diag::CaptureStatus;
+                    let (accent, text) = match etw.status {
+                        CaptureStatus::Running => (p.good, p.good),
+                        CaptureStatus::Abnormal => (p.bad, p.bad_text),
+                        CaptureStatus::Uncertain => (p.warn, p.warn),
+                    };
+                    let can_verify = etw.status != CaptureStatus::Running && !self.game_running;
                     let conclusion_copy =
                         i18n::tf("launch.diag.conclusion", std::slice::from_ref(&etw.conclusion));
                     el.child(
@@ -376,26 +382,18 @@ impl AppShell {
                             .py(px(6.))
                             .rounded(px(5.))
                             .border_1()
-                            .border_color(if is_ok {
-                                p.good.opacity(0.28)
-                            } else {
-                                p.bad.opacity(0.28)
-                            })
-                            .bg(if is_ok {
-                                p.good.opacity(0.08)
-                            } else {
-                                p.bad.opacity(0.08)
-                            })
+                            .border_color(accent.opacity(0.28))
+                            .bg(accent.opacity(0.08))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .text_size(px(11.5))
                                     .font_weight(widgets::W600)
-                                    .text_color(if is_ok { p.good } else { p.bad_text })
+                                    .text_color(text)
                                     .child(conclusion_copy),
                             )
-                            .when(!is_ok, |row| {
+                            .when(can_verify, |row| {
                                 row.child(
                                     widgets::button("launch-verify-conclusion")
                                         .small()
@@ -492,8 +490,16 @@ impl AppShell {
                                         &[
                                             ver.checked_at.clone(),
                                             ver.trove_exit_info.clone(),
-                                            ver.service_errors.len().to_string(),
-                                            ver.app_crashes.len().to_string(),
+                                            if ver.service_log_available {
+                                                ver.service_errors.len().to_string()
+                                            } else {
+                                                "?".into()
+                                            },
+                                            if ver.app_log_available {
+                                                ver.app_crashes.len().to_string()
+                                            } else {
+                                                "?".into()
+                                            },
                                         ],
                                     )),
                             )

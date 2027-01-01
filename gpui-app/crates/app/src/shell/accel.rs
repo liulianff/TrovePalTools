@@ -199,6 +199,9 @@ impl AppShell {
         let _ = std::fs::remove_file(&stop_file);
         self.launch_etw_stop_file = Some(stop_file.clone());
         self.launch_etw_busy = true;
+        self.launch_verify_result = None;
+        self.launch_etw_result = None;
+        self.launch_etw_ta = None;
         self.push_toast(
             "正在准备抓拍：允许管理员授权后，请立刻切回 Glyph 点「游玩」（最长 60s）",
             crate::overlay::Tone::Info,

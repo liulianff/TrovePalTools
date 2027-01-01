@@ -953,7 +953,8 @@ impl AppShell {
                 captured_at: "2026-12-27 22:55:00".to_string(),
                 duration_secs: 10,
                 stop_reason: "检测到加载器/反作弊服务已退出，自动停止".to_string(),
-                conclusion: r"C:\Program Files\Common Files\Wellbia.com\xldr_trove_gl.exe 服务以 0xE0191020（Event ID 7023）异常停止，退出后无法拉起游戏 Trove_x64.exe 程序，请验证该问题。".to_string(),
+                conclusion: "反作弊服务非零退出，退出码 0xE0191020。未记录到游戏启动，请结合时间线排查。".to_string(),
+                status: trovepal_core::launch_diag::CaptureStatus::Abnormal,
                 total_events: 1842,
                 matched_events: 4,
                 error: None,
@@ -969,9 +970,11 @@ impl AppShell {
                 trove_can_start: true,
                 trove_exit_info: "成功存活超过 5 秒（已自动关闭测试进程）".to_string(),
                 xldr_svc_exists: true,
+                service_log_available: true,
+                app_log_available: true,
                 service_errors: vec!["0xE0191020 (3759738912)".to_string(); 6],
                 app_crashes: Vec::new(),
-                summary: "结论成立：Trove_x64.exe 本体可正常启动，而近 24 小时系统日志出现 6 次 xldr_trove_gl 服务报错（0xE0191020 (3759738912) ×6）。问题出在反作弊服务未能拉起游戏，建议将本报告提交给 Gamigo / Trove 客服排查。".to_string(),
+                summary: "直接测试中游戏存活 5 秒。近 24 小时系统日志出现 6 次 xldr_trove_gl 服务报错（0xE0191020 (3759738912) ×6）。需对照本轮时间，不能据此确定原因。".to_string(),
             });
             this.launch_etw_expanded = true;
             this.ensure_launch_etw_ta(window, cx);

@@ -323,7 +323,15 @@ fn check_xldr_service() -> LaunchCheckItem {
 
 #[cfg(windows)]
 fn check_xigncode_event_errors() -> LaunchCheckItem {
-    let errors = query_xldr_7023_errors(86_400);
+    let Some(errors) = query_xldr_7023_errors(86_400) else {
+        return LaunchCheckItem {
+            id: "xigncode_event".into(),
+            title: "系统日志服务报错".into(),
+            status: LaunchCheckStatus::Warn,
+            detail: "Windows 事件日志读取失败，次数未知".into(),
+            hint: None,
+        };
+    };
     if !errors.is_empty() {
         let code_summary = format_code_counts(&errors);
         return LaunchCheckItem {
@@ -336,7 +344,7 @@ fn check_xigncode_event_errors() -> LaunchCheckItem {
                 code_summary
             ),
             hint: Some(
-                "反作弊服务异常停止导致拉不起游戏；建议重点查看下方崩溃/环境项或将错误码提交给官方客服。".into(),
+                "请与本次抓拍时间和服务退出码对照，历史报错无法单独确定原因。".into(),
             ),
         };
     }
@@ -352,7 +360,15 @@ fn check_xigncode_event_errors() -> LaunchCheckItem {
 
 #[cfg(windows)]
 fn check_app_crash_events() -> LaunchCheckItem {
-    let crashes = query_app_crash_events(86_400);
+    let Some(crashes) = query_app_crash_events(86_400) else {
+        return LaunchCheckItem {
+            id: "app_crash".into(),
+            title: "应用程序崩溃日志".into(),
+            status: LaunchCheckStatus::Warn,
+            detail: "Windows 事件日志读取失败，次数未知".into(),
+            hint: None,
+        };
+    };
     if crashes.is_empty() {
         return LaunchCheckItem {
             id: "app_crash".into(),
@@ -373,37 +389,43 @@ fn check_app_crash_events() -> LaunchCheckItem {
 }
 
 #[cfg(windows)]
-fn query_xldr_7023_errors(window_secs: u64) -> Vec<String> {
+fn query_xldr_7023_errors(window_secs: u64) -> Option<Vec<String>> {
     let ms = window_secs.saturating_mul(1000).max(10_000);
     let query = format!(
         "*[System[Provider[@Name='Service Control Manager'] and EventID=7023 and TimeCreated[timediff(@SystemTime) <= {ms}]]]"
     );
     let Ok(out) = std::process::Command::new("wevtutil")
-        .args(["qe", "System", "/q:", &query, "/f:text", "/rd:true", "/c:25"])
+        .args(["qe", "System", &format!("/q:{query}"), "/f:text", "/rd:true", "/c:25"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
-        return Vec::new();
+        return None;
     };
+    if !out.status.success() {
+        return None;
+    }
     let text = decode_cmd_output(&out.stdout);
-    extract_xldr_7023_codes(&text)
+    Some(extract_xldr_7023_codes(&text))
 }
 
 #[cfg(windows)]
-fn query_app_crash_events(window_secs: u64) -> Vec<String> {
+fn query_app_crash_events(window_secs: u64) -> Option<Vec<String>> {
     let ms = window_secs.saturating_mul(1000).max(10_000);
     let query = format!(
         "*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= {ms}]]]"
     );
     let Ok(out) = std::process::Command::new("wevtutil")
-        .args(["qe", "Application", "/q:", &query, "/f:text", "/rd:true", "/c:25"])
+        .args(["qe", "Application", &format!("/q:{query}"), "/f:text", "/rd:true", "/c:25"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
-        return Vec::new();
+        return None;
     };
+    if !out.status.success() {
+        return None;
+    }
     let text = decode_cmd_output(&out.stdout);
-    extract_app_1000_crashes(&text)
+    Some(extract_app_1000_crashes(&text))
 }
 
 /// 动态提取 `Service Control Manager` Event ID 7023 中与 `xldr_trove_gl` 相关的错误码。
@@ -753,8 +775,8 @@ fn decode_cmd_output(bytes: &[u8]) -> String {
 
 mod etw;
 pub use etw::*;
-#[cfg(test)]
-use etw::filter_etw_csv_lines;
+#[cfg(windows)]
+mod timeline;
 
 #[cfg(test)]
 mod tests;
